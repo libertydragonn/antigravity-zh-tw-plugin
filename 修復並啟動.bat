@@ -2,8 +2,8 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Antigravity 中文化並啟動
-echo [*] 檢查中文化狀態...
+title Antigravity 外掛包 - 修復並啟動
+echo [*] 檢查上下文看板狀態...
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PY_EXE="
@@ -34,7 +34,7 @@ set "AGZH_CODE=%ERRORLEVEL%"
 if not "%AGZH_CODE%"=="0" (
   echo.
   echo [X] 啟動失敗，錯誤碼 %AGZH_CODE%。
-  echo     若提示不相容，說明中文化已自動還原，可直接雙擊原版 Antigravity 圖示。
+  echo     若提示不相容，說明已自動回滾原本的 app.asar，可直接雙擊原版 Antigravity 圖示。
   pause
   exit /b %AGZH_CODE%
 )

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Antigravity 還原官方原版（macOS / Linux）
-# v1.5.0：會校驗備份版本與當前客戶端是否一致，不一致拒絕還原
+# 會校驗備份版本與當前客戶端是否一致，不一致拒絕還原
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -21,8 +21,8 @@ code=$?
 if [ "$code" -ne 0 ]; then
   echo "[ERR] 還原失敗（退出碼 $code）。"
   echo "      退出碼 4 表示沒有與當前客戶端版本匹配的官方備份（保護機制）。"
-  echo "      解決辦法：先執行 ./install-macos.sh 生成當前版本備份，再還原。"
+  echo "      解決辦法：在 Antigravity 執行「修復 / 重新安裝」恢復官方檔案，或確認後加 --force。"
   exit "$code"
 fi
 
-echo "[OK] 下次啟動即為官方英文原版。"
+echo "[OK] 下次啟動即為官方原版。"

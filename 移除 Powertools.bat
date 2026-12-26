@@ -2,9 +2,9 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Antigravity 中文化外掛 - 移除 Powertools
+title Antigravity 外掛包 - 移除 Powertools
 echo ============================================
-echo   Antigravity 中文化外掛 - 移除 Powertools
+echo   Antigravity 外掛包 - 移除 Powertools
 echo ============================================
 echo.
 set "PYTHONUTF8=1"
@@ -38,12 +38,12 @@ echo.
 set "AGZH_CODE=%ERRORLEVEL%"
 echo.
 if not "%AGZH_CODE%"=="0" (
-  echo [X] 執行失敗，錯誤碼 %AGZH_CODE%，詳見上方輸出與日誌。中文化與上下文看板不受影響。
+  echo [X] 執行失敗，錯誤碼 %AGZH_CODE%，詳見上方輸出與日誌。上下文看板不受影響。
   echo.
   pause
   exit /b %AGZH_CODE%
 )
-echo [OK] Powertools 已移除，中文化與上下文看板保留。
+echo [OK] Powertools 已移除，上下文看板保留。
 echo [i] 想再裝回，雙擊「安裝 Powertools.bat」。
 ping -n 5 127.0.0.1 >nul
 endlocal

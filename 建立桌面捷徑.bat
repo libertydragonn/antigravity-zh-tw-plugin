@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Antigravity 中文化 - 建立桌面捷徑
+title Antigravity 外掛包 - 建立桌面捷徑
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PY_EXE="
