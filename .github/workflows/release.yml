@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.0.0; defaults to v<VERSION>)'
+        required: false
+        type: string
+      draft:
+        description: 'Create as draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve version and release title
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v$(tr -d '[:space:]' < VERSION)"
+          fi
+          VER="${TAG#v}"
+          CV_VER=$(python3 -c 'import json; print(json.load(open("context-viewer/package.json", encoding="utf-8"))["version"])')
+          PT_VER=$(python3 -c 'import json; print(json.load(open("powertools/package.json", encoding="utf-8"))["version"])')
+          if [ "$VER" = "2.0.0" ]; then
+            TITLE="v${VER} 上下文看板 v${CV_VER} + 選用 Agy Powertools v${PT_VER}（移除自帶翻譯）"
+          else
+            TITLE="v${VER} 上下文看板 v${CV_VER} + 選用 Agy Powertools v${PT_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release zip and sha256
+        run: |
+          python3 tools/build_release.py \
+            --version "${{ steps.meta.outputs.ver }}" \
+            --out-dir dist \
+            --notes-out dist/release-notes.md
+          (cd dist && sha256sum -c "Antigravity-zh-TW-plugin-v${{ steps.meta.outputs.ver }}.zip.sha256")
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          IS_DRAFT: ${{ github.event.inputs.draft || 'false' }}
+        run: |
+          ZIP_FILE="dist/Antigravity-zh-TW-plugin-v${VER}.zip"
+          SHA_FILE="${ZIP_FILE}.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_FILE" "$SHA_FILE" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file dist/release-notes.md
+          else
+            EXTRA_FLAG="--latest"
+            if [ "$IS_DRAFT" = "true" ]; then
+              EXTRA_FLAG="--draft"
+            fi
+            gh release create "$TAG" "$ZIP_FILE" "$SHA_FILE" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file dist/release-notes.md \
+              "$EXTRA_FLAG"
+          fi
