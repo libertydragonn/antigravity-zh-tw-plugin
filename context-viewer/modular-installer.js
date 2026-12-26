@@ -1,18 +1,309 @@
 'use strict';
-/**
- * Antigravity 统一模块注入与清洗调度引擎 (modular-installer.js)
- * 职责：
- * 1. 统一管理 ContextMeter、Chinese、ProxyNoTun 的代码注入模板与成对标识；
- * 2. 安装与卸载共用同一套原位手术刀清洗逻辑，杜绝规则分叉；
- * 3. 严格保护第三方修改与宿主固有配置，不猜测删除未确认归属的代码；
- * 4. 每次改写均通过 vm.Script 进行前置与后置 JavaScript 语法校验。
- */
 
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const crypto = require('crypto');
 
-// 成对标记定义
+const DEFAULT_FILE_HASH_CACHE_MAX = 256;
+const DEFAULT_SYNTAX_CACHE_MAX = 64;
+const DEFAULT_STALE_TMP_MAX_AGE_MS = 15 * 60 * 1000;
+
+function normalizeCacheFilePath(filePath, platform = process.platform) {
+  const resolved = path.resolve(String(filePath || ''));
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function createBoundedFileHashCache({ maxEntries = DEFAULT_FILE_HASH_CACHE_MAX } = {}) {
+  const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_FILE_HASH_CACHE_MAX;
+  const store = new Map();
+  const stats = {
+    hits: 0,
+    misses: 0,
+    bypasses: 0,
+    invalidations: 0,
+    evictions: 0
+  };
+
+  function setEntry(key, entry) {
+    if (store.has(key)) {
+      store.delete(key);
+    } else if (store.size >= limit) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey !== undefined) {
+        store.delete(oldestKey);
+        stats.evictions += 1;
+      }
+    }
+    store.set(key, entry);
+  }
+
+  function computeSha256(filePath, options = {}) {
+    const rawFs = options.rawFs || fs;
+    const bypassCache = options.bypassCache === true;
+    const useCache = options.useCache !== false;
+    const resolved = path.resolve(String(filePath || ''));
+    const cacheKey = normalizeCacheFilePath(resolved, options.platform || process.platform);
+
+    if (bypassCache || !useCache) {
+      stats.bypasses += 1;
+      const hash = crypto.createHash('sha256').update(rawFs.readFileSync(resolved)).digest('hex');
+      if (useCache && options.refreshCache !== false) {
+        try {
+          const st = rawFs.statSync(resolved);
+          setEntry(cacheKey, {
+            path: resolved,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            statSig: `${st.size}:${st.mtimeMs}`,
+            hash
+          });
+        } catch {
+          if (store.delete(cacheKey)) stats.invalidations += 1;
+        }
+      }
+      return hash;
+    }
+
+    let st = null;
+    try {
+      st = rawFs.statSync(resolved);
+    } catch {
+      st = null;
+    }
+    if (st) {
+      const statSig = `${st.size}:${st.mtimeMs}`;
+      const cached = store.get(cacheKey);
+      if (cached && cached.statSig === statSig) {
+        store.delete(cacheKey);
+        store.set(cacheKey, cached);
+        stats.hits += 1;
+        return cached.hash;
+      }
+      const hash = crypto.createHash('sha256').update(rawFs.readFileSync(resolved)).digest('hex');
+      stats.misses += 1;
+      setEntry(cacheKey, {
+        path: resolved,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        statSig,
+        hash
+      });
+      return hash;
+    }
+
+    stats.misses += 1;
+    return crypto.createHash('sha256').update(rawFs.readFileSync(resolved)).digest('hex');
+  }
+
+  function invalidate(filePath, options = {}) {
+    if (!filePath) return false;
+    const cacheKey = normalizeCacheFilePath(filePath, options.platform || process.platform);
+    const deleted = store.delete(cacheKey);
+    if (deleted) stats.invalidations += 1;
+    return deleted;
+  }
+
+  function clear({ resetStats = false } = {}) {
+    store.clear();
+    if (resetStats) {
+      stats.hits = 0;
+      stats.misses = 0;
+      stats.bypasses = 0;
+      stats.invalidations = 0;
+      stats.evictions = 0;
+    }
+  }
+
+  function getStats() {
+    return { ...stats, size: store.size, maxEntries: limit };
+  }
+
+  return {
+    computeSha256,
+    invalidate,
+    clear,
+    getStats,
+    size: () => store.size
+  };
+}
+
+const sharedFileHashCache = createBoundedFileHashCache({ maxEntries: DEFAULT_FILE_HASH_CACHE_MAX });
+
+function computeFileSha256Cached(filePath, options = {}) {
+  return sharedFileHashCache.computeSha256(filePath, options);
+}
+
+function invalidateFileSha256Cache(filePath, options = {}) {
+  return sharedFileHashCache.invalidate(filePath, options);
+}
+
+const DEFAULT_INSTALLER_TMP_MARKER_RE = /(?:^|\.)(?:ag-(?:install|restore|patch|asar|context-meter|modular)|context-meter-tmp)[.-]/i;
+const ALLOWED_TEMP_SUFFIXES = new Set(['.tmp', '.partial', '.asar']);
+const MIN_SAFE_TMP_MAX_AGE_MS = 1000;
+
+function isInstallerOwnedTempName(name, prefixes, lowerSuffix, allowCustomPrefix = false) {
+  if (!name || typeof name !== 'string') return false;
+  const lowerName = name.toLowerCase();
+  if (lowerName === 'app.asar' || lowerName.endsWith('-base.asar') || lowerName.endsWith('.bak')) {
+    return false;
+  }
+  if (prefixes.length > 0) {
+    if (!prefixes.some((p) => name.startsWith(p))) return false;
+    if (lowerSuffix === '.asar' || !allowCustomPrefix) {
+      return DEFAULT_INSTALLER_TMP_MARKER_RE.test(name);
+    }
+    return true;
+  }
+  return (lowerSuffix === '.tmp' || lowerSuffix === '.partial') && DEFAULT_INSTALLER_TMP_MARKER_RE.test(name);
+}
+
+function cleanupStaleTempFiles(dirPath, options = {}) {
+  const result = { scanned: 0, removed: 0, skippedActive: 0, failed: 0, removedFiles: [] };
+  if (!dirPath) return result;
+  const rawFs = options.rawFs || fs;
+  const prefixes = Array.isArray(options.prefixes)
+    ? options.prefixes.filter((p) => typeof p === 'string' && p.trim().length > 0)
+    : [];
+  const suffix = typeof options.suffix === 'string' ? options.suffix.trim() : '.tmp';
+  const lowerSuffix = suffix.toLowerCase();
+  if (!suffix || !suffix.startsWith('.') || !ALLOWED_TEMP_SUFFIXES.has(lowerSuffix)) {
+    return result;
+  }
+  if (lowerSuffix === '.asar' && prefixes.length === 0) {
+    return result;
+  }
+
+  const rawMaxAge = options.maxAgeMs;
+  let maxAgeMs = DEFAULT_STALE_TMP_MAX_AGE_MS;
+  if (rawMaxAge !== undefined && rawMaxAge !== null && Number.isFinite(Number(rawMaxAge))) {
+    const numAge = Number(rawMaxAge);
+    if (numAge === 0 && options.allowZeroMaxAge === true) {
+      maxAgeMs = 0;
+    } else if (numAge >= MIN_SAFE_TMP_MAX_AGE_MS) {
+      maxAgeMs = numAge;
+    }
+  }
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const maxDeletes = Number.isInteger(options.maxDeletes) && options.maxDeletes > 0 ? options.maxDeletes : 64;
+
+  let entries;
+  try {
+    entries = rawFs.readdirSync(dirPath);
+  } catch {
+    return result;
+  }
+
+  const statFn = typeof rawFs.lstatSync === 'function'
+    ? rawFs.lstatSync.bind(rawFs)
+    : rawFs.statSync.bind(rawFs);
+
+  for (const name of entries) {
+    if (result.removed >= maxDeletes) break;
+    if (typeof name !== 'string' || !name.endsWith(suffix)) continue;
+    if (!isInstallerOwnedTempName(name, prefixes, lowerSuffix, options.allowCustomPrefix === true)) continue;
+    result.scanned += 1;
+    const fullPath = path.join(dirPath, name);
+    try {
+      const st = statFn(fullPath);
+      if (!st || typeof st.isFile !== 'function' || !st.isFile()) continue;
+      if (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) continue;
+      const mtimeMs = Number.isFinite(Number(st.mtimeMs))
+        ? Number(st.mtimeMs)
+        : (st.mtime instanceof Date ? st.mtime.getTime() : NaN);
+      if (!Number.isFinite(mtimeMs) || mtimeMs <= 0) {
+        result.skippedActive += 1;
+        continue;
+      }
+      const ageMs = nowMs - mtimeMs;
+      if (ageMs < maxAgeMs) {
+        result.skippedActive += 1;
+        continue;
+      }
+      if (maxAgeMs > 0 && (name.includes(`.${process.pid}.`) || name.includes(`-${process.pid}-`))) {
+        result.skippedActive += 1;
+        continue;
+      }
+      rawFs.unlinkSync(fullPath);
+      result.removed += 1;
+      result.removedFiles.push(fullPath);
+    } catch {
+      result.failed += 1;
+    }
+  }
+  return result;
+}
+
+const DEFAULT_SNAPSHOT_RETENTION_LIMIT = 5;
+const SNAPSHOT_FILE_RE = /^app-.+-(?:preinstall|prerestore)-.+\.asar$/i;
+
+function pruneSnapshotsDir(snapshotDir, options = {}) {
+  const result = { scanned: 0, kept: 0, removed: 0, failed: 0, removedFiles: [] };
+  if (!snapshotDir || typeof snapshotDir !== 'string') return result;
+  if (path.basename(snapshotDir).toLowerCase() !== 'snapshots') return result;
+  const rawFs = options.rawFs || fs;
+  const envMax = Number(process.env.AG_METER_MAX_SNAPSHOTS);
+  const rawLimit = options.maxKeep !== undefined ? Number(options.maxKeep) : envMax;
+  const maxKeep = Number.isInteger(rawLimit) && rawLimit >= 1 ? rawLimit : DEFAULT_SNAPSHOT_RETENTION_LIMIT;
+  const keepNorm = typeof options.keepPath === 'string' && options.keepPath.trim()
+    ? path.resolve(options.keepPath).toLowerCase()
+    : '';
+
+  let entries;
+  try {
+    entries = rawFs.readdirSync(snapshotDir);
+  } catch {
+    return result;
+  }
+
+  const statFn = typeof rawFs.lstatSync === 'function'
+    ? rawFs.lstatSync.bind(rawFs)
+    : rawFs.statSync.bind(rawFs);
+
+  const candidates = [];
+  for (const name of entries) {
+    if (typeof name !== 'string' || !SNAPSHOT_FILE_RE.test(name)) continue;
+    const fullPath = path.join(snapshotDir, name);
+    try {
+      const st = statFn(fullPath);
+      if (!st || typeof st.isFile !== 'function' || !st.isFile()) continue;
+      if (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) continue;
+      const mtimeMs = Number.isFinite(Number(st.mtimeMs))
+        ? Number(st.mtimeMs)
+        : (st.mtime instanceof Date ? st.mtime.getTime() : 0);
+      result.scanned += 1;
+      candidates.push({
+        fullPath,
+        norm: path.resolve(fullPath).toLowerCase(),
+        mtimeMs,
+        name
+      });
+    } catch {
+      result.failed += 1;
+    }
+  }
+
+  candidates.sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+
+  let keptCount = 0;
+  for (const item of candidates) {
+    const isProtected = keepNorm && item.norm === keepNorm;
+    if (isProtected || keptCount < maxKeep) {
+      keptCount += 1;
+      continue;
+    }
+    try {
+      rawFs.unlinkSync(item.fullPath);
+      result.removed += 1;
+      result.removedFiles.push(item.fullPath);
+    } catch {
+      result.failed += 1;
+    }
+  }
+  result.kept = keptCount;
+  return result;
+}
+
 const TAGS = {
   PROXY_START: '// --- Antigravity Proxy NoTun Injection Start ---',
   PROXY_END: '// --- Antigravity Proxy NoTun Injection End ---',
@@ -21,25 +312,136 @@ const TAGS = {
   METER_UTILS_START: '// --- Antigravity Context Meter utils Injection Start ---',
   METER_UTILS_END: '// --- Antigravity Context Meter utils Injection End ---',
   METER_PRELOAD_START: '// --- Antigravity Context Meter preload Injection Start ---',
-  METER_PRELOAD_END: '// --- Antigravity Context Meter preload Injection End ---'
+  METER_PRELOAD_END: '// --- Antigravity Context Meter preload Injection End ---',
+  CUSTOM_MODELS_LS_PRELUDE_START: '// --- Antigravity Custom Models LS Prelude Start ---',
+  CUSTOM_MODELS_LS_PRELUDE_END: '// --- Antigravity Custom Models LS Prelude End ---',
+  CUSTOM_MODELS_LS_START: '// --- Antigravity Custom Models LS Injection Start ---',
+  CUSTOM_MODELS_LS_END: '// --- Antigravity Custom Models LS Injection End ---',
+  CUSTOM_MODELS_LS_SELF_RESTART_MARK: '/* AG_CV_PLANNED_RESTART */'
 };
 
-/**
- * 校验 JavaScript 脚本语法合法性
- */
-function validateSyntax(code, filename = 'script.js') {
-  if (typeof code !== 'string') return false;
-  try {
-    new vm.Script(code, { filename });
-    return true;
-  } catch (e) {
-    return false;
+function createBoundedSyntaxCache({ maxEntries = DEFAULT_SYNTAX_CACHE_MAX } = {}) {
+  const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_SYNTAX_CACHE_MAX;
+  const store = new Map();
+  const stats = {
+    hits: 0,
+    misses: 0,
+    compilations: 0,
+    syntaxErrors: 0,
+    bypasses: 0,
+    evictions: 0
+  };
+
+  function setValidEntry(cacheKey) {
+    if (store.has(cacheKey)) {
+      store.delete(cacheKey);
+    } else if (store.size >= limit) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey !== undefined) {
+        store.delete(oldestKey);
+        stats.evictions += 1;
+      }
+    }
+    store.set(cacheKey, true);
   }
+
+  function inspect(code, filename = 'script.js', options = {}) {
+    if (typeof code !== 'string') {
+      stats.misses += 1;
+      stats.syntaxErrors += 1;
+      const typeErr = new TypeError('JavaScript source code must be a string');
+      return { ok: false, cached: false, error: typeErr, message: typeErr.message };
+    }
+    const bypassCache = options && options.bypassCache === true;
+    const digest = crypto.createHash('sha256').update(code).digest('hex');
+    const cacheKey = `${code.length}:${digest}`;
+
+    if (!bypassCache && store.has(cacheKey)) {
+      store.delete(cacheKey);
+      store.set(cacheKey, true);
+      stats.hits += 1;
+      return { ok: true, cached: true, error: null, message: null };
+    }
+
+    if (bypassCache) {
+      stats.bypasses += 1;
+    } else {
+      stats.misses += 1;
+    }
+    stats.compilations += 1;
+
+    try {
+      new vm.Script(code, { filename: String(filename || 'script.js') });
+      setValidEntry(cacheKey);
+      return { ok: true, cached: false, error: null, message: null };
+    } catch (err) {
+      stats.syntaxErrors += 1;
+      store.delete(cacheKey);
+      return {
+        ok: false,
+        cached: false,
+        error: err,
+        message: err && err.message ? err.message : String(err)
+      };
+    }
+  }
+
+  function validate(code, filename = 'script.js', options = {}) {
+    const res = inspect(code, filename, options);
+    if (!res.ok && options && options.throwOnError === true) {
+      throw res.error;
+    }
+    return res.ok;
+  }
+
+  function clear({ resetStats = false } = {}) {
+    store.clear();
+    if (resetStats) {
+      stats.hits = 0;
+      stats.misses = 0;
+      stats.compilations = 0;
+      stats.syntaxErrors = 0;
+      stats.bypasses = 0;
+      stats.evictions = 0;
+    }
+    return getStats();
+  }
+
+  function getStats() {
+    return {
+      ...stats,
+      size: store.size,
+      maxEntries: limit
+    };
+  }
+
+  return {
+    validate,
+    inspect,
+    clear,
+    getStats,
+    size: () => store.size
+  };
 }
 
-/**
- * 生成免 TUN 代理主进程注入代码（支持环境变量覆盖拦截、Chromium 命令行开关与全 Session 代理）
- */
+const sharedSyntaxCache = createBoundedSyntaxCache({ maxEntries: DEFAULT_SYNTAX_CACHE_MAX });
+
+function validateSyntax(code, filename = 'script.js', options = {}) {
+  return sharedSyntaxCache.validate(code, filename, options);
+}
+
+function inspectSyntax(code, filename = 'script.js', options = {}) {
+  return sharedSyntaxCache.inspect(code, filename, options);
+}
+
+function getSyntaxCacheStats() {
+  return sharedSyntaxCache.getStats();
+}
+
+function clearSyntaxCacheForTest() {
+  return sharedSyntaxCache.clear({ resetStats: true });
+}
+
 function generateProxyUtilsCode(cfg = {}) {
   const defaultEnabled = cfg.enabled === true;
   const rawDefaultUrl = String(cfg.proxyUrl || '').trim().replace(/^([a-zA-Z0-9+.-]+:\/\/[^/?#]+)\/+$/, '$1');
@@ -58,7 +460,16 @@ try {
   let _proxyUrl = ${JSON.stringify(proxyUrl)};
   let _noProxy = ${JSON.stringify(bypassList)};
   let _matchedCfgPath = null;
-  const _normalizeUrl = (v) => String(v || '').trim().replace(/^([a-zA-Z0-9+.-]+:\\/\\/[^/?#]+)\\/+$/, '$1');
+  const _normalizeUrl = (v) => {
+    let s = String(v || '').trim();
+    if (!s) return '';
+    const km = s.match(/^(https?|socks5h?):\\/*([^\\s/].*)$/i);
+    if (km) s = km[1].toLowerCase() + '://' + km[2];
+    else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\//.test(s) && /^(?:[^@\\s/:]+(?::[^@\\s/]*)?@)?(?:\\[[0-9a-fA-F:]+\\]|[A-Za-z0-9.-]+):(\\d+)\\/?$/.test(s)) {
+      s = 'http://' + s;
+    }
+    return s.replace(/^([a-zA-Z0-9+.-]+:\\/\\/[^/?#]+)\\/+$/, '$1');
+  };
 
   const _localApp = process.platform === 'win32'
     ? (process.env.LOCALAPPDATA || _path.join(_os.homedir(), 'AppData', 'Local'))
@@ -83,14 +494,23 @@ try {
     _path.join(_localApp, 'AntigravityProxyNoTun', 'config.json')
   );
 
-  const _launcherOverride = process.env.AG_METER_NO_TUN_LAUNCH === '1'
+  const _launcherBypassed = process.env.AG_METER_PROXY_BYPASSED === '1';
+  const _launcherBypassReason = _launcherBypassed ? String(process.env.AG_METER_PROXY_BYPASS_REASON || '').trim() : '';
+  const _launcherOverride = (!_launcherBypassed && process.env.AG_METER_NO_TUN_LAUNCH === '1')
     ? _normalizeUrl(process.env.HTTPS_PROXY || process.env.HTTP_PROXY)
     : '';
+  if (_launcherBypassed) {
+    try { delete process.env.AG_METER_PROXY_BYPASSED; } catch {}
+    try { delete process.env.AG_METER_PROXY_BYPASS_REASON; } catch {}
+  }
+  if (process.env.AG_METER_NO_TUN_LAUNCH === '1') {
+    try { delete process.env.AG_METER_NO_TUN_LAUNCH; } catch {}
+  }
   if (_launcherOverride) {
     _proxyUrl = _launcherOverride;
     _noProxy = process.env.NO_PROXY || '';
   }
-  for (const _p of _launcherOverride ? [] : _cfgCandidates) {
+  for (const _p of (_launcherBypassed || _launcherOverride) ? [] : _cfgCandidates) {
     if (_fs.existsSync(_p)) {
       const _isUnified = _path.basename(_p) === 'modules.json';
       try {
@@ -125,10 +545,116 @@ try {
     }
   }
 
+  let _probeBypassed = false;
+  let _probeBypassReason = null;
+  let _bypassedProxyRedacted = null;
+  if (_proxyUrl && !_launcherOverride && !_launcherBypassed) {
+    const _rawCandidateRedacted = _proxyUrl.replace(/\\/\\/[^/@\\s]+@/, '//');
+    try {
+      const _cp = require('child_process');
+      const _stateBase = _matchedCfgPath ? _path.dirname(_matchedCfgPath) : _path.join(_localApp, 'AntigravityContextMeter');
+      const _statusFile = _path.join(_stateBase, 'launch-proxy-status.json');
+      const _writeStatusAtomic = (_payload) => {
+        try {
+          const _dir = _path.dirname(_statusFile);
+          const _base = _path.basename(_statusFile);
+          _fs.mkdirSync(_dir, { recursive: true });
+          let _rand = '';
+          try {
+            _rand = require('crypto').randomBytes(6).toString('hex');
+          } catch {
+            _rand = Math.random().toString(16).slice(2, 14);
+          }
+          const _tmp = _path.join(_dir, '.' + _base + '.' + process.pid + '.' + Date.now() + '.' + _rand + '.tmp');
+          let _written = false;
+          let _renamed = false;
+          try {
+            _fs.writeFileSync(_tmp, JSON.stringify(_payload, null, 2) + '\\n', 'utf8');
+            _written = true;
+            _fs.renameSync(_tmp, _statusFile);
+            _renamed = true;
+          } finally {
+            if (_written && !_renamed) {
+              try { _fs.unlinkSync(_tmp); } catch {}
+            }
+          }
+        } catch {}
+      };
+      const _probeCandidates = [
+        ...(typeof __dirname === 'string' && __dirname ? [
+          _path.join(__dirname, 'launch-proxy-probe.js'),
+          _path.join(__dirname, 'lib', 'launch-proxy-probe.js'),
+          _path.join(__dirname, '..', 'lib', 'launch-proxy-probe.js')
+        ] : []),
+        _path.join(_stateBase, 'launchers', 'launch-proxy-probe.js')
+      ];
+      const _probeScript = _probeCandidates.find((p) => { try { return _fs.existsSync(p); } catch { return false; } }) || '';
+      let _probeOk = false;
+      let _bypassReason = 'proxy_probe_unavailable';
+      if (_probeScript) {
+        const _probeEnv = Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' });
+        const _pr = _cp.spawnSync(process.execPath, [
+          _probeScript,
+          '--url', _proxyUrl,
+          '--max-wait', '900',
+          '--status-file', _statusFile,
+          '--entry', 'standard-main'
+        ], { encoding: 'utf8', timeout: 1200, windowsHide: true, env: _probeEnv });
+        if (_pr && _pr.status === 0) {
+          _probeOk = true;
+        } else {
+          let _parsedReason = '';
+          try {
+            const _parsed = JSON.parse(String((_pr && _pr.stdout) || '').trim());
+            if (_parsed && _parsed.reason) _parsedReason = String(_parsed.reason);
+          } catch {}
+          if (_parsedReason) {
+            _bypassReason = _parsedReason;
+          } else if (_pr && _pr.error && _pr.error.code === 'ETIMEDOUT') {
+            _bypassReason = 'proxy_probe_timeout';
+          }
+          if (!_pr || _pr.status !== 2) {
+            _writeStatusAtomic({ ts: Date.now(), bypassed: true, reason: _bypassReason, proxyUrlRedacted: _rawCandidateRedacted, suggestedProxyUrl: null, entry: 'standard-main', elapsedMs: 0, attempts: 1 });
+          }
+        }
+      } else {
+        _writeStatusAtomic({ ts: Date.now(), bypassed: true, reason: _bypassReason, proxyUrlRedacted: _rawCandidateRedacted, suggestedProxyUrl: null, entry: 'standard-main', elapsedMs: 0, attempts: 1 });
+      }
+      if (!_probeOk) {
+        _proxyUrl = null;
+        _probeBypassed = true;
+        _probeBypassReason = _bypassReason;
+        _bypassedProxyRedacted = _rawCandidateRedacted;
+      }
+    } catch (_probeErr) {
+      _proxyUrl = null;
+      _probeBypassed = true;
+      _probeBypassReason = 'proxy_probe_unavailable';
+      _bypassedProxyRedacted = _rawCandidateRedacted;
+    }
+  }
+
   let _chromiumProxy = null;
+  let _noProxyChromium = '';
   if (_proxyUrl) {
-    _proxyUrl = _normalizeUrl(_proxyUrl);
-    _chromiumProxy = _proxyUrl.replace(/^socks5h:\\/\\//i, 'socks5://');
+    _proxyUrl = _normalizeUrl(_proxyUrl).replace(/^socks5h:\\/\\//i, 'socks5://');
+    _chromiumProxy = _proxyUrl;
+    const _cleanTokens = String(_noProxy || '')
+      .split(/[,;\\s]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+      .filter(s => s.toLowerCase() !== '<-loopback>');
+    if (_cleanTokens.length > 0) {
+      const _seenTok = new Set(_cleanTokens.map(s => s.toLowerCase()));
+      for (const _mb of ['localhost', '127.0.0.1', '::1']) {
+        if (!_seenTok.has(_mb)) {
+          _cleanTokens.unshift(_mb);
+          _seenTok.add(_mb);
+        }
+      }
+    }
+    _noProxy = _cleanTokens.join(',');
+    _noProxyChromium = _cleanTokens.join(';');
     for (const _k of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy']) {
       process.env[_k] = _proxyUrl;
     }
@@ -144,8 +670,8 @@ try {
     if (_electron && _electron.app && _electron.app.commandLine) {
       try {
         _electron.app.commandLine.appendSwitch('proxy-server', _chromiumProxy);
-        if (_noProxy) {
-          _electron.app.commandLine.appendSwitch('proxy-bypass-list', _noProxy);
+        if (_noProxyChromium) {
+          _electron.app.commandLine.appendSwitch('proxy-bypass-list', _noProxyChromium);
         }
       } catch {}
     }
@@ -155,7 +681,7 @@ try {
         if (_sess && typeof _sess.setProxy === 'function') {
           _sess.setProxy({
             proxyRules: _chromiumProxy,
-            proxyBypassRules: _noProxy
+            proxyBypassRules: _noProxyChromium
           }).catch(() => {});
         }
       } catch {}
@@ -187,6 +713,9 @@ try {
     globalThis.__AG_PROXY_BOOT_INFO__ = {
       injectedAtStartup: true,
       active: Boolean(_proxyUrl),
+      bypassed: Boolean(_launcherBypassed || _probeBypassed),
+      bypassReason: _launcherBypassed ? (_launcherBypassReason || 'proxy_port_unreachable') : (_probeBypassed ? _probeBypassReason : null),
+      bypassedProxyRedacted: _bypassedProxyRedacted,
       proxyUrl: _proxyUrl || null,
       chromiumProxyUrl: _chromiumProxy || null,
       bypassList: typeof _noProxy === 'string' ? _noProxy : '',
@@ -200,9 +729,6 @@ try {
 ${TAGS.PROXY_END}\n`;
 }
 
-/**
- * 生成上下文监控模块的 utils 挂载代码（成对标记）
- */
 function generateMeterUtilsCode() {
   const storageFallbackLine = '    if (storageManager) globalThis.__agDefaultStorageManager = storageManager; else if (globalThis.__agDefaultStorageManager) storageManager = globalThis.__agDefaultStorageManager;';
   const hookLine = '    require("./meter-main").installContextMeter(win);\n';
@@ -212,95 +738,232 @@ function generateMeterUtilsCode() {
     storageFallback: `\n${storageFallbackLine}`,
     menuBarOption: `\n        autoHideMenuBar: true,`,
     windowLoadHook: `${TAGS.METER_UTILS_START}\n${hookLine}${TAGS.METER_UTILS_END}\n`,
-    focusHook: `\n        try { require("./meter-main").installContextMeter(wins[0]); require("./meter-main").ensureMeterInjected(wins[0], { force: true }); } catch {}`,
-    createHook: `\n        try { require("./meter-main").installContextMeter(_mWin); require("./meter-main").ensureMeterInjected(_mWin, { force: true }); } catch {}`
+    hubUrlGuard: `\n    try { url = await require("./meter-main").resolveStaleHubUrlBeforeLoad(url, win); } catch {}`,
+    focusHook: `\n        try { require("./meter-main").installContextMeter(wins[0]); require("./meter-main").ensureMeterInjected(wins[0], { force: false, softEvent: true, trigger: 'focus-hook' }); } catch {}`,
+    createHook: `\n        try { require("./meter-main").installContextMeter(_mWin); require("./meter-main").ensureMeterInjected(_mWin, { force: true, trigger: 'create-hook' }); } catch {}`
   };
 }
 
-/**
- * 生成主世界语言服务客户端装饰器冷启动引导脚本（在 contextIsolation 下由 preload 注入主世界）
- */
+let _cachedMainWorldDecoratorScript = null;
+
 function generateMainWorldDecoratorScript() {
-  return `(function(){
+  if (_cachedMainWorldDecoratorScript !== null) return _cachedMainWorldDecoratorScript;
+  _cachedMainWorldDecoratorScript = `(function(){
   try{
     if(globalThis.__agMeterClientDecoratorBootstrapped)return;
     globalThis.__agMeterClientDecoratorBootstrapped=true;
     var prevDec=typeof globalThis.__JETSKI_LS_CLIENT_DECORATOR__==="function"?globalThis.__JETSKI_LS_CLIENT_DECORATOR__:null;
     var wrappedSet=typeof WeakSet==="function"?new WeakSet():null;
+    var proxyCache=typeof WeakMap==="function"?new WeakMap():null;
+    var boundMethodCache=typeof WeakMap==="function"?new WeakMap():null;
     globalThis.__JETSKI_LS_CLIENT_DECORATOR__=function(client){
       if(!client||(typeof client!=="object"&&typeof client!=="function"))return client;
       if((wrappedSet&&wrappedSet.has(client))||client.__agMeterWrappedClient)return client;
+      if(proxyCache&&proxyCache.has(client))return proxyCache.get(client);
       var target=client;
       if(prevDec){try{var out=prevDec(client);if(out)target=out;}catch(e){}}
       if(!target||(typeof target!=="object"&&typeof target!=="function"))return target;
+      if(typeof target.getUserStatus==="function"||typeof target.sendUserCascadeMessage==="function"){try{globalThis.__AG_METER_HOST_LS_CLIENT__=target;}catch(_eCli){}}
       if((wrappedSet&&wrappedSet.has(target))||target.__agMeterWrappedClient)return target;
+      if(proxyCache&&proxyCache.has(target)){
+        var cachedTargetProxy=proxyCache.get(target);
+        if(client!==target)proxyCache.set(client,cachedTargetProxy);
+        return cachedTargetProxy;
+      }
       if(typeof target.sendUserCascadeMessage!=="function")return target;
       var origSend=target.sendUserCascadeMessage;
-      var wrappedSend=function(req,opts){
+      var reportMemoryFallback=function(api,phase,err){
+        var errName=err&&err.name?String(err.name).slice(0,80):"Error";
+        var errMsg=err&&err.message?String(err.message).slice(0,240):String(err||"unknown").slice(0,240);
+        try{
+          if(api&&typeof api.probeDiag==="function"){
+            var p=api.probeDiag({event:"standalone_memory_inject_fallback",phase:String(phase||"unknown"),errorName:errName,errorMessage:errMsg});
+            if(p&&typeof p.catch==="function")p.catch(function(){});
+          }
+        }catch(_logErr){}
+        try{
+          if(typeof console!=="undefined"&&typeof console.warn==="function"){
+            console.warn("[ContextMeter] Standalone memory injection fallback ("+String(phase||"unknown")+"):",errName,errMsg);
+          }
+        }catch(_warnErr){}
+      };
+      var isMemoryInjectEncodeError=function(err){
+        if(!err)return false;
+        var name=String(err.name||"");
+        var msg=String(err.message||err||"");
+        if(name==="ConnectError"||name==="AbortError")return false;
+        if(/failed to fetch|network|aborted|canceled|cancelled|timeout/i.test(msg))return false;
+        if(name==="ForeignFieldError"||name==="FieldValueInvalidError"||name==="FieldListRangeError")return true;
+        if(name==="TypeError")return true;
+        return /cannot use field|cannot encode|PromptSectionCustomizationConfig|CustomPromptSection|PromptSection|\$typeName/i.test(msg);
+      };
+      var dispatchSend=function(req,opts,fallbackReq,api){
+        var receiver=this;
         var dispatchToken=null;
         try{
           var hook=globalThis.__AG_METER_ON_SEND_MESSAGE__;
           if(typeof hook==="function"){dispatchToken=hook(req,"client_object")||null;}
         }catch(hookErr){}
-        var res;
-        try{
-          res=origSend.call(this,req,opts);
-        }catch(syncErr){
-          try{if(dispatchToken&&dispatchToken.dispatchId&&typeof globalThis.__AG_METER_ON_SEND_RESULT__==="function"){globalThis.__AG_METER_ON_SEND_RESULT__(dispatchToken.dispatchId,false,syncErr);}}catch(e2){}
-          throw syncErr;
-        }
-        if(res&&typeof res.then==="function"){
-          return res.then(function(val){
-            try{if(dispatchToken&&dispatchToken.dispatchId&&typeof globalThis.__AG_METER_ON_SEND_RESULT__==="function"){globalThis.__AG_METER_ON_SEND_RESULT__(dispatchToken.dispatchId,true,null,val);}}catch(e3){}
-            return val;
-          },function(err){
-            try{if(dispatchToken&&dispatchToken.dispatchId&&typeof globalThis.__AG_METER_ON_SEND_RESULT__==="function"){globalThis.__AG_METER_ON_SEND_RESULT__(dispatchToken.dispatchId,false,err);}}catch(e4){}
-            throw err;
-          });
-        }
-        try{if(dispatchToken&&dispatchToken.dispatchId&&typeof globalThis.__AG_METER_ON_SEND_RESULT__==="function"){globalThis.__AG_METER_ON_SEND_RESULT__(dispatchToken.dispatchId,true,null,res);}}catch(e5){}
-        return res;
+        var notifyResult=function(ok,err,val){
+          try{if(dispatchToken&&dispatchToken.dispatchId&&typeof globalThis.__AG_METER_ON_SEND_RESULT__==="function"){globalThis.__AG_METER_ON_SEND_RESULT__(dispatchToken.dispatchId,ok,err,val);}}catch(_eRes){}
+        };
+        var invoke=function(payload,canFallback){
+          var res;
+          try{
+            res=origSend.call(receiver,payload,opts);
+          }catch(syncErr){
+            if(canFallback&&fallbackReq&&fallbackReq!==payload&&isMemoryInjectEncodeError(syncErr)){
+              reportMemoryFallback(api,"dispatch_sync",syncErr);
+              return invoke(fallbackReq,false);
+            }
+            notifyResult(false,syncErr);
+            throw syncErr;
+          }
+          if(res&&typeof res.then==="function"){
+            return res.then(function(val){
+              notifyResult(true,null,val);
+              return val;
+            },function(err){
+              if(canFallback&&fallbackReq&&fallbackReq!==payload&&isMemoryInjectEncodeError(err)){
+                reportMemoryFallback(api,"dispatch_encode",err);
+                return invoke(fallbackReq,false);
+              }
+              notifyResult(false,err);
+              throw err;
+            });
+          }
+          notifyResult(true,null,res);
+          return res;
+        };
+        return invoke(req,Boolean(fallbackReq&&fallbackReq!==req));
       };
+      var wrappedSend=function(req,opts){
+        if(globalThis.__AG_METER_STANDALONE_MEMORY_ENABLED__!==true)return dispatchSend.call(this,req,opts,null,null);
+        var api=globalThis.contextMeterAPI;
+        if(!api||typeof api.projectMemory!=="function"||!req||!req.cascadeId)return dispatchSend.call(this,req,opts,null,api);
+        var receiver=this, timer=null, settled=false;
+        var finish=function(memory){
+          if(settled)return;
+          settled=true;
+          if(timer){clearTimeout(timer);timer=null;}
+          var nextReq=req;
+          try{
+            if(memory&&Array.isArray(memory.notes)&&(memory.guide||memory.notes.length)){
+              var isProtoV2=Boolean(req&&typeof req.$typeName==="string"&&req.$typeName);
+              var config=req.cascadeConfig||{}, planner=config.plannerConfig||{}, custom=planner.promptSectionCustomizationConfig||{};
+              var content=["Saved preferences for this local workspace. Current user instructions take precedence.",memory.guide||""].concat(memory.notes).join("\\n");
+              var section=isProtoV2
+                ? {promptSection:{title:"local_project_memory",content:content},placement:{case:"insertAfterSection",value:"user_rules"}}
+                : {promptSection:{title:"local_project_memory",content:content},insertAfterSection:"user_rules"};
+              var nextCustom=Object.assign({},custom,{addPromptSections:(custom.addPromptSections||[]).concat([section])});
+              var nextPlanner=Object.assign({},planner,{promptSectionCustomizationConfig:nextCustom});
+              var nextConfig=Object.assign({},config,{plannerConfig:nextPlanner});
+              nextReq=Object.assign({},req,{cascadeConfig:nextConfig});
+              if(isProtoV2){
+                delete nextCustom.$typeName;
+                delete nextPlanner.$typeName;
+                delete nextConfig.$typeName;
+                delete nextReq.$typeName;
+              }
+            }
+          }catch(_eMem){
+            reportMemoryFallback(api,"build",_eMem);
+            nextReq=req;
+          }
+          return dispatchSend.call(receiver,nextReq,opts,nextReq!==req?req:null,api);
+        };
+        return new Promise(function(resolve,reject){
+          var deliver=function(memory){
+            if(settled)return;
+            try{Promise.resolve(finish(memory)).then(resolve,reject);}catch(err){reject(err);}
+          };
+          if(typeof setTimeout==="function"){timer=setTimeout(function(){deliver(null);},300);}
+          Promise.resolve().then(function(){
+            return api.projectMemory({action:"standalone-prompt",conversation:req.cascadeId});
+          }).then(function(memory){deliver(memory);},function(){deliver(null);});
+        });
+      };
+      var methodCache=null;
+      if(boundMethodCache){
+        methodCache=boundMethodCache.get(target)||null;
+        if(!methodCache){
+          methodCache=new WeakMap();
+          boundMethodCache.set(target,methodCache);
+        }
+      }
       var proxy=new Proxy(target,{
         get:function(obj,prop){
           if(prop==="__agMeterWrappedClient")return true;
           if(prop==="sendUserCascadeMessage")return wrappedSend;
           var v=Reflect.get(obj,prop,obj);
-          return typeof v==="function"?v.bind(obj):v;
+          if(typeof v!=="function")return v;
+          if(obj===target&&methodCache){
+            var cachedBound=methodCache.get(v);
+            if(!cachedBound){
+              cachedBound=v.bind(obj);
+              methodCache.set(v,cachedBound);
+            }
+            return cachedBound;
+          }
+          return v.bind(obj);
         }
       });
       if(wrappedSet)wrappedSet.add(proxy);
+      if(proxyCache){
+        proxyCache.set(target,proxy);
+        if(client!==target)proxyCache.set(client,proxy);
+        proxyCache.set(proxy,proxy);
+      }
       return proxy;
     };
+    globalThis.__JETSKI_LS_CLIENT_DECORATOR__.__agMeterOrigDecorator=prevDec;
   }catch(e){}
 })();`;
+  return _cachedMainWorldDecoratorScript;
 }
 
-/**
- * 生成上下文监控模块的 preload 注入代码（成对标记）
- */
 function generateMeterPreloadCode() {
   const mainWorldScriptLiteral = JSON.stringify(generateMainWorldDecoratorScript());
   return `\n${TAGS.METER_PRELOAD_START}
-// Context Meter v2: narrow read-only conversation scan API + cold-start main-world decorator bootstrap
 try {
   if (typeof electron_1 !== "undefined" && electron_1.webFrame && typeof electron_1.webFrame.executeJavaScript === "function") {
     var _agDecPromise = electron_1.webFrame.executeJavaScript(${mainWorldScriptLiteral}, false);
     if (_agDecPromise && typeof _agDecPromise.catch === "function") { _agDecPromise.catch(function(){}); }
   }
 } catch (_agDecErr) {}
-electron_1.contextBridge.exposeInMainWorld("contextMeterAPI", { getRuntimeInfo: () => electron_1.ipcRenderer.invoke("context-meter:runtime-info"), scan: (id, force) => electron_1.ipcRenderer.invoke("context-meter:scan", id, force === true), getTurnState: (id) => electron_1.ipcRenderer.invoke("context-meter:turn-state", id), getTokenHistory: (force, knownRevision, knownAccountKey) => electron_1.ipcRenderer.invoke("context-meter:token-history", force === true, typeof knownRevision === "string" ? knownRevision : null, typeof knownAccountKey === "string" ? knownAccountKey : null), getSessionTimeline: (id, opts) => electron_1.ipcRenderer.invoke("context-meter:session-timeline", id, opts), getQuota: (opts) => electron_1.ipcRenderer.invoke("context-meter:get-quota", opts), syncOverlay: (opts) => electron_1.ipcRenderer.invoke("context-meter:sync-overlay", opts), recordCalls: (calls) => electron_1.ipcRenderer.invoke("context-meter:record-calls", calls), getSettings: (opts) => electron_1.ipcRenderer.invoke("context-meter:get-settings", opts), saveSettings: (payload) => electron_1.ipcRenderer.invoke("context-meter:save-settings", payload), launchCli: (opts) => electron_1.ipcRenderer.invoke("context-meter:launch-cli", opts), checkUpdate: (opts) => electron_1.ipcRenderer.invoke("context-meter:check-update", opts), applyUpdate: (opts) => electron_1.ipcRenderer.invoke("context-meter:apply-update", opts), openExternal: (url) => electron_1.ipcRenderer.invoke("context-meter:open-external", url), getContextUnlockStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:context-unlock-status", opts), applyContextUnlock: (opts) => electron_1.ipcRenderer.invoke("context-meter:context-unlock-apply", opts), restoreContextUnlock: (opts) => electron_1.ipcRenderer.invoke("context-meter:context-unlock-restore", opts), restartHost: () => electron_1.ipcRenderer.invoke("context-meter:restart-host"), getEnhanceStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:enhance-status", opts), applyEnhancePatch: (payload) => electron_1.ipcRenderer.invoke("context-meter:enhance-apply", payload), restoreAllEnhance: (opts) => electron_1.ipcRenderer.invoke("context-meter:enhance-restore", opts), restartLanguageServers: () => electron_1.ipcRenderer.invoke("context-meter:restart-language-servers"), getRehydrateStatus: () => electron_1.ipcRenderer.invoke("context-meter:rehydrate-status"), applyRehydrate: () => electron_1.ipcRenderer.invoke("context-meter:rehydrate-apply"), disableRehydrate: () => electron_1.ipcRenderer.invoke("context-meter:rehydrate-disable"), restoreRehydrate: (opts) => electron_1.ipcRenderer.invoke("context-meter:rehydrate-restore", opts && opts.force === true ? { force: true } : {}), installRehydratePython: (opts) => electron_1.ipcRenderer.invoke("context-meter:rehydrate-install-python", opts), getModulesStatus: () => electron_1.ipcRenderer.invoke("context-meter:modules-status"), toggleModule: (name, enable, opts) => electron_1.ipcRenderer.invoke("context-meter:toggle-module", name, enable, opts), testProxy: (url) => electron_1.ipcRenderer.invoke("context-meter:test-proxy", url), getAccountsOverview: () => electron_1.ipcRenderer.invoke("context-meter:accounts-overview"), accountsAction: (payload) => electron_1.ipcRenderer.invoke("context-meter:accounts-action", payload), syncPricing: (opts) => electron_1.ipcRenderer.invoke("context-meter:sync-pricing", opts), openDashboardBrowser: (opts) => electron_1.ipcRenderer.invoke("context-meter:open-dashboard-browser", opts), predictNextPrompt: (payload) => electron_1.ipcRenderer.invoke("context-meter:predict-next-prompt", payload) });
+electron_1.contextBridge.exposeInMainWorld("contextMeterAPI", { getRuntimeInfo: () => electron_1.ipcRenderer.invoke("context-meter:runtime-info"), getAutoGuardStatus: () => electron_1.ipcRenderer.invoke("context-meter:autoguard-status"), applyAutoGuard: (opts) => electron_1.ipcRenderer.invoke("context-meter:autoguard-apply", opts), disableAutoGuard: () => electron_1.ipcRenderer.invoke("context-meter:autoguard-disable"), restoreAutoGuard: (opts) => electron_1.ipcRenderer.invoke("context-meter:autoguard-restore", opts && opts.force === true ? { force: true } : {}), probeDiag: (payload) => electron_1.ipcRenderer.invoke("context-meter:diag-probe", payload), scan: (id, force) => electron_1.ipcRenderer.invoke("context-meter:scan", id, force === true), getTurnState: (id) => electron_1.ipcRenderer.invoke("context-meter:turn-state", id), quotaAutoStartAction: (opts) => electron_1.ipcRenderer.invoke("context-meter:quota-autostart-action", opts), getTokenHistory: (force, knownRevision, knownAccountKey) => electron_1.ipcRenderer.invoke("context-meter:token-history", force === true, typeof knownRevision === "string" ? knownRevision : null, typeof knownAccountKey === "string" ? knownAccountKey : null), getSessionTimeline: (id, opts) => electron_1.ipcRenderer.invoke("context-meter:session-timeline", id, opts), getQuota: (opts) => electron_1.ipcRenderer.invoke("context-meter:get-quota", opts), getQuotaLedger: (opts) => electron_1.ipcRenderer.invoke("context-meter:get-quota-ledger", opts), syncOverlay: (opts) => electron_1.ipcRenderer.invoke("context-meter:sync-overlay", opts), recordCalls: (calls) => electron_1.ipcRenderer.invoke("context-meter:record-calls", calls), recordTaskQuota: (payload) => electron_1.ipcRenderer.invoke("context-meter:record-task-quota", payload), syncDailyUsageCompare: (payload) => electron_1.ipcRenderer.invoke("context-meter:sync-daily-usage-compare", payload), getConnectorNames: () => electron_1.ipcRenderer.invoke("context-meter:connector-names"), personalInstructions: (payload) => electron_1.ipcRenderer.invoke("context-meter:personal-instructions", payload), projectMemory: (payload) => electron_1.ipcRenderer.invoke("context-meter:project-memory", payload), getSettings: (opts) => electron_1.ipcRenderer.invoke("context-meter:get-settings", opts), saveSettings: (payload) => electron_1.ipcRenderer.invoke("context-meter:save-settings", payload), getStarBadgeStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:star-badge-status", opts), verifyStarBadge: (payload) => electron_1.ipcRenderer.invoke("context-meter:star-badge-verify", payload), getCommunitySubmitStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:community-submit-status", opts), startCommunityGithubAuth: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-auth-start", payload), pollCommunityGithubAuth: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-auth-poll", payload), cancelCommunityGithubAuth: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-auth-cancel", payload), disconnectCommunityGithubAuth: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-auth-disconnect", payload), submitCommunityIssue: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-submit-issue", payload), submitCommunityPr: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-submit-pr", payload), getCommunityLoungeFeed: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-lounge-feed", payload), postCommunityLoungeComment: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-lounge-comment", payload), uploadCommunityImage: (payload) => electron_1.ipcRenderer.invoke("context-meter:community-upload-image", payload), launchCli: (opts) => electron_1.ipcRenderer.invoke("context-meter:launch-cli", opts), checkUpdate: (opts) => electron_1.ipcRenderer.invoke("context-meter:check-update", opts), applyUpdate: (opts) => electron_1.ipcRenderer.invoke("context-meter:apply-update", opts), openExternal: (url) => electron_1.ipcRenderer.invoke("context-meter:open-external", url), getContextUnlockStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:context-unlock-status", opts), applyContextUnlock: (opts) => electron_1.ipcRenderer.invoke("context-meter:context-unlock-apply", opts), restoreContextUnlock: (opts) => electron_1.ipcRenderer.invoke("context-meter:context-unlock-restore", opts), getCloudCodeContextStatus: () => electron_1.ipcRenderer.invoke("context-meter:cloudcode-context-status"), saveCloudCodeContextConfig: (payload) => electron_1.ipcRenderer.invoke("context-meter:cloudcode-context-save", payload), customModels: (payload) => electron_1.ipcRenderer.invoke("context-meter:custom-models", payload), getSwarmSessionStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:swarm-session-status", typeof opts === "string" ? { conversationId: opts } : opts), restartHost: () => electron_1.ipcRenderer.invoke("context-meter:restart-host"), getEnhanceStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:enhance-status", opts), applyEnhancePatch: (payload) => electron_1.ipcRenderer.invoke("context-meter:enhance-apply", payload), restoreAllEnhance: (opts) => electron_1.ipcRenderer.invoke("context-meter:enhance-restore", opts), restartLanguageServers: () => electron_1.ipcRenderer.invoke("context-meter:restart-language-servers"), getRehydrateStatus: () => electron_1.ipcRenderer.invoke("context-meter:rehydrate-status"), applyRehydrate: () => electron_1.ipcRenderer.invoke("context-meter:rehydrate-apply"), disableRehydrate: () => electron_1.ipcRenderer.invoke("context-meter:rehydrate-disable"), restoreRehydrate: (opts) => electron_1.ipcRenderer.invoke("context-meter:rehydrate-restore", opts && opts.force === true ? { force: true } : {}), installRehydratePython: (opts) => electron_1.ipcRenderer.invoke("context-meter:rehydrate-install-python", opts), getAntiSilenceNudgeStatus: () => electron_1.ipcRenderer.invoke("context-meter:anti-silence-nudge-status"), applyAntiSilenceNudge: () => electron_1.ipcRenderer.invoke("context-meter:anti-silence-nudge-apply"), disableAntiSilenceNudge: () => electron_1.ipcRenderer.invoke("context-meter:anti-silence-nudge-disable"), getModulesStatus: () => electron_1.ipcRenderer.invoke("context-meter:modules-status"), toggleModule: (name, enable, opts) => electron_1.ipcRenderer.invoke("context-meter:toggle-module", name, enable, opts), testProxy: (url) => electron_1.ipcRenderer.invoke("context-meter:test-proxy", url), getAccountsOverview: () => electron_1.ipcRenderer.invoke("context-meter:accounts-overview"), accountsAction: (payload) => electron_1.ipcRenderer.invoke("context-meter:accounts-action", payload), syncPricing: (opts) => electron_1.ipcRenderer.invoke("context-meter:sync-pricing", opts), openDashboardBrowser: (opts) => electron_1.ipcRenderer.invoke("context-meter:open-dashboard-browser", opts), predictNextPrompt: (payload) => electron_1.ipcRenderer.invoke("context-meter:predict-next-prompt", payload), translateWorkSteps: (payload) => electron_1.ipcRenderer.invoke("context-meter:translate-work-steps", payload), syncWorkStepsRule: (payload) => electron_1.ipcRenderer.invoke("context-meter:sync-work-steps-rule", payload), getHostGuardStatus: (opts) => electron_1.ipcRenderer.invoke("context-meter:host-guard-status", opts), hostGuardAction: (payload) => electron_1.ipcRenderer.invoke("context-meter:host-guard-action", payload), hostTheme: (payload) => electron_1.ipcRenderer.invoke("context-meter:host-theme", payload), hostInstallPath: (payload) => electron_1.ipcRenderer.invoke("context-meter:host-install-path", payload), getSessionExportMeta: (payload) => electron_1.ipcRenderer.invoke("context-meter:export-session-meta", payload), exportSession: (payload) => electron_1.ipcRenderer.invoke("context-meter:export-session", payload), exportLedger: (payload) => electron_1.ipcRenderer.invoke("context-meter:export-ledger", payload), revealLocalFile: (payload) => electron_1.ipcRenderer.invoke("context-meter:reveal-local-file", payload), readContextItem: (itemId) => electron_1.ipcRenderer.invoke("context-meter:read-context-item", typeof itemId === "string" ? { itemId } : itemId), revealContextItem: (itemId) => electron_1.ipcRenderer.invoke("context-meter:reveal-context-item", typeof itemId === "string" ? { itemId } : itemId), readSessionFile: (payload) => electron_1.ipcRenderer.invoke("context-meter:read-session-file", payload), getPluginState: (opts) => electron_1.ipcRenderer.invoke("context-meter:get-plugin-state", opts), stageNativeContextMenu: (payload) => electron_1.ipcRenderer.send("context-meter:stage-native-context-menu", payload), onNativeContextMenuAction: (cb) => { if (typeof cb !== "function") return () => {}; const h = (_e, data) => { try { cb(data); } catch {} }; electron_1.ipcRenderer.on("context-meter:native-context-menu-action", h); return () => { try { electron_1.ipcRenderer.removeListener("context-meter:native-context-menu-action", h); } catch {} }; }, windowDragAction: (payload) => electron_1.ipcRenderer.invoke("context-meter:window-drag-action", payload), openLocalFile: (payload) => electron_1.ipcRenderer.invoke("context-meter:open-local-file", payload), probeLocalHtml: (payload) => electron_1.ipcRenderer.invoke("context-meter:probe-local-html", payload), openContextItem: (payload, mode) => electron_1.ipcRenderer.invoke("context-meter:open-context-item", typeof payload === "string" ? { itemId: payload, mode: typeof mode === "string" ? mode : "default" } : (payload || {})), workspaceFs: (payload) => electron_1.ipcRenderer.invoke("context-meter:workspace-fs", payload), readWorkspaceFile: (payload) => electron_1.ipcRenderer.invoke("context-meter:read-workspace-file", payload), writeWorkspaceFile: (payload) => electron_1.ipcRenderer.invoke("context-meter:write-workspace-file", payload), composerDrafts: (payload) => electron_1.ipcRenderer.invoke("context-meter:composer-drafts", payload), listSiblingMedia: (payload) => electron_1.ipcRenderer.invoke("context-meter:list-sibling-media", payload), readLocalMedia: (payload) => electron_1.ipcRenderer.invoke("context-meter:read-local-media", payload), visualExplainConfig: (payload) => electron_1.ipcRenderer.invoke("context-meter:visual-explain-config", payload), visualExplainEnv: (payload) => electron_1.ipcRenderer.invoke("context-meter:visual-explain-env", payload), sessionBatchAction: (payload) => electron_1.ipcRenderer.invoke("context-meter:session-batch-action", payload), getSessionStorageStats: (payload) => electron_1.ipcRenderer.invoke("context-meter:session-storage-stats", payload), reclaimSessionStorage: (payload) => electron_1.ipcRenderer.invoke("context-meter:session-storage-reclaim", payload), querySessionSearch: (payload) => electron_1.ipcRenderer.invoke("context-meter:session-search-query", payload), sessionTagsAction: (payload) => electron_1.ipcRenderer.invoke("context-meter:session-tags-action", payload), sessionBookmarksAction: (payload) => electron_1.ipcRenderer.invoke("context-meter:session-bookmarks-action", payload), openCodeSnippetInEditor: (payload) => electron_1.ipcRenderer.invoke("context-meter:code-snippet-open-editor", payload), configBackupSync: (route, body) => electron_1.ipcRenderer.invoke("context-meter:config-backup-sync", typeof route === "object" && route !== null ? route : { route: String(route || ""), body: body && typeof body === "object" ? body : {} }), windowDragMove: (payload) => electron_1.ipcRenderer.send("context-meter:window-drag-move", payload) });
+try {
+  if (typeof process !== "undefined" && process.isMainFrame && typeof location !== "undefined" && (location.hostname === "127.0.0.1" || location.hostname === "localhost")) {
+    try {
+      const _cvIcons = require("./model-icons");
+      if (_cvIcons && typeof _cvIcons.installModelIcons === "function") {
+        _cvIcons.installModelIcons(_cvIcons.MODEL_ICON_SPRITE, () => {
+          try { return electron_1.ipcRenderer.sendSync("context-meter:custom-model-labels-sync") || []; } catch { return []; }
+        });
+      }
+    } catch (_cvIconErr) {}
+    try {
+      const _cvRoles = electron_1.ipcRenderer.sendSync("context-meter:custom-role-ids-sync");
+      if (_cvRoles && ((Array.isArray(_cvRoles.orchestrators) && _cvRoles.orchestrators.length > 0) || (Array.isArray(_cvRoles.executors) && _cvRoles.executors.length > 0))) {
+        const _cvPicker = require("./role-picker").installRolePicker;
+        if (typeof _cvPicker === "function") {
+          if (electron_1.contextBridge && typeof electron_1.contextBridge.executeInMainWorld === "function") {
+            electron_1.contextBridge.executeInMainWorld({ func: _cvPicker, args: [_cvRoles] });
+          } else if (electron_1.webFrame && typeof electron_1.webFrame.executeJavaScript === "function") {
+            electron_1.webFrame.executeJavaScript("(" + _cvPicker.toString() + ")(" + JSON.stringify(_cvRoles) + ")", false).catch(function(){});
+          }
+        }
+      }
+    } catch (_cvRoleErr) {}
+  }
+} catch (_cvPreloadErr) {}
 ${TAGS.METER_PRELOAD_END}\n`;
 }
 
-/**
- * 生成桌面端汉化与品牌控制注入代码（仅对桌面端 DOM 进行处理，不篡改系统提示词与后端逻辑）
- */
 function generateChinesePreloadCode(dictContent, runtimeContent) {
   return `\n${TAGS.CHINESE_START}
 (function() {
   try {
-    // 默认 fail-closed：未确认明确开启时不执行汉化（PR #11 / PR #12）
     var _i18nConfig = { enabled: false, language: 'en', brandTitle: 'english' };
     var _resolved = false;
     try {
@@ -382,44 +1045,35 @@ function generateChinesePreloadCode(dictContent, runtimeContent) {
 ${TAGS.CHINESE_END}\n`;
 }
 
-/**
- * 原位手术刀清洗 utils.js
- * 规则：
- * 1. 优先通过成对标记精准删除 Proxy 与 Meter 注入；
- * 2. 对历史无标记的代码执行严格白名单特征清洗；
- * 3. 绝不盲目基于缩进或 titleBarStyle 猜测删除无关代码；
- * 4. 必须验证最终 JS 语法合法性。
- */
+function escapeRegExpLiteral(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function cleanUtilsSource(source) {
   if (!source || typeof source !== 'string') return source;
   let code = source;
 
-  // 1. 精准移除成对标记内容
-  const proxyRegex = new RegExp(`\\r?\\n?[ \\t]*${TAGS.PROXY_START}[\\s\\S]*?${TAGS.PROXY_END}\\r?\\n?`, 'g');
+  const proxyRegex = new RegExp(`\\r?\\n?[ \\t]*${escapeRegExpLiteral(TAGS.PROXY_START)}[\\s\\S]*?${escapeRegExpLiteral(TAGS.PROXY_END)}\\r?\\n?`, 'g');
   code = code.replace(proxyRegex, '\n');
 
-  const meterRegex = new RegExp(`\\r?\\n?[ \\t]*${TAGS.METER_UTILS_START}[\\s\\S]*?${TAGS.METER_UTILS_END}\\r?\\n?`, 'g');
+  const meterRegex = new RegExp(`\\r?\\n?[ \\t]*${escapeRegExpLiteral(TAGS.METER_UTILS_START)}[\\s\\S]*?${escapeRegExpLiteral(TAGS.METER_UTILS_END)}\\r?\\n?`, 'g');
   code = code.replace(meterRegex, '\n');
 
-  // 2. 清洗历史未打标记的 ContextMeter 注入（严格特征匹配，防止破坏第三方）
-  const storageFallbackLine = '    if (storageManager) globalThis.__agDefaultStorageManager = storageManager; else if (globalThis.__agDefaultStorageManager) storageManager = globalThis.__agDefaultStorageManager;';
   code = code
-    .replace(/\s*try\s*\{\s*require\("\.\/meter-main"\)\.ensureProxyEnvironment\(process\.env\);\s*\}\s*catch\s*\{\}\r?\n?/g, '')
-    .replace(/\s*try\s*\{\s*require\("\.\/meter-main"\)\.ensureProxyEnvironment\(env\);\s*\}\s*catch\s*\{\}\r?\n?/g, '')
-    .replace('\n' + storageFallbackLine, '')
-    .replace(/[ \t]*require\("\.\/meter-main"\)\.installContextMeter\(win\);?[ \t]*\r?\n?/g, '')
-    .replace(/\n\s*try\s*\{\s*require\("\.\/meter-main"\)\.installContextMeter\(wins\[0\]\);[\s\S]*?\}\s*catch\s*\{\}/g, '')
-    .replace(/const _mWin = createWindow\(`\$\{constants_1\.WINDOW_ORIGIN\}:\$\{port\}\/`\);\s*\n\s*try\s*\{\s*require\("\.\/meter-main"\)\.installContextMeter\(_mWin\);[\s\S]*?\}\s*catch\s*\{\}/g, 'createWindow(`${constants_1.WINDOW_ORIGIN}:${port}/`);');
+    .replace(/\s*try\s*\{\s*require\(["']\.\/meter-main["']\)\.ensureProxyEnvironment\(process\.env\);?\s*\}\s*catch\s*(?:\([^)]*\))?\s*\{\s*\}\r?\n?/g, '')
+    .replace(/\s*try\s*\{\s*require\(["']\.\/meter-main["']\)\.ensureProxyEnvironment\(env\);?\s*\}\s*catch\s*(?:\([^)]*\))?\s*\{\s*\}\r?\n?/g, '')
+    .replace(/\r?\n[ \t]*if\s*\(\s*storageManager\s*\)\s*globalThis\.__agDefaultStorageManager\s*=\s*storageManager;\s*else\s+if\s*\(\s*globalThis\.__agDefaultStorageManager\s*\)\s*storageManager\s*=\s*globalThis\.__agDefaultStorageManager;?[ \t]*/g, '')
+    .replace(/[ \t]*(?:try\s*\{\s*)?require\(["']\.\/meter-main["']\)\.installContextMeter\(\s*win\s*\);?(?:\s*\}\s*catch\s*(?:\([^)]*\))?\s*\{\s*\})?[ \t]*\r?\n?/g, '')
+    .replace(/\r?\n?[ \t]*try\s*\{\s*url\s*=\s*await\s*require\(["']\.\/meter-main["']\)\.resolveStaleHubUrlBeforeLoad\([^)]*\);?\s*\}\s*catch\s*(?:\([^)]*\))?\s*\{\s*\}[ \t]*\r?\n?/g, '')
+    .replace(/\r?\n?[ \t]*try\s*\{\s*require\(["']\.\/meter-main["']\)\.installContextMeter\(\s*wins\[0\]\s*\);[\s\S]*?\}\s*catch\s*(?:\([^)]*\))?\s*\{\s*\}/g, '')
+    .replace(/\b(?:const|let|var)\s+_mWin\s*=\s*(createWindow\([^;\r\n]*\));?\s*try\s*\{\s*require\(["']\.\/meter-main["']\)\.installContextMeter\(\s*_mWin\s*\);[\s\S]*?\}\s*catch\s*(?:\([^)]*\))?\s*\{\s*\}/g, '$1;');
 
-  // 仅删除带有插件特定 8 空格缩进的注入行，若宿主原有自包含 autoHideMenuBar 则保留
-  code = code.replace(/\n {8}autoHideMenuBar:\s*true,/, '');
+  code = code.replace(/\r?\n[ \t]*autoHideMenuBar\s*:\s*true\s*,?[ \t]*(?=\r?\n|$)/g, '');
+  code = code.replace(/(titleBarStyle\s*:\s*["']hidden["']\s*,\s*)autoHideMenuBar\s*:\s*true\s*,\s*/g, '$1');
 
   return code;
 }
 
-/**
- * 原位手术刀清洗 preload.js
- */
 function cleanPreloadSource(source) {
   if (!source || typeof source !== 'string') return source;
   let code = source;
@@ -430,7 +1084,6 @@ function cleanPreloadSource(source) {
   const meterRegex = new RegExp(`\\n?\\s*${TAGS.METER_PRELOAD_START}[\\s\\S]*?${TAGS.METER_PRELOAD_END}\\n?`, 'g');
   code = code.replace(meterRegex, '\n');
 
-  // 历史未标记正则
   const legacyMeterRegex = /\r?\n?\/\/ Context Meter v2: narrow read-only conversation scan API\r?\nelectron_1\.contextBridge\.exposeInMainWorld\("contextMeterAPI",\s*\{[\s\S]*?\}\);\r?\n?/g;
   code = code.replace(legacyMeterRegex, '\n');
 
@@ -441,9 +1094,6 @@ const LEGACY_WINDOW_LOAD_MARKER = '    void win.loadURL(url);';
 const HUB_WINDOW_LOAD_RE = /^[ \t]+(?:(?:void|await)[ \t]+)?(?:loadHubWindowUrl|[\w$]+\.loadHubWindowUrl|\(0,\s*[\w$.]+\.loadHubWindowUrl\))\(\s*win\s*,\s*url(?:\s*,(?:[^)\r\n]*|\s*\{[^{}();]*\}))?\s*\);[ \t]*\r?$/gm;
 const CREATE_WINDOW_LOAD_URL_RE = /^[ \t]+(?:void|await)[ \t]+win\.loadURL\(\s*url\s*\);[ \t]*\r?$/gm;
 
-/**
- * 提取 dist/utils.js 中 function createWindow(...) { ... } 的函数体范围，用于受控回退匹配。
- */
 function extractCreateWindowSpan(source) {
   if (!source || typeof source !== 'string') return null;
   const sigMatch = /\bfunction\s+createWindow\s*\([^)]*\)\s*\{/.exec(source);
@@ -489,9 +1139,6 @@ function extractCreateWindowSpan(source) {
   return null;
 }
 
-/**
- * 检查窗口加载锚点匹配详情（返回 unique / missing / ambiguous 状态）。
- */
 function inspectWindowLoadAnchors(cleanUtils) {
   if (!cleanUtils || typeof cleanUtils !== 'string') {
     return { target: null, status: 'missing', count: 0 };
@@ -517,8 +1164,6 @@ function inspectWindowLoadAnchors(cleanUtils) {
     return { target: null, status: 'ambiguous', count: matches.length };
   }
 
-  // Pass 2: 仅当无 legacy/loadHubWindowUrl 命中时，限定在 createWindow 函数体内查找 void/await win.loadURL(url);
-  // 绝不全局匹配，防止误命中 loadHubWindowUrl / invokeWindowLoadUrl 等辅助函数内的 await win.loadURL(...)。
   const span = extractCreateWindowSpan(cleanUtils);
   if (span) {
     const body = cleanUtils.slice(span.start, span.end);
@@ -543,18 +1188,10 @@ function inspectWindowLoadAnchors(cleanUtils) {
   return { target: null, status: 'missing', count: 0 };
 }
 
-/**
- * 定位 dist/utils.js 中 createWindow 末尾的唯一窗口加载语句。
- * 同时兼容历史版本（void win.loadURL(url);）与 Antigravity 2.34.0+（void loadHubWindowUrl(win, url, ...); / createWindow 内 await win.loadURL(url);）。
- * 若缺失或出现多个候选（存在歧义），严格返回 null（fail-closed）。
- */
 function findWindowLoadHookTarget(cleanUtils) {
   return inspectWindowLoadAnchors(cleanUtils).target;
 }
 
-/**
- * 在唯一窗口加载语句之前插入 windowLoadHook，完整保留宿主原有加载调用（含 skipBootstrapMint 等参数）。
- */
 function injectWindowLoadHook(utilsCode, windowLoadHook) {
   const target = findWindowLoadHookTarget(utilsCode);
   if (!target) {
@@ -563,9 +1200,6 @@ function injectWindowLoadHook(utilsCode, windowLoadHook) {
   return utilsCode.slice(0, target.index) + windowLoadHook + utilsCode.slice(target.index);
 }
 
-/**
- * 分阶段诊断清洗后 utils.js 的结构合法性与 JS 语法，供 CLI 与安装器明确回报失败阶段。
- */
 function diagnoseCleanStructure(cleanUtils) {
   if (!cleanUtils || typeof cleanUtils !== 'string') {
     return { ok: false, stage: 'empty_source', reason: 'dist/utils.js 内容为空或不可读' };
@@ -573,7 +1207,8 @@ function diagnoseCleanStructure(cleanUtils) {
   if (
     cleanUtils.includes('installContextMeter') ||
     cleanUtils.includes(TAGS.PROXY_START) ||
-    cleanUtils.includes(TAGS.METER_UTILS_START)
+    cleanUtils.includes(TAGS.METER_UTILS_START) ||
+    cleanUtils.includes('resolveStaleHubUrlBeforeLoad')
   ) {
     return { ok: false, stage: 'residual_plugin_trace', reason: '清洗后仍残留旧版插件注入标记' };
   }
@@ -602,23 +1237,345 @@ function diagnoseCleanStructure(cleanUtils) {
   return { ok: true, stage: 'ok', anchorKind: anchorInfo.target.kind, reason: 'ok' };
 }
 
-/**
- * 校验清洗后的 utils 结构合法性与 JavaScript 语法
- */
+function generateCustomModelsLsPreludeCode() {
+  return `    ${TAGS.CUSTOM_MODELS_LS_PRELUDE_START}
+    let _cvEndpoint = null;
+    try {
+      _cvEndpoint = await require("./meter-main").resolveCustomModelsLsEndpointIfEnabled();
+    } catch (_cvPreErr) {}
+    ${TAGS.CUSTOM_MODELS_LS_PRELUDE_END}`;
+}
+
+function generateCustomModelsLsCode() {
+  return `        ${TAGS.CUSTOM_MODELS_LS_START}
+        try {
+          if (_cvEndpoint && typeof _cvEndpoint === "string" && /^http:\\/\\/127\\.0\\.0\\.1:\\d+$/.test(_cvEndpoint)) {
+            if (!args.includes("--inference_api_server_url")) {
+              args.push("--inference_api_server_url", _cvEndpoint);
+            }
+            for (const _cvKey of ["--cloud_code_endpoint", "--api_server_url"]) {
+              const _cvIdx = args.indexOf(_cvKey);
+              if (_cvIdx >= 0 && _cvIdx + 1 < args.length) args[_cvIdx + 1] = _cvEndpoint;
+            }
+          }
+        } catch (_cvLsErr) {}
+        ${TAGS.CUSTOM_MODELS_LS_END}`;
+}
+
+function cleanLanguageServerSource(source) {
+  if (!source || typeof source !== 'string') return source;
+  const pairs = [
+    [TAGS.CUSTOM_MODELS_LS_PRELUDE_START, TAGS.CUSTOM_MODELS_LS_PRELUDE_END],
+    [TAGS.CUSTOM_MODELS_LS_START, TAGS.CUSTOM_MODELS_LS_END]
+  ];
+  let out = source;
+  for (const [sTag, eTag] of pairs) {
+    const escapedStart = sTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedEnd = eTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\r?\\n?[ \\t]*${escapedStart}[\\s\\S]*?${escapedEnd}[ \\t]*(?=\\r?\\n|$)`, 'g');
+    out = out.replace(re, '');
+  }
+  out = out.replace(
+    /const isSelfRestart = \(code === LS_RESTART_EXIT_CODE && !signal\) \|\| \(Boolean\(global\.__AG_METER_PLANNED_LS_RESTART__\) && \(\(global\.__AG_METER_PLANNED_LS_RESTART__ = false\), true\)\); \/\* AG_CV_PLANNED_RESTART \*\//g,
+    'const isSelfRestart = code === LS_RESTART_EXIT_CODE && !signal;'
+  );
+  return out;
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'new',
+  'await',
+  'yield',
+  'else',
+  'do'
+]);
+
+function isRegexAllowedBeforeSlash(source, slashIdx) {
+  let i = slashIdx - 1;
+  while (i >= 0 && /\s/.test(source[i])) i -= 1;
+  if (i < 0) return true;
+  const prev = source[i];
+  if ('([{,;:=!&|?+-*%^~<>'.includes(prev)) return true;
+  if (/[A-Za-z0-9_$]/.test(prev)) {
+    let start = i;
+    while (start > 0 && /[A-Za-z0-9_$]/.test(source[start - 1])) start -= 1;
+    const word = source.slice(start, i + 1);
+    return REGEX_PRECEDING_KEYWORDS.has(word);
+  }
+  return false;
+}
+
+function advanceLexicalSkip(source, i, limitEnd, state) {
+  const ch = source[i];
+  const next = i + 1 < limitEnd ? source[i + 1] : '';
+  if (state.inLineComment) {
+    if (ch === '\n') state.inLineComment = false;
+    return i + 1;
+  }
+  if (state.inBlockComment) {
+    if (ch === '*' && next === '/') {
+      state.inBlockComment = false;
+      return i + 2;
+    }
+    return i + 1;
+  }
+  if (state.inRegex) {
+    if (state.escaped) {
+      state.escaped = false;
+      return i + 1;
+    }
+    if (ch === '\\') {
+      state.escaped = true;
+      return i + 1;
+    }
+    if (ch === '[') {
+      state.inRegexClass = true;
+      return i + 1;
+    }
+    if (ch === ']') {
+      state.inRegexClass = false;
+      return i + 1;
+    }
+    if (ch === '/' && !state.inRegexClass) {
+      state.inRegex = false;
+      return i + 1;
+    }
+    if (ch === '\n') {
+      state.inRegex = false;
+      state.inRegexClass = false;
+    }
+    return i + 1;
+  }
+  if (state.inSingle || state.inDouble) {
+    if (state.escaped) {
+      state.escaped = false;
+      return i + 1;
+    }
+    if (ch === '\\') {
+      state.escaped = true;
+      return i + 1;
+    }
+    if (state.inSingle && ch === '\'') state.inSingle = false;
+    else if (state.inDouble && ch === '"') state.inDouble = false;
+    return i + 1;
+  }
+  if (state.inTemplate) {
+    if (state.escaped) {
+      state.escaped = false;
+      return i + 1;
+    }
+    if (ch === '\\') {
+      state.escaped = true;
+      return i + 1;
+    }
+    if (ch === '`') {
+      state.inTemplate = false;
+      return i + 1;
+    }
+    if (ch === '$' && next === '{') {
+      state.inTemplate = false;
+      state.templateExprDepthStack.push(0);
+      return i + 2;
+    }
+    return i + 1;
+  }
+  if (ch === '/' && next === '/') {
+    state.inLineComment = true;
+    return i + 2;
+  }
+  if (ch === '/' && next === '*') {
+    state.inBlockComment = true;
+    return i + 2;
+  }
+  if (ch === '\'') {
+    state.inSingle = true;
+    return i + 1;
+  }
+  if (ch === '"') {
+    state.inDouble = true;
+    return i + 1;
+  }
+  if (ch === '`') {
+    state.inTemplate = true;
+    return i + 1;
+  }
+  if (ch === '/' && isRegexAllowedBeforeSlash(source, i)) {
+    state.inRegex = true;
+    state.inRegexClass = false;
+    return i + 1;
+  }
+  if (state.templateExprDepthStack.length > 0) {
+    if (ch === '{') {
+      state.templateExprDepthStack[state.templateExprDepthStack.length - 1] += 1;
+      return i + 1;
+    }
+    if (ch === '}') {
+      const top = state.templateExprDepthStack[state.templateExprDepthStack.length - 1];
+      if (top === 0) {
+        state.templateExprDepthStack.pop();
+        state.inTemplate = true;
+        return i + 1;
+      }
+      state.templateExprDepthStack[state.templateExprDepthStack.length - 1] = top - 1;
+      return i + 1;
+    }
+  }
+  return -1;
+}
+
+function createLexicalState() {
+  return {
+    inSingle: false,
+    inDouble: false,
+    inTemplate: false,
+    inLineComment: false,
+    inBlockComment: false,
+    inRegex: false,
+    inRegexClass: false,
+    escaped: false,
+    templateExprDepthStack: []
+  };
+}
+
+function findMatchingDelimiterIndex(source, openIndex, openChar, closeChar, limitEnd = source.length) {
+  if (openIndex < 0 || openIndex >= limitEnd || source[openIndex] !== openChar) return -1;
+  const state = createLexicalState();
+  let depth = 1;
+  let i = openIndex + 1;
+  while (i < limitEnd) {
+    const skipped = advanceLexicalSkip(source, i, limitEnd, state);
+    if (skipped !== -1) {
+      i = skipped;
+      continue;
+    }
+    const ch = source[i];
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findCodeMatchInSpan(source, start, end, stickyPattern) {
+  const state = createLexicalState();
+  let i = start;
+  while (i < end) {
+    const skipped = advanceLexicalSkip(source, i, end, state);
+    if (skipped !== -1) {
+      i = skipped;
+      continue;
+    }
+    if (state.templateExprDepthStack.length === 0) {
+      stickyPattern.lastIndex = i;
+      const m = stickyPattern.exec(source);
+      if (m && m.index === i && i + m[0].length <= end) {
+        const prevChar = i > start ? source[i - 1] : '';
+        if (!prevChar || !/[A-Za-z0-9_$]/.test(prevChar)) {
+          return { index: i, match: m };
+        }
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function injectCustomModelsLsHook(source) {
+  if (!source || typeof source !== 'string') return { source, injected: false };
+  const cleaned = cleanLanguageServerSource(source);
+  const fnHeadMatch = /\basync\s+function\s+startLanguageServer\s*\(/.exec(cleaned);
+  if (!fnHeadMatch) return { source: cleaned, injected: false };
+  const openParenIdx = fnHeadMatch.index + fnHeadMatch[0].length - 1;
+  const closeParenIdx = findMatchingDelimiterIndex(cleaned, openParenIdx, '(', ')');
+  if (closeParenIdx < 0) return { source: cleaned, injected: false };
+  let fnOpenBraceIdx = closeParenIdx + 1;
+  while (fnOpenBraceIdx < cleaned.length && /\s/.test(cleaned[fnOpenBraceIdx])) {
+    fnOpenBraceIdx += 1;
+  }
+  if (cleaned[fnOpenBraceIdx] !== '{') return { source: cleaned, injected: false };
+  const fnBodyStart = fnOpenBraceIdx + 1;
+  const fnCloseBraceIdx = findMatchingDelimiterIndex(cleaned, fnOpenBraceIdx, '{', '}');
+  if (fnCloseBraceIdx < 0) return { source: cleaned, injected: false };
+
+  const argsDecl = findCodeMatchInSpan(cleaned, fnBodyStart, fnCloseBraceIdx, /(?:const|let|var)\s+args\s*=\s*\[/y);
+  if (!argsDecl) return { source: cleaned, injected: false };
+  const arrayOpenIdx = argsDecl.index + argsDecl.match[0].length - 1;
+  const arrayCloseIdx = findMatchingDelimiterIndex(cleaned, arrayOpenIdx, '[', ']', fnCloseBraceIdx);
+  if (arrayCloseIdx < 0) return { source: cleaned, injected: false };
+
+  let argsClosePos = arrayCloseIdx + 1;
+  let semiProbe = argsClosePos;
+  while (semiProbe < fnCloseBraceIdx && (cleaned[semiProbe] === ' ' || cleaned[semiProbe] === '\t')) {
+    semiProbe += 1;
+  }
+  if (semiProbe < fnCloseBraceIdx && cleaned[semiProbe] === ';') {
+    argsClosePos = semiProbe + 1;
+  }
+
+  const spawnMatch = findCodeMatchInSpan(cleaned, fnBodyStart, fnCloseBraceIdx, /spawnCmd\b/y);
+  if (spawnMatch && argsClosePos > spawnMatch.index) return { source: cleaned, injected: false };
+
+  const nl = cleaned.includes('\r\n') ? '\r\n' : '\n';
+  const preludeBlock = nl + generateCustomModelsLsPreludeCode().replace(/\n/g, nl);
+  const argsBlock = nl + generateCustomModelsLsCode().replace(/\n/g, nl);
+
+  const withArgs = cleaned.slice(0, argsClosePos) + argsBlock + cleaned.slice(argsClosePos);
+  let next = withArgs.slice(0, fnBodyStart) + preludeBlock + withArgs.slice(fnBodyStart);
+  next = next.replace(
+    'const isSelfRestart = code === LS_RESTART_EXIT_CODE && !signal;',
+    'const isSelfRestart = (code === LS_RESTART_EXIT_CODE && !signal) || (Boolean(global.__AG_METER_PLANNED_LS_RESTART__) && ((global.__AG_METER_PLANNED_LS_RESTART__ = false), true)); /* AG_CV_PLANNED_RESTART */'
+  );
+  if (!validateSyntax(next, 'dist/languageServer.js')) {
+    return { source: cleaned, injected: false };
+  }
+  return { source: next, injected: true };
+}
+
 function verifyCleanStructure(cleanUtils) {
   return diagnoseCleanStructure(cleanUtils).ok;
 }
 
 module.exports = {
   TAGS,
+  DEFAULT_FILE_HASH_CACHE_MAX,
+  DEFAULT_SYNTAX_CACHE_MAX,
+  DEFAULT_STALE_TMP_MAX_AGE_MS,
+  DEFAULT_SNAPSHOT_RETENTION_LIMIT,
+  normalizeCacheFilePath,
+  createBoundedFileHashCache,
+  sharedFileHashCache,
+  computeFileSha256Cached,
+  invalidateFileSha256Cache,
+  cleanupStaleTempFiles,
+  pruneSnapshotsDir,
+  createBoundedSyntaxCache,
+  sharedSyntaxCache,
   validateSyntax,
+  inspectSyntax,
+  getSyntaxCacheStats,
+  clearSyntaxCacheForTest,
   generateProxyUtilsCode,
   generateMeterUtilsCode,
   generateMainWorldDecoratorScript,
   generateMeterPreloadCode,
   generateChinesePreloadCode,
+  generateCustomModelsLsCode,
   cleanUtilsSource,
   cleanPreloadSource,
+  cleanLanguageServerSource,
+  injectCustomModelsLsHook,
   findWindowLoadHookTarget,
   injectWindowLoadHook,
   diagnoseCleanStructure,

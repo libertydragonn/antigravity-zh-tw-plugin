@@ -29,7 +29,7 @@ Google Antigravity 官方已內建多國語言翻譯，因此自 v2.0.0 起移�
    不影響已安裝的 Powertools）。
 6. 進階說明：看板設定頁裡的「客戶端漢化」預設關閉，請保持關閉；上下文長度解鎖、
    提示詞檔位、本地代理等進階功能預設關閉，開啟前請先看上游說明，風險自負。
-   來源：https://github.com/elviscjn-cjn/antigravity-context-viewer（MIT）
+   來源：https://github.com/elvisc06/antigravity-context-viewer（MIT）
 
 二、選用：Agy Powertools（預設不安裝）
 --------------------------------------
