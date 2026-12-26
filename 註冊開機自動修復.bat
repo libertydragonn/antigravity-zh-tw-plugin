@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Antigravity 中文化 - 註冊開機自動修復
+title Antigravity 外掛包 - 註冊開機自動修復
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PY_EXE="
@@ -28,7 +28,7 @@ if not defined PY_EXE (
   pause
   exit /b 1
 )
-echo [*] 正在註冊「登入時自動修復中文化」任務（客戶端更新後自動恢復中文）...
+echo [*] 正在註冊「登入時自動修復」任務（客戶端更新後自動恢復上下文看板）...
 echo.
 "%PY_EXE%" %PY_ARGS% "%~dp0install.py" --install-task
 set "AGZH_CODE=%ERRORLEVEL%"

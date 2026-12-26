@@ -2,9 +2,9 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Antigravity 中文化外掛 - 還原官方原版
+title Antigravity 外掛包 - 還原官方原版
 echo ============================================
-echo   Antigravity 中文化外掛 - 還原官方原版
+echo   Antigravity 外掛包 - 還原官方原版
 echo ============================================
 echo.
 set "PYTHONUTF8=1"
@@ -40,8 +40,8 @@ echo.
 if not "%AGZH_CODE%"=="0" (
   if "%AGZH_CODE%"=="4" (
     echo [X] 沒有可用於當前版本的官方備份，已拒絕還原（這是為了保護客戶端不被舊版本檔案破壞）。
-    echo     解決辦法：先雙擊「安裝中文化外掛.bat」重新生成當前版本的官方備份，再還原；
-    echo     或在 Antigravity 裡執行「重新安裝 / 修復」。
+    echo     解決辦法：先在 Antigravity 裡執行「重新安裝 / 修復」恢復官方檔案，
+    echo     再雙擊「安裝上下文看板.bat」重新生成當前版本的官方備份。
   ) else (
     echo [X] 還原失敗，錯誤碼 %AGZH_CODE%。
   )
@@ -49,7 +49,7 @@ if not "%AGZH_CODE%"=="0" (
   pause
   exit /b %AGZH_CODE%
 )
-echo [OK] 已還原，下次啟動即為官方英文版。
+echo [OK] 已還原為官方原版，下次啟動即為官方未修改版本。
 ping -n 5 127.0.0.1 >nul
 endlocal
 exit /b 0

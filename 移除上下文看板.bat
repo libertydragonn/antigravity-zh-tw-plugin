@@ -2,9 +2,9 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Antigravity 中文化外掛 - 移除上下文看板
+title Antigravity 外掛包 - 移除上下文看板
 echo ============================================
-echo   Antigravity 中文化外掛 - 移除上下文看板
+echo   Antigravity 外掛包 - 移除上下文看板
 echo ============================================
 echo.
 set "PYTHONUTF8=1"
@@ -32,16 +32,15 @@ if not defined PY_EXE (
   pause
   exit /b 1
 )
-echo [*] 正在移除上下文看板（還原官方原版後只重新安裝中文化，約 20~40 秒）...
+echo [*] 正在移除上下文看板並還原官方原版 app.asar（不影響 Powertools）...
 echo.
 "%PY_EXE%" %PY_ARGS% "%~dp0install.py" --remove-viewer
 set "AGZH_CODE=%ERRORLEVEL%"
 echo.
 if not "%AGZH_CODE%"=="0" (
-  if "%AGZH_CODE%"=="3" (
-    echo [X] 補丁與當前客戶端版本不相容。
-    echo     安裝器已【自動還原官方版本】，客戶端仍然可以正常開啟。
-    echo     請把上面的日誌檔案發給作者，等待適配。
+  if "%AGZH_CODE%"=="4" (
+    echo [X] 沒有可用於當前版本的官方備份，無法移除看板。
+    echo     請在 Antigravity 裡執行「重新安裝 / 修復」恢復官方檔案。
   ) else (
     echo [X] 執行失敗，錯誤碼 %AGZH_CODE%，詳見上方輸出與日誌。
   )
@@ -49,7 +48,7 @@ if not "%AGZH_CODE%"=="0" (
   pause
   exit /b %AGZH_CODE%
 )
-echo [OK] 上下文看板已移除，中文化保留。
+echo [OK] 上下文看板已移除，已還原為官方原版並關閉看板自動修復（不影響 Powertools）。
 echo [i] 想再裝回看板，雙擊「安裝上下文看板.bat」。
 ping -n 5 127.0.0.1 >nul
 endlocal

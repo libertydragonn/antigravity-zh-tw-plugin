@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Antigravity 中文化並啟動（macOS / Linux）
-# 客戶端更新後用它：需要時自動重新注入，然後啟動客戶端
+# Antigravity 修復並啟動（macOS / Linux）
+# 客戶端更新後用它：需要時自動修復上下文看板（並清除舊版翻譯補丁），然後啟動客戶端
 set -uo pipefail
 cd "$(dirname "$0")"
 
