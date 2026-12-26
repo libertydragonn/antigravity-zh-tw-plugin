@@ -176,7 +176,19 @@ def verify_built_zip(zip_path, top_dir, expected_ver):
 def render_release_notes(ver, zip_name, size_bytes, digest, cv_ver, pt_ver):
     size_mb = size_bytes / (1024 * 1024)
     top_dir = f"Antigravity外掛包-v{ver}"
-    if ver == "2.0.0":
+    if ver == "2.0.1":
+        changelog = (
+            "- **修復防毒軟體報毒／攔截（卡巴斯基 `PDM:Trojan.Win32.Generic`）**："
+            "上游 `antigravity-context-viewer` v1.1.85 安裝時預設會自動啟用 `hostGuard`，"
+            "寫出隱藏的 `host-guard-launcher.vbs`、寫入開機自啟登錄檔並以 WMI PowerShell 啟動背景守護進程，"
+            "易觸發防毒軟體行為攔截\n"
+            "- **預設停用上游 `hostGuard` 並清理殘留**：新增 `tools/viewer_host_guard.js`，"
+            "於執行看板安裝前預設寫入 `hostGuard.preference = 'disabled'`、`AG_HOST_GUARD_DISABLED=1`，"
+            "並自動刪除殘留的 `host-guard-launcher.vbs`；更新後自動修復改由本外掛包的「修復並啟動.bat」與選用的「註冊開機自動修復.bat」負責\n"
+            "- **保留進階選項**：若確實需要啟用上游背景守護，可設定環境變數 `AGZH_ALLOW_HOST_GUARD=1` 後再執行安裝\n"
+            "- 內建 `antigravity-context-viewer` **v" + cv_ver + "**（預設安裝，面板繁體中文）、選用 `agy-powertools` **v" + pt_ver + "**（預設不安裝）\n"
+        )
+    elif ver == "2.0.0":
         changelog = (
             "- **移除自帶翻譯功能**（[PR #1](https://github.com/libertydragonn/antigravity-zh-tw-plugin/pull/1)）："
             "移除 `dicts/`、`tools/s2tw_convert.py`、`docs/` 及舊入口 `安裝中文化外掛.bat`、`中文化並啟動.bat`；"

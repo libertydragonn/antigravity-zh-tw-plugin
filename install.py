@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Antigravity 外掛包安裝器 v2.0.0（對話上下文檢視器與 Token 用量看板 + 選用 Agy Powertools）
+Antigravity 外掛包安裝器 v2.0.1（對話上下文檢視器與 Token 用量看板 + 選用 Agy Powertools）
 =====================================================================================
 Google Antigravity 官方已內建介面翻譯，v2.0.0 起移除本外掛自帶的翻譯引擎與詞典，
 改為專注整合：
@@ -43,7 +43,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import asar  # noqa: E402
 
-TOOLKIT_VERSION = "2.0.0"
+TOOLKIT_VERSION = "2.0.1"
 UNPACK_PATTERNS = ["**/node_modules/chrome-devtools-mcp/**"]
 
 # 舊版 v1.x 中文化補丁偵測與原位清除標記
@@ -81,6 +81,7 @@ PREFS_FILE = os.path.join(USER_DIR, "prefs.json")
 VIEWER_DIR = os.path.join(HERE, "context-viewer")
 VIEWER_CLI = os.path.join(VIEWER_DIR, "cli.js")
 VIEWER_LANG_JS = os.path.join(HERE, "tools", "viewer_panel_lang.js")
+VIEWER_GUARD_JS = os.path.join(HERE, "tools", "viewer_host_guard.js")
 VIEWER_ASAR_MARK = "dist/meter-main.js"  # 看板注入後 asar 內才會出現的檔案
 NODE_MIN_VERSION = (22, 4)
 
@@ -784,12 +785,27 @@ def install_viewer(asar_path, exe, rt=None, force_mac_asar=False):
         say("[!] 找不到 Node.js 22.4 以上的執行環境，無法安裝上下文看板。")
         return False
     cmd, env, label = rt
+    viewer_env = dict(env)
+    if os.environ.get("AGZH_ALLOW_HOST_GUARD") != "1":
+        viewer_env["AG_HOST_GUARD_DISABLED"] = "1"
+        if os.path.isfile(VIEWER_GUARD_JS):
+            try:
+                code, out = _run_logged(cmd + [VIEWER_GUARD_JS], viewer_env, HERE, 60)
+                last = out.strip().splitlines()[-1] if out.strip() else ""
+                if code == 0 and last.startswith("disabled"):
+                    say("[OK] 已停用看板內建背景守護（改由本外掛包控制更新修復，避免觸發防毒行為攔截）")
+                    if "removed_vbs" in last:
+                        say("[OK] 已清除殘留的 host-guard-launcher.vbs")
+                else:
+                    say("[!] 停用看板內建背景守護未完成（繼續安裝）: %s" % last)
+            except Exception as e:
+                say("[!] 停用看板內建背景守護未完成（繼續安裝）: %s" % e)
     say("[*] 安裝對話上下文檢視器與 Token 用量看板（%s）..." % label)
     cli_args = cmd + [VIEWER_CLI, "install", "--path", asar_path, "--disk-only"]
     if force_mac_asar:
         cli_args.append("--force-mac-asar")
     try:
-        code, out = _run_logged(cli_args, env, VIEWER_DIR, 900)
+        code, out = _run_logged(cli_args, viewer_env, VIEWER_DIR, 900)
     except Exception as e:
         say("[!] 上下文看板安裝程序執行失敗: %s" % e)
         return False
@@ -800,7 +816,7 @@ def install_viewer(asar_path, exe, rt=None, force_mac_asar=False):
         return False
     say("[OK] 上下文看板已寫入 app.asar")
     try:
-        code, out = _run_logged(cmd + [VIEWER_LANG_JS, "zh-TW"], env, HERE, 120)
+        code, out = _run_logged(cmd + [VIEWER_LANG_JS, "zh-TW"], viewer_env, HERE, 120)
         last = out.strip().splitlines()[-1] if out.strip() else ""
         if last.startswith("set:"):
             say("[OK] 看板面板語言設為繁體中文")
