@@ -6,7 +6,7 @@ Google Antigravity 桌面客戶端的外掛整合包，內建「對話上下文�
 
 | 項目 | 說明 |
 | --- | --- |
-| 當前版本 | **v2.0.0** |
+| 當前版本 | **v2.0.1** |
 | 已驗證客戶端 | Antigravity **2.35.1**、**2.35.2**（v1.9.0 Windows 實測；v2.0.0 尚未於實機重測；macOS / Linux 提供同邏輯指令碼） |
 | 內建元件 | [antigravity-context-viewer](https://github.com/elvisc06/antigravity-context-viewer) v1.1.85（預設安裝，面板繁體中文）· [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) v2.20.23（選用，預設不安裝） |
 | 執行環境 | 內建 Windows 免安裝 Python 執行環境；看板與 Powertools 使用 Antigravity 內建的 Node，不必另裝 |
@@ -197,7 +197,7 @@ runtime\python.exe install.py --status
   "viewer_version": "1.1.85",
   "injected_sha256": "…",
   "injected_at": "2026-12-26 12:00:00",
-  "toolkit_version": "2.0.0"
+  "toolkit_version": "2.0.1"
 }
 ```
 
@@ -223,6 +223,12 @@ runtime\python.exe install.py --status
 ### 還原時提示「備份版本與當前客戶端不一致」
 
 還原只接受與當前客戶端版本一致的官方備份。請在 Antigravity 中執行「修復 / 重新安裝」恢復官方檔案；確認要用舊備份恢復時再加 `--force`。
+
+### 防毒軟體報毒／攔截（例如卡巴斯基 `PDM:Trojan.Win32.Generic`）
+
+`v2.0.0` 所整合的上游 `context-viewer v1.1.85` 預設會在安裝後啟用 `hostGuard`（自動建立 `host-guard-launcher.vbs`、寫入開機登錄檔並以 WMI PowerShell 啟動背景進程），容易觸發卡巴斯基等防毒軟體的行為攔截。
+
+自 **`v2.0.1`** 起，安裝器會在執行看板安裝前自動停用 `hostGuard` 並清除殘留的 `host-guard-launcher.vbs`（若確實需要啟用上游背景守護，可設定環境變數 `AGZH_ALLOW_HOST_GUARD=1` 後再執行）。若舊版檔案已被隔離，直接下載新版 `v2.0.1` 重新解壓執行即可，不需關閉防毒軟體。
 
 ### 如何徹底還原與解除安裝
 
@@ -259,6 +265,11 @@ A：`sudo xattr -rd com.apple.quarantine /Applications/Antigravity.app`；安裝
 ---
 
 ## 更新日誌
+
+### v2.0.1（2026-12-26）
+
+- **修復卡巴斯基 `PDM:Trojan.Win32.Generic` 等防毒行為誤報**：新增 `tools/viewer_host_guard.js`，在呼叫 `context-viewer/cli.js install` 前預設停用上游 `hostGuard`（寫入 `preference: 'disabled'` 與環境變數 `AG_HOST_GUARD_DISABLED=1`）並自動刪除殘留的 `host-guard-launcher.vbs`，避免安裝時自動寫出 `.vbs` 隱藏腳本、註冊登錄檔自啟與透過 WMI PowerShell 啟動背景進程
+- **保留進階選項**：更新後自動修復改由本外掛包的「修復並啟動.bat」與選用的「註冊開機自動修復.bat」處理；若確實需要上游背景守護，可設定 `AGZH_ALLOW_HOST_GUARD=1` 後安裝
 
 ### v2.0.0（2026-12-26）
 
@@ -345,6 +356,7 @@ antigravity-zh-tw-plugin/
 │   ├── build_release.py          # 打包 Release zip 與 .sha256（自動下載並校驗官方 Python 3.12 runtime）
 │   ├── vendor_context_viewer.py  # 從上游看板更新 context-viewer/ 並套用繁體相容修補
 │   ├── viewer_panel_lang.js      # 安裝時把看板面板語言設為繁體中文（不覆蓋使用者選擇）
+│   ├── viewer_host_guard.js      # 預設停用看板內建背景守護與清除殘留 .vbs（避免防毒誤報）
 │   ├── vendor_powertools.py      # 從上游 Release zip 更新 powertools/
 │   └── powertools_lang.mjs       # 第一次安裝 Powertools 時把語言設為繁體中文
 ├── .github/workflows/release.yml # 推送 v* tag 時自動打包並發布 GitHub Release

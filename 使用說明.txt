@@ -1,4 +1,4 @@
-Antigravity 外掛包 v2.0.0
+Antigravity 外掛包 v2.0.1
 ==========================
 
 Google Antigravity 官方已內建多國語言翻譯，因此自 v2.0.0 起移除本外掛自帶的翻譯引擎與詞典，
