@@ -77,7 +77,7 @@ BACKUP_META = os.path.join(BACKUP_DIR, "meta.json")
 STATE_FILE = os.path.join(USER_DIR, "state.json")
 PREFS_FILE = os.path.join(USER_DIR, "prefs.json")
 
-# 對話上下文檢視器與 Token 用量看板（elviscjn-cjn/antigravity-context-viewer，MIT）
+# 對話上下文檢視器與 Token 用量看板（elvisc06/antigravity-context-viewer，MIT）
 VIEWER_DIR = os.path.join(HERE, "context-viewer")
 VIEWER_CLI = os.path.join(VIEWER_DIR, "cli.js")
 VIEWER_LANG_JS = os.path.join(HERE, "tools", "viewer_panel_lang.js")

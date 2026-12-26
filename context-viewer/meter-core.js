@@ -59,6 +59,23 @@
     'model_placeholder_m537': 'Orchestrator (Neon)',
     'placeholder-m537': 'Orchestrator (Neon)',
     'm537': 'Orchestrator (Neon)',
+    'model_placeholder_m556': 'Gemini Helium (High)',
+    'placeholder-m556': 'Gemini Helium (High)',
+    'm556': 'Gemini Helium (High)',
+    'gemini-helium-high': 'Gemini Helium (High)',
+    'model_placeholder_m557': 'Gemini Helium (Medium)',
+    'placeholder-m557': 'Gemini Helium (Medium)',
+    'm557': 'Gemini Helium (Medium)',
+    'gemini-helium-medium': 'Gemini Helium (Medium)',
+    'model_placeholder_m558': 'Gemini Helium (Low)',
+    'placeholder-m558': 'Gemini Helium (Low)',
+    'm558': 'Gemini Helium (Low)',
+    'gemini-helium-low': 'Gemini Helium (Low)',
+    'model_placeholder_m559': 'Gemini Helium (XHigh)',
+    'placeholder-m559': 'Gemini Helium (XHigh)',
+    'm559': 'Gemini Helium (XHigh)',
+    'gemini-helium-xhigh': 'Gemini Helium (XHigh)',
+    'gemini-helium': 'Gemini Helium',
     'model_placeholder_m417': 'Gemini 4 Argon (High)',
     'm417': 'Gemini 4 Argon (High)',
     'model_placeholder_m418': 'Gemini 4 Argon (Medium)',
@@ -115,7 +132,18 @@
   function getModelPoolKey(raw, extraHint = '') {
     if (!raw && !extraHint) return 'unknown';
     const rawParts = (raw && typeof raw === 'object')
-      ? [raw.modelExactId, raw.modelId, raw.model, raw.label, raw.modelDisplayName, raw.modelLabel, raw.responseModel, raw.modelOrAlias?.model, raw.poolKey, extraHint]
+      ? [
+        raw.modelExactId, raw.model_exact_id,
+        raw.modelId, raw.model_id,
+        raw.model, raw.label,
+        raw.modelDisplayName, raw.model_display_name,
+        raw.displayName, raw.display_name,
+        raw.modelLabel, raw.model_label,
+        raw.responseModel, raw.response_model,
+        raw.modelOrAlias?.model, raw.model_or_alias?.model,
+        raw.poolKey, raw.pool_key,
+        extraHint
+      ]
       : [raw, extraHint];
     const tokens = rawParts.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim());
     if (!tokens.length) return 'unknown';
@@ -131,15 +159,24 @@
     }
     const s = expanded.join(' ').toLowerCase().trim();
     if (!s) return 'unknown';
+    if (s.includes('deepseek')) return 'deepseek';
+    if (/\b(?:qwen|qwq)\b/.test(s)) return 'qwen';
+    if (/\bgrok\b/.test(s)) return 'grok';
+    if (/\b(?:kimi|moonshot)\b/.test(s)) return 'kimi';
+    if (/\bminimax\b/.test(s)) return 'minimax';
+    if (/\b(?:glm|chatglm|zhipu)\b/.test(s)) return 'zhipu';
+    if (/\b(?:mistral|mixtral|codestral|devstral)\b/.test(s)) return 'mistral';
     if (s.includes('carbon') || s.includes('gemini-4-carbon') || s.includes('m670')) {
       return 'gemini-4-carbon';
     }
-    // 优先匹配 Argon / Orchestrator (Argon)，允许裸 gemini-pro-orchestrator 与已知变体但不吞并未知后缀
     if (s.includes('argon') || s.includes('gemini-4-argon') || s.includes('m668') || /\bgemini-pro-orchestrator(?:-(?:argon|g1(?:-pro)?))?(?![a-z0-9-])/.test(s)) {
       return 'gemini-4-argon';
     }
     if (s.includes('neon') || s.includes('gemini-4-neon')) {
       return 'gemini-4-neon';
+    }
+    if (s.includes('helium') || s.includes('gemini-helium')) {
+      return 'gemini-helium';
     }
     if (s.includes('hydrogen') || s.includes('gemini-4-hydrogen')) {
       return 'gemini-4-hydrogen';
@@ -159,15 +196,109 @@
 
   function getSharedQuotaGroupKey(raw, extraHint = '') {
     const pk = getModelPoolKey(raw, extraHint);
-    if (pk === 'gemini-4-neon' || pk === 'gemini-4-hydrogen' || pk === 'gemini-3.8-flash') return 'shared_gemini_main';
+    if (pk === 'gemini-4-neon' || pk === 'gemini-helium' || pk === 'gemini-4-hydrogen' || pk === 'gemini-3.8-flash') return 'shared_gemini_main';
     if (pk === 'claude-opus-5-5' || pk === 'claude-sonnet-5-5' || pk === 'gpt-oss-120b') return 'shared_3p_pool';
     if (pk === 'gemini-4-argon') return 'shared_gemini_argon';
     if (pk === 'gemini-4-carbon') return 'shared_gemini_carbon';
     return pk && pk !== 'unknown' ? `shared_${pk}` : 'unknown';
   }
 
-  function formatLocalDateStr(dt) {
-    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  function isDedicatedHeliumQuotaGroup(group) {
+    if (!group || typeof group !== 'object') return false;
+    if (group.poolKey === 'shared_gemini_helium' || group.sharedKey === 'shared_gemini_helium') return true;
+    const groupIdVal = String(group.groupId || group.group_id || '').trim();
+    const title = String(group.displayName || group.display_name || group.name || groupIdVal || '').trim();
+    const desc = String(group.description || '').trim();
+    const rawBuckets = Array.isArray(group.buckets)
+      ? group.buckets
+      : (Array.isArray(group.quotaBuckets) ? group.quotaBuckets : []);
+    const bucketHints = rawBuckets
+      .filter(b => b && typeof b === 'object')
+      .map(b => `${b.bucketId || b.bucket_id || b.id || ''} ${b.window || ''} ${b.windowLabel || ''}`)
+      .join(' ')
+      .toLowerCase();
+    const explicitModelNames = [];
+    const rawModels = Array.isArray(group.models)
+      ? group.models
+      : (Array.isArray(group.modelNames) ? group.modelNames : []);
+    for (const m of rawModels) {
+      if (typeof m === 'string' && m.trim()) explicitModelNames.push(m.trim());
+      else if (m && typeof m === 'object') {
+        const nm = m.displayName || m.display_name || m.label || m.name || m.modelId || m.model_id || '';
+        if (String(nm).trim()) explicitModelNames.push(String(nm).trim());
+      }
+    }
+    if (explicitModelNames.length === 0 && desc) {
+      for (const p of desc.split(/[,，、/|]+/).map(s => s.trim()).filter(Boolean)) {
+        explicitModelNames.push(p);
+      }
+    }
+    const titleLower = title.toLowerCase();
+    const groupIdLower = groupIdVal.toLowerCase();
+    return (titleLower.includes('helium') || bucketHints.includes('helium') || groupIdLower.includes('helium'))
+      && !titleLower.includes('hydrogen')
+      && !titleLower.includes('neon')
+      && !titleLower.includes('flash')
+      && !titleLower.includes('argon')
+      && !titleLower.includes('carbon')
+      && !titleLower.includes('claude')
+      && !titleLower.includes('gpt')
+      && !titleLower.includes('3p')
+      && !explicitModelNames.some(n => /hydrogen|neon|flash|argon|carbon|claude|gpt|3p/i.test(n));
+  }
+
+  function hasDedicatedHeliumQuotaGroup(source) {
+    if (!source) return false;
+    if (Array.isArray(source)) {
+      return source.some(item => isDedicatedHeliumQuotaGroup(item));
+    }
+    if (typeof source === 'object') {
+      if (isDedicatedHeliumQuotaGroup(source)) return true;
+      const candidates = [
+        source.pools,
+        source.groups,
+        source.quotaGroups,
+        source.quota_groups,
+        source.response?.groups,
+        source.response?.quotaGroups,
+        source.response?.quota_groups
+      ];
+      return candidates.some(list => Array.isArray(list) && list.some(item => isDedicatedHeliumQuotaGroup(item)));
+    }
+    return false;
+  }
+
+  function resolveEffectiveSharedQuotaGroupKey(raw, options = {}) {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const extraHint = typeof opts.extraHint === 'string' ? opts.extraHint : '';
+    const hasDedicatedHeliumPool = opts.hasDedicatedHeliumPool === true
+      || opts.hasDedicatedHeliumGroup === true
+      || hasDedicatedHeliumQuotaGroup(opts.pools)
+      || hasDedicatedHeliumQuotaGroup(opts.groups)
+      || hasDedicatedHeliumQuotaGroup(opts.quotaSummaryRes)
+      || hasDedicatedHeliumQuotaGroup(opts.snapshot)
+      || hasDedicatedHeliumQuotaGroup(opts.quotaSnapshot);
+    const pk = getModelPoolKey(raw, extraHint);
+    if (pk === 'gemini-helium' && hasDedicatedHeliumPool) {
+      return 'shared_gemini_helium';
+    }
+    return getSharedQuotaGroupKey(raw, extraHint);
+  }
+
+  function formatLocalDateStr(dt, tzOffsetMinutes = null) {
+    const d = dt instanceof Date ? dt : new Date(dt);
+    if (Number.isNaN(d.getTime())) return '';
+    if (
+      tzOffsetMinutes !== null
+      && tzOffsetMinutes !== undefined
+      && typeof tzOffsetMinutes !== 'boolean'
+      && !(typeof tzOffsetMinutes === 'string' && !tzOffsetMinutes.trim())
+      && Number.isFinite(Number(tzOffsetMinutes))
+    ) {
+      const shifted = new Date(d.getTime() + Number(tzOffsetMinutes) * 60000);
+      return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+    }
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
   function formatResetTimeZh(isoStr) {
@@ -195,8 +326,11 @@
       rawQuota.fraction
     ];
     for (const c of candidates) {
-      if (typeof c === 'number' && Number.isFinite(c)) {
-        const clamped = Math.max(0, Math.min(1, c));
+      const numC = typeof c === 'number'
+        ? c
+        : (typeof c === 'string' && /^-?\d+(\.\d+)?$/.test(c.trim()) ? Number(c.trim()) : NaN);
+      if (Number.isFinite(numC)) {
+        const clamped = Math.max(0, Math.min(1, numC));
         return {
           fraction: clamped,
           hasValue: true,
@@ -205,10 +339,67 @@
         };
       }
     }
-    const amtCandidates = [rawQuota.remainingAmount, rawQuota.remaining_amount, rawQuota.remaining];
+    const pctCandidates = [
+      rawQuota.remainingPercentage,
+      rawQuota.remaining_percentage,
+      rawQuota.percentRemaining,
+      rawQuota.percent_remaining
+    ];
+    for (const rawPct of pctCandidates) {
+      const pctNum = typeof rawPct === 'number'
+        ? rawPct
+        : (typeof rawPct === 'string' && /^-?\d+(\.\d+)?$/.test(rawPct.trim()) ? Number(rawPct.trim()) : NaN);
+      if (Number.isFinite(pctNum)) {
+        const clamped = Math.max(0, Math.min(1, pctNum / 100));
+        return {
+          fraction: clamped,
+          hasValue: true,
+          isExhausted: clamped === 0,
+          source: 'percentage'
+        };
+      }
+    }
+    const usedFracCandidates = [rawQuota.usedFraction, rawQuota.used_fraction];
+    for (const rawUsedF of usedFracCandidates) {
+      const uf = typeof rawUsedF === 'number'
+        ? rawUsedF
+        : (typeof rawUsedF === 'string' && /^-?\d+(\.\d+)?$/.test(rawUsedF.trim()) ? Number(rawUsedF.trim()) : NaN);
+      if (Number.isFinite(uf)) {
+        const clamped = Math.max(0, Math.min(1, 1 - uf));
+        return {
+          fraction: clamped,
+          hasValue: true,
+          isExhausted: clamped === 0,
+          source: 'used_fraction'
+        };
+      }
+    }
+    const amtCandidates = [
+      rawQuota.remainingAmount,
+      rawQuota.remaining_amount,
+      rawQuota.remaining,
+      rawQuota.availableCredits,
+      rawQuota.available_credits,
+      rawQuota.remainingCredits,
+      rawQuota.remaining_credits
+    ];
+    const resolveTotalLimit = () => {
+      const rawTotal = rawQuota.limit
+        ?? rawQuota.quota_limit
+        ?? rawQuota.totalAmount
+        ?? rawQuota.total_amount
+        ?? rawQuota.total
+        ?? rawQuota.totalCredits
+        ?? rawQuota.total_credits
+        ?? rawQuota.monthlyCredits
+        ?? rawQuota.monthly_credits
+        ?? rawQuota.creditLimit
+        ?? rawQuota.credit_limit
+        ?? null;
+      return (rawTotal === null || rawTotal === undefined || rawTotal === '') ? NaN : Number(rawTotal);
+    };
     for (const rawAmt of amtCandidates) {
       if (rawAmt === undefined || rawAmt === null || rawAmt === '') continue;
-      // Protobuf int64 在 protojson 中常序列化为十进制数字字符串
       const amt = typeof rawAmt === 'number'
         ? rawAmt
         : (typeof rawAmt === 'string' && /^-?\d+(\.\d+)?$/.test(rawAmt.trim()) ? Number(rawAmt.trim()) : NaN);
@@ -216,19 +407,29 @@
         if (amt <= 0) {
           return { fraction: 0, hasValue: true, isExhausted: true, source: 'amount_zero' };
         }
-        const rawTotal = rawQuota.limit ?? rawQuota.totalAmount ?? rawQuota.total ?? null;
-        const total = rawTotal === null || rawTotal === undefined || rawTotal === '' ? NaN : Number(rawTotal);
+        const total = resolveTotalLimit();
         if (Number.isFinite(total) && total > 0) {
           const clamped = Math.max(0, Math.min(1, amt / total));
           return { fraction: clamped, hasValue: true, isExhausted: clamped === 0, source: 'amount_ratio' };
         }
-        // 正余量但缺少可靠的额度总量依据时，返回未知比例而非强行换算或落入零额度耗尽
         return { fraction: null, hasValue: false, isExhausted: false, source: 'amount_without_total' };
       }
     }
-    // 仅在有明确协议依据的消息（exa.codeium_common_pb.QuotaInfo，普通 proto3 float + json omitempty）中，
-    // 若非不可用/已禁用且存在有效 resetTime、同时无其它冲突字段时，才将省略的 remainingFraction 按 0 耗尽处理；
-    // 对于 QuotaSummaryBucket（oneof remaining）或未指明契约的任意缺字段响应，证据不足一律视为未知。
+    const usedAmtCandidates = [rawQuota.usedAmount, rawQuota.used_amount, rawQuota.consumed, rawQuota.usedCredits, rawQuota.used_credits];
+    for (const rawUsedAmt of usedAmtCandidates) {
+      if (rawUsedAmt === undefined || rawUsedAmt === null || rawUsedAmt === '') continue;
+      const usedAmt = typeof rawUsedAmt === 'number'
+        ? rawUsedAmt
+        : (typeof rawUsedAmt === 'string' && /^-?\d+(\.\d+)?$/.test(rawUsedAmt.trim()) ? Number(rawUsedAmt.trim()) : NaN);
+      if (Number.isFinite(usedAmt) && usedAmt >= 0) {
+        const total = resolveTotalLimit();
+        if (Number.isFinite(total) && total > 0) {
+          const clamped = Math.max(0, Math.min(1, (total - usedAmt) / total));
+          return { fraction: clamped, hasValue: true, isExhausted: clamped === 0, source: 'used_amount_ratio' };
+        }
+      }
+    }
+
     const canInferProto3ScalarZero = options.schemaKind === 'codeium_quota_info' || options.allowProto3ZeroDefault === true;
     const isExplicitlyDisabled = Boolean(options.unavailable || rawQuota.disabled === true);
     const hasResetStr = typeof (rawQuota.resetTime || rawQuota.reset_time) === 'string'
@@ -247,7 +448,26 @@
     const pct = f * 100;
     if (pct < 0.1) return '<0.1%';
     if (pct < 1) return `${pct.toFixed(1)}%`;
+    if (pct > 10 && pct < 10.5) {
+      const oneDec = pct.toFixed(1);
+      if (oneDec !== '10.0') return `${oneDec}%`;
+      return `${Number(pct.toFixed(2))}%`;
+    }
     return `${Math.round(pct)}%`;
+  }
+
+  function formatQuotaWindowDisplayTag(raw) {
+    if (raw && typeof raw === 'object') {
+      return formatQuotaWindowDisplayTag(raw.windowDisplay || raw.windowShort || raw.windowKey || raw.window || '');
+    }
+    const clean = String(raw || '').trim();
+    if (!clean) return '';
+    const low = clean.toLowerCase();
+    if (low === '5h') return '5H';
+    if (low === '7d' || low === 'weekly') return '7D';
+    if (low === '24h' || low === 'daily') return '24H';
+    if (/^\d+[hdw]$/i.test(clean)) return clean.toUpperCase();
+    return clean;
   }
 
   function formatQuotaResetMeta(resetTimeIso, nowMs = Date.now()) {
@@ -287,21 +507,24 @@
         resetTimeIso,
         resetAtMs: parsedMs,
         resetTimeText,
-        countdownText: '已到重置时间（待确认）',
+        countdownText: '已到重置时间 · 待确认',
         countdownMs: 0,
         isResetPassed: true
       };
     }
-    const totalSec = Math.ceil(diffMs / 1000);
-    const days = Math.floor(totalSec / 86400);
-    const hours = Math.floor((totalSec % 86400) / 3600);
-    const mins = Math.floor((totalSec % 3600) / 60);
-    const secs = totalSec % 60;
     let countdownText;
-    if (days > 0) countdownText = `${days}天${hours}小时`;
-    else if (hours > 0) countdownText = `${hours}小时${mins}分`;
-    else if (mins > 0) countdownText = `${mins}分`;
-    else countdownText = `${Math.max(1, secs)}秒`;
+    if (diffMs >= 60000) {
+      const totalMins = Math.floor(diffMs / 60000);
+      const days = Math.floor(totalMins / 1440);
+      const hours = Math.floor((totalMins % 1440) / 60);
+      const mins = totalMins % 60;
+      if (days > 0) countdownText = `${days}天${hours}小时`;
+      else if (hours > 0) countdownText = `${hours}小时${mins}分`;
+      else countdownText = `${mins}分`;
+    } else {
+      const secs = Math.max(1, Math.ceil(diffMs / 1000));
+      countdownText = `${secs}秒`;
+    }
     return {
       hasResetTime: true,
       resetTimeIso,
@@ -313,52 +536,151 @@
     };
   }
 
-  const DECORATIVE_BADGE_TAG_RE = /^(new|beta|preview|alpha|experimental|recommended|updated|hot|popular|最新|预览|預覽|推荐|推薦)$/i;
+  const DECORATIVE_BADGE_TAG_RE = /^(new|beta|preview|alpha|experimental|recommended|updated|hot|popular|最新|新建|预览|預覽|推荐|推薦)$/i;
 
-  /**
-   * 判断模型角标文本是否仅为装饰性标签，不能作为不可用或故障原因
-   */
   function isDecorativeBadgeTagTitle(tagTitle) {
     return typeof tagTitle === 'string' && DECORATIVE_BADGE_TAG_RE.test(tagTitle.trim());
   }
 
-  /**
-   * 将账号套餐字段规范化为精确允许匹配的套餐标识集合，禁止宽泛子串误放行受限账号
-   */
+  function normalizeDecorativeBadgeTagTitle(tagTitle) {
+    if (!isDecorativeBadgeTagTitle(tagTitle)) return null;
+    const trimmed = String(tagTitle).trim();
+    if (/^(?:new|新建)$/i.test(trimmed)) return 'NEW';
+    return trimmed;
+  }
+
+  function classifyEnterpriseOrTeamPlan(planStatus, quotaSummaryRes = null) {
+    const ps = (planStatus && typeof planStatus === 'object') ? planStatus : {};
+    const specKey = String(ps.tierSpecKey || '').trim().toLowerCase();
+    const tierKey = String(ps.tierKey || '').trim().toLowerCase();
+    const tierCode = String(ps.tierCode || '').trim().toLowerCase();
+    const joined = [
+      ps.tierSpecKey,
+      ps.tierKey,
+      ps.tierCode,
+      ps.tierId,
+      ps.teamsTier,
+      ps.tierName,
+      ps.planName,
+      ps.planTierSpecKey,
+      ps.planTierKey,
+      ps.planTierCode,
+      ps.planTierId,
+      ps.planTeamsTier,
+      ps.planTierName
+    ].filter(Boolean).join(' ').toLowerCase();
+
+    const groups = Array.isArray(quotaSummaryRes?.groups)
+      ? quotaSummaryRes.groups
+      : (Array.isArray(quotaSummaryRes?.response?.groups) ? quotaSummaryRes.response.groups : []);
+    const groupText = groups
+      .map(g => `${g?.groupId || g?.group_id || ''} ${g?.displayName || g?.display_name || g?.name || ''} ${g?.description || ''}`)
+      .join(' ')
+      .toLowerCase();
+
+    if (
+      specKey === 'payg'
+      || tierKey === 'payg'
+      || tierCode === 'payg'
+      || /pay[\s_-]*as[\s_-]*you[\s_-]*go|\bpayg\b|workspace\s+ai\s+credits|gemini\s+platform\s+api/.test(joined)
+      || (!specKey && /workspace\s+ai\s+credits/.test(groupText))
+    ) {
+      return { isEnterpriseOrTeam: true, isPayg: true, kind: 'payg', specKey: 'payg' };
+    }
+    if (
+      specKey === 'team_premium'
+      || tierCode === 'team_premium'
+      || /team[\s_-]*premium|teams_tier_premium|gemini\s+for\s+business\s+premium/.test(joined)
+    ) {
+      return { isEnterpriseOrTeam: true, isPayg: false, kind: 'team_premium', specKey: 'team_premium' };
+    }
+    if (
+      specKey === 'team_standard'
+      || tierCode === 'team_standard'
+      || /team[\s_-]*standard|teams_tier_standard|teams_tier_business|gemini\s+teams\b|gemini\s+for\s+business\b|code[\s_-]*assist[\s_-]*standard|cloudaicompanion[\s_-]*standard|(?:^|\s)(?:g1[\s_-]*)?standard[\s_-]*tier(?:\s|$)/.test(joined)
+      || ((!specKey || specKey === 'unknown' || specKey === 'custom') && /gemini\s+teams\s+quota/.test(groupText))
+    ) {
+      return { isEnterpriseOrTeam: true, isPayg: false, kind: 'team_standard', specKey: 'team_standard' };
+    }
+    if (
+      specKey === 'enterprise'
+      || tierKey === 'enterprise'
+      || tierCode === 'enterprise'
+      || /\benterprise\b|enterprise[\s_-]*tier|teams_tier_enterprise|cloudaicompanion[\s_-]*enterprise|code[\s_-]*assist[\s_-]*enterprise/.test(joined)
+      || ((!specKey || specKey === 'unknown' || specKey === 'custom') && /gemini\s+enterprise/.test(groupText))
+    ) {
+      return { isEnterpriseOrTeam: true, isPayg: false, kind: 'enterprise', specKey: 'enterprise' };
+    }
+    if (tierKey === 'team' || tierCode === 'team') {
+      const m = Number(ps.multiplier);
+      const sk = m >= 5 ? 'team_premium' : 'team_standard';
+      return { isEnterpriseOrTeam: true, isPayg: false, kind: sk, specKey: sk };
+    }
+    return { isEnterpriseOrTeam: false, isPayg: false, kind: null, specKey: null };
+  }
+
   function buildAllowedTierMatchSet(planStatus) {
     if (!planStatus || typeof planStatus !== 'object') return null;
     const rawTierKey = typeof planStatus.tierKey === 'string' ? planStatus.tierKey.trim().toLowerCase() : '';
+    const rawTierSpecKey = typeof planStatus.tierSpecKey === 'string' ? planStatus.tierSpecKey.trim().toLowerCase() : '';
     const rawTierId = typeof planStatus.tierId === 'string' ? planStatus.tierId.trim().toLowerCase() : '';
     const rawTeamsTier = typeof planStatus.teamsTier === 'string' ? planStatus.teamsTier.trim().toLowerCase() : '';
 
-    // 套餐尚未识别且无任何具体层级标识时，不执行 allowedTiers 猜测拦截
-    if (planStatus.status === 'unidentified' || ((!rawTierKey || rawTierKey === 'unknown') && !rawTierId && !rawTeamsTier)) {
+    if (planStatus.status === 'unidentified' || ((!rawTierKey || rawTierKey === 'unknown') && !rawTierSpecKey && !rawTierId && !rawTeamsTier)) {
       return null;
     }
 
     const tokens = new Set();
     if (rawTierId) tokens.add(rawTierId);
     if (rawTeamsTier) tokens.add(rawTeamsTier);
+    if (rawTierSpecKey && rawTierSpecKey !== 'unknown' && rawTierSpecKey !== 'custom') tokens.add(rawTierSpecKey);
     if (rawTierKey && rawTierKey !== 'unknown' && rawTierKey !== 'custom') tokens.add(rawTierKey);
 
-    const isUltraTier = rawTierKey === 'ultra' ||
+    const entInfo = classifyEnterpriseOrTeamPlan(planStatus);
+    const isEnterpriseTier = entInfo.kind === 'enterprise';
+    const isTeamPremiumTier = entInfo.kind === 'team_premium';
+    const isTeamStandardTier = entInfo.kind === 'team_standard';
+    const isPaygTier = entInfo.kind === 'payg';
+
+    const isUltraTier = !entInfo.isEnterpriseOrTeam && (
+      rawTierKey === 'ultra' ||
       rawTierId === 'g1-ultra-tier' ||
       rawTeamsTier === 'teams_tier_pro_ultimate' ||
-      rawTeamsTier === 'teams_tier_ultra';
-    const isProTier = !isUltraTier && (
+      rawTeamsTier === 'teams_tier_ultra'
+    );
+    const isProTier = !entInfo.isEnterpriseOrTeam && !isUltraTier && (
       rawTierKey === 'pro' ||
       rawTierId === 'g1-pro-tier' ||
       rawTeamsTier === 'teams_tier_pro'
     );
-    const isPlusTier = rawTierKey === 'plus' ||
+    const isPlusTier = !entInfo.isEnterpriseOrTeam && (
+      rawTierKey === 'plus' ||
       rawTierId === 'g1-plus-tier' ||
-      rawTeamsTier === 'teams_tier_plus';
-    const isFreeTier = rawTierKey === 'free' ||
+      rawTeamsTier === 'teams_tier_plus'
+    );
+    const isFreeTier = !entInfo.isEnterpriseOrTeam && (
+      rawTierKey === 'free' ||
       rawTierId === 'free-tier' ||
-      rawTeamsTier === 'teams_tier_free';
+      rawTeamsTier === 'teams_tier_free'
+    );
 
-    if (isUltraTier) {
-      // Ultra 账号向上覆盖 Ultimate，并兼容上游可能回传或缺失 TEAMS_TIER_PRO 的情况；不放行未声明的企业专享档位
+    if (isEnterpriseTier) {
+      for (const tk of ['enterprise', 'enterprise-tier', 'enterprise_tier', 'teams_tier_enterprise', 'cloudaicompanion-enterprise', 'standard-tier', 'standard_tier', 'teams_tier_premium', 'teams_tier_standard', 'teams_tier_pro_ultimate', 'teams_tier_ultra', 'g1-ultra-tier', 'ultra', 'teams_tier_pro', 'g1-pro-tier', 'pro']) {
+        tokens.add(tk);
+      }
+    } else if (isTeamPremiumTier) {
+      for (const tk of ['team', 'team_premium', 'team-premium', 'teams_tier_premium', 'standard-tier', 'standard_tier', 'teams_tier_standard', 'teams_tier_pro_ultimate', 'teams_tier_ultra', 'g1-ultra-tier', 'ultra', 'teams_tier_pro', 'g1-pro-tier', 'pro']) {
+        tokens.add(tk);
+      }
+    } else if (isTeamStandardTier) {
+      for (const tk of ['team', 'team_standard', 'team-standard', 'teams_tier_standard', 'standard-tier', 'standard_tier', 'teams_tier_pro', 'g1-pro-tier', 'pro']) {
+        tokens.add(tk);
+      }
+    } else if (isPaygTier) {
+      for (const tk of ['payg', 'pay-as-you-go', 'pay_as_you_go', 'standard-tier', 'standard_tier', 'teams_tier_pro', 'g1-pro-tier', 'pro']) {
+        tokens.add(tk);
+      }
+    } else if (isUltraTier) {
       tokens.add('ultra');
       tokens.add('g1-ultra-tier');
       tokens.add('teams_tier_pro_ultimate');
@@ -386,21 +708,27 @@
 
   function classifyModelQuotaAvailability(config, planStatus = null) {
     if (!config || typeof config !== 'object') {
-      return { noPermission: false, unavailable: false, reason: null, noticeTitle: null, noticeText: null };
+      return { noPermission: false, unavailable: false, reason: null, noticeTitle: null, noticeText: null, decorativeBadgeTag: null };
     }
-    const tagTitle = typeof config.tagTitle === 'string' ? config.tagTitle.trim() : '';
-    const tagDesc = typeof config.tagDescription === 'string' ? config.tagDescription.trim() : '';
+    const rawTagTitle = config.tagTitle ?? config.tag_title;
+    const rawTagDesc = config.tagDescription ?? config.tag_description;
+    const tagTitle = typeof rawTagTitle === 'string' ? rawTagTitle.trim() : '';
+    const tagDesc = typeof rawTagDesc === 'string' ? rawTagDesc.trim() : '';
     const isTagUnavailable = /^(unavailable|disabled|不可用|无权限|無權限)$/i.test(tagTitle) || /unavailable|disabled|不可用|无权限|無權限/i.test(tagTitle);
     const isDecorativeBadgeTag = isDecorativeBadgeTagTitle(tagTitle);
+    const decorativeBadgeTag = isDecorativeBadgeTag ? normalizeDecorativeBadgeTagTitle(tagTitle) : null;
     const isExplicitNoticeTag = /^notice$/i.test(tagTitle);
-    const isTagNotice = !isTagUnavailable && (Boolean(tagDesc) || isExplicitNoticeTag || (Boolean(tagTitle) && !isDecorativeBadgeTag));
+    const isTagNotice = !isTagUnavailable && !isDecorativeBadgeTag && (Boolean(tagDesc) || isExplicitNoticeTag || Boolean(tagTitle));
 
     let tierBlocked = false;
     let tierReason = null;
-    if (Array.isArray(config.allowedTiers) && config.allowedTiers.length > 0) {
+    const allowedTiersList = Array.isArray(config.allowedTiers)
+      ? config.allowedTiers
+      : (Array.isArray(config.allowed_tiers) ? config.allowed_tiers : []);
+    if (allowedTiersList.length > 0) {
       const allowedTokens = buildAllowedTierMatchSet(planStatus);
       if (allowedTokens) {
-        const hit = config.allowedTiers.some((v) => {
+        const hit = allowedTiersList.some((v) => {
           const norm = String(v || '').trim().toLowerCase();
           if (!norm) return false;
           return allowedTokens.has(norm)
@@ -409,7 +737,7 @@
         });
         if (!hit) {
           tierBlocked = true;
-          tierReason = `仅限 ${config.allowedTiers.join(' / ')} 套餐可用`;
+          tierReason = `仅限 ${allowedTiersList.join(' / ')} 套餐可用`;
         }
       }
     }
@@ -419,6 +747,7 @@
       config.enabled === false ||
       config.unavailable === true ||
       config.isUnavailable === true ||
+      config.is_unavailable === true ||
       config.status === 'unavailable' ||
       isTagUnavailable ||
       tierBlocked
@@ -429,8 +758,8 @@
       ? (tagDesc || (!isDecorativeBadgeTag ? tagTitle : null))
       : (hasConfigNotice ? config.notice.trim() : null);
 
-    // 清洗服务端或上游缓存中可能被装饰角标污染的 reason，确保真实故障原因不被 New 等角标覆盖
-    const rawConfigReason = typeof config.unavailabilityReason === 'string' ? config.unavailabilityReason.trim() : '';
+    const rawReasonField = config.unavailabilityReason ?? config.unavailability_reason;
+    const rawConfigReason = typeof rawReasonField === 'string' ? rawReasonField.trim() : '';
     const cleanConfigReason = (rawConfigReason && !isDecorativeBadgeTagTitle(rawConfigReason)) ? rawConfigReason : '';
     const nonDecorativeTagTitle = (!isDecorativeBadgeTag && tagTitle) ? tagTitle : null;
 
@@ -443,7 +772,8 @@
       unavailable: explicitlyDisabled,
       reason: explicitlyDisabled ? unavailabilityReason : null,
       noticeTitle: (noticeText && (isTagNotice || hasConfigNotice)) ? (tagTitle || 'Notice') : null,
-      noticeText: noticeText || null
+      noticeText: noticeText || null,
+      decorativeBadgeTag
     };
   }
 
@@ -452,13 +782,12 @@
       return null;
     }
     const rawStr = typeof modelIdOrName === 'object'
-      ? String(modelIdOrName.modelId || modelIdOrName.modelOrAlias?.model || modelIdOrName.label || modelIdOrName.model || '')
+      ? String(modelIdOrName.modelId || modelIdOrName.model_id || modelIdOrName.modelOrAlias?.model || modelIdOrName.model_or_alias?.model || modelIdOrName.label || modelIdOrName.modelDisplayName || modelIdOrName.model_display_name || modelIdOrName.model || '')
       : String(modelIdOrName);
     const poolKey = getModelPoolKey(rawStr);
     const targetLower = rawStr.trim().toLowerCase();
     const targetStripped = targetLower.replace(/^model_/, '');
 
-    // 1. 优先精准匹配 modelId / modelOrAlias.model / model / label（兼容 MODEL_ 前缀）
     let matched = cascadeModelConfigs.find(c => {
       if (!c || typeof c !== 'object') return false;
       const cands = [c.modelId, c.modelOrAlias?.model, c.model, c.label]
@@ -467,7 +796,6 @@
       return cands.some(v => v === targetLower || v.replace(/^model_/, '') === targetStripped);
     });
 
-    // 2. 匹配同一产品组 / 配额池
     if (!matched && poolKey !== 'unknown') {
       matched = cascadeModelConfigs.find(c => {
         const cPool = getModelPoolKey(c);
@@ -480,9 +808,28 @@
     const avail = classifyModelQuotaAvailability(matched, options?.planStatus || null);
     const qi = matched.quotaInfo || {};
     const parsed = parseQuotaFraction(qi, { unavailable: avail.noPermission, schemaKind: 'codeium_quota_info' });
+    const hasDedicatedHeliumPool = Boolean(
+      options?.hasDedicatedHeliumPool === true
+      || options?.hasDedicatedHeliumGroup === true
+      || matched?.sharedGroupKey === 'shared_gemini_helium'
+      || matched?.poolKey === 'shared_gemini_helium'
+      || hasDedicatedHeliumQuotaGroup(options?.pools)
+      || hasDedicatedHeliumQuotaGroup(options?.groups)
+      || hasDedicatedHeliumQuotaGroup(options?.quotaSummaryRes)
+      || hasDedicatedHeliumQuotaGroup(options?.snapshot)
+      || hasDedicatedHeliumQuotaGroup(options?.quotaSnapshot)
+    );
+    const sharedGroupKey = resolveEffectiveSharedQuotaGroupKey(matched, { hasDedicatedHeliumPool });
+    const poolsList = Array.isArray(options?.pools)
+      ? options.pools
+      : (Array.isArray(options?.snapshot?.pools)
+        ? options.snapshot.pools
+        : (Array.isArray(options?.quotaSnapshot?.pools) ? options.quotaSnapshot.pools : null));
+    const matchedPool = poolsList ? (poolsList.find(p => p && p.poolKey === sharedGroupKey) || null) : null;
     const poolNames = {
       'gemini-4-argon': 'Gemini 4 Argon 配额池（周限额）',
       'gemini-4-neon': 'Gemini 4 Neon / Hydrogen / 3.8 Flash 共享池',
+      'gemini-helium': 'Gemini Helium / Neon / Hydrogen / 3.8 Flash 共享池',
       'gemini-4-hydrogen': 'Gemini 4 Hydrogen / 3.8 Flash 共享池',
       'gemini-3.8-flash': 'Gemini 3.8 Flash / Hydrogen 共享池',
       'gemini-4-carbon': 'Gemini 4 Carbon 配额池',
@@ -490,16 +837,19 @@
       'claude-sonnet-5-5': 'Claude / GPT-OSS 第三方共享池',
       'gpt-oss-120b': 'Claude / GPT-OSS 第三方共享池'
     };
+    const poolName = sharedGroupKey === 'shared_gemini_helium'
+      ? 'Gemini Helium 独立配额池'
+      : (poolNames[poolKey] || (matched.label ? `${matched.label} 配额池` : '专属模型配额池'));
 
     return {
       modelId: matched.modelId || matched.modelOrAlias?.model || '',
       label: matched.label || rawStr,
       poolKey,
-      sharedGroupKey: getSharedQuotaGroupKey(matched),
-      poolName: poolNames[poolKey] || (matched.label ? `${matched.label} 配额池` : '专属模型配额池'),
-      remainingFraction: parsed.fraction,
-      resetTime: qi.resetTime || null,
-      isExhausted: parsed.isExhausted,
+      sharedGroupKey,
+      poolName,
+      remainingFraction: avail.noPermission ? null : (parsed.hasValue ? parsed.fraction : (matchedPool?.remainingFraction ?? null)),
+      resetTime: qi.resetTime || matchedPool?.resetTime || matchedPool?.resetTimeIso || null,
+      isExhausted: avail.noPermission ? false : (parsed.hasValue ? parsed.isExhausted : Boolean(matchedPool?.isExhausted)),
       noPermission: avail.noPermission,
       unavailabilityReason: avail.reason,
       noticeText: avail.noticeText
@@ -510,7 +860,7 @@
     const error = typeof input === 'string' ? input : String(input?.error || input?.message || '');
     const currentModel = options.currentModel || '';
     const cascadeConfigs = options.cascadeModelConfigs || [];
-    const modelQuota = resolveModelQuota(currentModel, cascadeConfigs);
+    const modelQuota = resolveModelQuota(currentModel, cascadeConfigs, options);
 
     if (!error) {
       return {
@@ -526,12 +876,9 @@
       };
     }
 
-    // 脱敏清洗诊断摘要（去除非必要的完整 URL 和堆栈冗余）
     let diagnostic = error.replace(/https?:\/\/[^\s"']+/g, '<API>').trim();
     if (diagnostic.length > 120) diagnostic = diagnostic.slice(0, 117) + '...';
 
-    // 1. 上下文容量超限 (Context Overflow)
-    // 明确排除 Go context.DeadlineExceeded 网络超时
     const isDeadlineTimeout = /context deadline exceeded|deadline exceeded|stream idle timeout/i.test(error);
     const overflowMatch = !isDeadlineTimeout && error.match(/input token count exceeds|context\s*(?:window|length|tokens?|limit|size|capacity)?.{0,35}(?:exceed|too long)|maximum context length|prompt exceeds maximum context length|max_tokens exceeded/i);
     if (overflowMatch) {
@@ -549,11 +896,10 @@
       };
     }
 
-    // 取消只证明请求已中断，不证明由谁取消；普通 Go context 取消也属于此类。
     const canceledMatch = /(?:\bcontext cancel(?:l)?ed\b|\buser cancel(?:l)?ed\b|request was aborted|AbortError)/i.test(error);
 
-    // 2. 模型或额度池耗尽 (Quota Exhausted)
-    const explicitQuotaMatch = /(?:quota\s*(?:exceeded|reached|limit|exhausted)|out\s+of\s+quota|exhausted.*(?:capacity|quota)|resource_exhausted.*(?:quota|capacity|billing)|free\s+tier\s+quota|daily\s+quota|weekly\s+quota)/i.test(error);
+    const rolling5hMatch = /(?:rolling\s*5[- ]?hour(?:\s+usage)?\s*limit|5[- ]?hour\s*(?:rolling|usage)?\s*limit|5\s*小时.*(?:滚动)?限额)/i.test(error);
+    const explicitQuotaMatch = rolling5hMatch || /(?:quota\s*(?:exceeded|reached|limit|exhausted)|out\s+of\s+quota|exhausted.*(?:capacity|quota)|resource_exhausted.*(?:quota|capacity|billing)|free\s+tier\s+quota|daily\s+quota|weekly\s+quota)/i.test(error);
     const quotaZeroEvidence = !canceledMatch && Boolean(modelQuota && typeof modelQuota.remainingFraction === 'number' && modelQuota.remainingFraction <= 0.0001);
 
     if (explicitQuotaMatch || quotaZeroEvidence) {
@@ -561,9 +907,12 @@
       const poolName = modelQuota?.poolName || (currentModel ? `${currentModel} 专属配额` : '模型配额');
       return {
         kind: 'quota_exhausted',
-        title: '额度耗尽',
-        badgeText: '额度耗尽',
-        detail: `${poolName}额度已用尽${resetTimeZh ? `，预计 ${resetTimeZh} 重置` : ''}。可手动切换其他可用模型`,
+        title: rolling5hMatch ? '5 小时限额已达上限' : '额度耗尽',
+        badgeText: rolling5hMatch ? '5H 限额' : '额度耗尽',
+        detail: rolling5hMatch
+          ? `${poolName}已达 5 小时滚动限额${resetTimeZh ? `，预计 ${resetTimeZh} 重置` : ''}，可等待重置或切换模型`
+          : `${poolName}额度已用尽${resetTimeZh ? `，预计 ${resetTimeZh} 重置` : ''}。可手动切换其他可用模型`,
+        quotaWindow: rolling5hMatch ? '5h' : (modelQuota?.windowKey || null),
         serviceLimit: null,
         retryAfterSec: null,
         resetTime: modelQuota?.resetTime || null,
@@ -573,7 +922,6 @@
       };
     }
 
-    // 3. 请求频率限制 (Rate Limited)
     const rateLimitMatch = /(?:rate\s*limit|too\s*many\s*requests|\b429\b|RateLimitError|RESOURCE_EXHAUSTED.*rate)/i.test(error);
     if (rateLimitMatch) {
       const retryMatch = error.match(/(?:retry\s+in|retry-after|wait)\s*[:=]?\s*([\d.]+)\s*(?:s|sec|seconds)?/i);
@@ -591,7 +939,6 @@
       };
     }
 
-    // 4. 请求取消或中断 (Canceled)，不推断取消发起方或当前轮次状态。
     if (canceledMatch) {
       return {
         kind: 'canceled',
@@ -606,7 +953,6 @@
       };
     }
 
-    // 5. 身份认证与权限错误 (Auth / Permission)
     const authMatch = /(?:UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b|invalid api key|credentials expired|permission denied)/i.test(error);
     if (authMatch) {
       return {
@@ -622,7 +968,6 @@
       };
     }
 
-    // 6. 服务暂不可用 (Service Unavailable)
     const unavailMatch = /(?:UNAVAILABLE|\b503\b|\b502\b|\b504\b|server overloaded|high demand|Bad Gateway|Service Unavailable)/i.test(error);
     if (unavailMatch) {
       return {
@@ -638,7 +983,6 @@
       };
     }
 
-    // 7. 明确网络连接失败或超时 (Network Error)
     const netMatch = /(?:\bEOF\b|idle timeout|deadline exceeded|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|socket hang up|fetch failed|Failed to fetch|NetworkError)/i.test(error);
     if (netMatch) {
       let cleanNet = '连接失败或超时';
@@ -661,7 +1005,6 @@
       };
     }
 
-    // 8. 兜底：原因待确认 (Unknown)
     return {
       kind: 'unknown',
       title: '原因待确认',
@@ -675,16 +1018,112 @@
     };
   }
 
+  function computeMainTrackFill(latest) {
+    const d = latest && typeof latest === 'object' ? latest : {};
+    const windowTokens = Number(d.budget) > 0 ? Number(d.budget) : (Number(d.serviceLimit) > 0 ? Number(d.serviceLimit) : null);
+    const inputTokens = d.input != null && Number.isFinite(Number(d.input)) ? Math.max(0, Number(d.input)) : null;
+    const reported = d.actual != null && !d.estimated;
+    if (!reported || inputTokens === null || windowTokens === null) {
+      return { known: false, fillPct: null, ratioPct: null, inputTokens, windowTokens, overflow: false, reason: !reported ? 'not_reported' : (windowTokens === null ? 'no_window' : 'no_input') };
+    }
+    const raw = (inputTokens / windowTokens) * 100;
+    return {
+      known: true,
+      fillPct: Math.min(100, Math.max(0, raw)),
+      ratioPct: Number(raw.toFixed(1)),
+      inputTokens,
+      windowTokens,
+      overflow: raw > 100,
+      reason: null
+    };
+  }
+
+  function calculateCacheHitStats(uncachedInput, cacheReadTokens) {
+    const fresh = Number(uncachedInput);
+    const cached = Number(cacheReadTokens);
+    const safeFresh = Number.isFinite(fresh) && fresh > 0 ? fresh : 0;
+    const safeCached = Number.isFinite(cached) && cached > 0 ? cached : 0;
+    const totalPrompt = safeFresh + safeCached;
+    if (totalPrompt <= 0) {
+      return {
+        uncachedInput: 0,
+        cacheReadTokens: 0,
+        totalPromptTokens: 0,
+        hitRate: null
+      };
+    }
+    return {
+      uncachedInput: safeFresh,
+      cacheReadTokens: safeCached,
+      totalPromptTokens: totalPrompt,
+      hitRate: (safeCached / totalPrompt) * 100
+    };
+  }
+
+  function summarizeCacheHitRecords(records) {
+    if (!Array.isArray(records) || !records.length) {
+      return calculateCacheHitStats(0, 0);
+    }
+    let fresh = 0;
+    let cached = 0;
+    for (const r of records) {
+      if (!r || typeof r !== 'object') continue;
+      const hasUncached = r.uncachedInput != null;
+      const inp = Number(r.uncachedInput ?? r.inputTokens ?? r.input ?? 0);
+      const cacheCreate = hasUncached
+        ? 0
+        : Number(
+          r.cacheWriteTokens
+          ?? r.cacheCreationInputTokens
+          ?? r.cache_creation_input_tokens
+          ?? r.cache_creation_tokens
+          ?? r.cacheWriteInputTokens
+          ?? r.cacheCreationTokens
+          ?? r.cacheWrite
+          ?? 0
+        );
+      const cap = Number(r.cacheReadTokens ?? r.cacheTokens ?? r.cached ?? r.cache ?? 0);
+      if (Number.isFinite(inp) && inp > 0) fresh += inp;
+      if (Number.isFinite(cacheCreate) && cacheCreate > 0) fresh += cacheCreate;
+      if (Number.isFinite(cap) && cap > 0) cached += cap;
+    }
+    return calculateCacheHitStats(fresh, cached);
+  }
+
+  function readNonNegativeCount(value) {
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+
+  function readModelContextUsage(model, row = null) {
+    const lastRetry = Array.isArray(model.retryInfos) ? model.retryInfos.at(-1) : null;
+    const usage = lastRetry ? lastRetry.usage : (model.usage ?? row);
+    const input = readNonNegativeCount(usage?.inputTokens ?? usage?.input_tokens);
+    const cacheWrite = readNonNegativeCount(
+      usage?.cacheCreationInputTokens
+      ?? usage?.cache_creation_input_tokens
+      ?? usage?.cache_creation_tokens
+      ?? usage?.cacheWriteTokens
+      ?? usage?.cacheWriteInputTokens
+      ?? usage?.cacheCreationTokens
+    );
+    const cached = readNonNegativeCount(usage?.cacheReadTokens ?? usage?.cacheTokens ?? usage?.cache_read_tokens);
+    const output = readNonNegativeCount(usage?.outputTokens ?? usage?.output_tokens);
+    const inputTotal = (input || 0) + (cacheWrite || 0) + (cached || 0);
+    const actual = inputTotal > 0 ? inputTotal + (output || 0) : null;
+    return { lastRetry, usage, input, cacheWrite, cached, output, inputTotal, actual };
+  }
+
   function summarize(metadata, options = {}) {
     const m = metadata?.chatModel;
     if (!m) return null;
-    const lastRetry = (m.retryInfos || []).at(-1);
+    const { lastRetry, usage, input, cacheWrite, cached, output, inputTotal, actual: measured } = readModelContextUsage(m);
     const error = String(lastRetry?.error || m.error || '');
     const model = m.modelDisplayName || m.responseModel || m.model || options.currentModel || '';
     const modelRaw = String(m.model || m.modelOrAlias?.model || m.responseModel || m.modelDisplayName || options.currentModel || '').trim();
     const modelId = resolveStableModelId(m, options.cascadeModelConfigs || []) || resolveStableModelId(options.currentModel, options.cascadeModelConfigs || []) || null;
 
-    // 执行结构化错误分类
     const classification = error ? classifyRequestError(error, {
       currentModel: model,
       cascadeModelConfigs: options.cascadeModelConfigs || [],
@@ -695,16 +1134,11 @@
     const network = classification.kind === 'network_error';
     const serviceLimit = classification.serviceLimit || null;
 
-    const usage = lastRetry ? lastRetry.usage : m.usage;
-    const input = number(usage?.inputTokens);
-    const cacheWrite = number(usage?.cacheCreationInputTokens ?? usage?.cacheWriteTokens ?? usage?.cacheWriteInputTokens);
-    const cached = number(usage?.cacheReadTokens), output = number(usage?.outputTokens);
     const thinking = number(usage?.thinkingOutputTokens), responseTokens = number(usage?.responseOutputTokens);
-    const hasInput = (input || 0) + (cacheWrite || 0) + (cached || 0) > 0;
+    const hasInput = inputTotal > 0;
 
-    // 解耦维度：错误发生时不强制归零已有上下文用量
     const prevContext = options.previousValidContext || null;
-    let actual = hasInput && !error ? (input || 0) + (cacheWrite || 0) + (cached || 0) + (output || 0) : null;
+    let actual = error ? null : measured;
     if (actual === null && prevContext && prevContext.actual != null && !exceeded) {
       actual = prevContext.actual;
     }
@@ -713,9 +1147,6 @@
     const estimate = number(context?.estimatedTokensUsed) || prevContext?.estimate || null;
     const budget = number(context?.maxContextTokens) || prevContext?.budget || null;
 
-    // 计算生成耗时与输出速度 (Tokens Per Second)，区分早期 warming 与已稳态 streamingTps
-    const MIN_SETTLED_STREAM_SEC = 0.45;
-    const MIN_SETTLED_STREAM_TOKENS = 12;
     const ttft = parseDurationSec(m.timeToFirstToken);
     const streamingSec = parseDurationSec(m.streamingDuration);
     const duration = (ttft !== null && streamingSec !== null) ? (ttft + streamingSec) : (ttft ?? streamingSec ?? null);
@@ -727,22 +1158,32 @@
     if (output && streamingSec && streamingSec > 0) {
       streamingTps = Number((output / streamingSec).toFixed(1));
     }
-    const isSettledStream = Boolean(output && streamingSec !== null && (
-      streamingSec >= MIN_SETTLED_STREAM_SEC || (streamingSec > 0.05 && output >= MIN_SETTLED_STREAM_TOKENS)
-    ));
+    const isSettledStream = Boolean(output && streamingSec !== null && streamingSec >= MIN_SETTLED_STREAM_SEC);
     const isWarming = Boolean(output && output > 0 && !isSettledStream && (
       streamingSec === null || streamingSec < MIN_SETTLED_STREAM_SEC
     ));
     const speedPhase = isWarming ? 'warming' : (isSettledStream || tps !== null ? 'settled' : 'idle');
-    const speedInputTokens = hasInput ? ((input || 0) + (cacheWrite || 0) + (cached || 0)) : null;
-    const speedExp = (!error && output != null && ttft != null && duration != null && streamingTps != null)
+    const unifiedSpeed = computeUnifiedDisplaySpeed({
+      outputTokens: output,
+      ttftSec: ttft,
+      streamingSec,
+      durationSec: duration,
+      tps,
+      streamingTps,
+      isSettledStream,
+      isWarmingStream: isWarming,
+      callId: m.responseId || null
+    }, { mode: 'streaming', source: 'summarize', logAnomaly: false });
+    const speedInputTokens = hasInput ? inputTotal : null;
+    const safeStreamForScore = (isSettledStream && streamingTps != null && streamingTps <= MAX_REASONABLE_TPS) ? streamingTps : null;
+    const speedExp = (!error && output != null && ttft != null && duration != null && safeStreamForScore != null)
       ? calculateExperienceScore({
         outputTokens: output,
         totalInputTokens: speedInputTokens,
         ttftSec: ttft,
         streamingSec,
         totalDurationSec: duration,
-        streamSpeed: streamingTps
+        streamSpeed: safeStreamForScore
       })
       : { available: false, score: null, grade: null, ruleVersion: ELV91_SCORE_RULE_VERSION };
     const speed = (tps !== null || duration !== null || output !== null || ttft !== null) ? {
@@ -750,8 +1191,13 @@
       streamingTps,
       streamSpeed: streamingTps,
       phase: speedPhase,
+      isSettledStream,
       isWarmingStream: isWarming,
-      displayTps: speedPhase === 'warming' ? null : (streamingTps ?? tps ?? null),
+      displayTps: speedPhase === 'warming' ? null : (unifiedSpeed.valid ? unifiedSpeed.tps : null),
+      displayKind: unifiedSpeed.actualKind,
+      degradedToE2e: unifiedSpeed.degradedToE2e,
+      isSpeedAnomaly: unifiedSpeed.isAnomaly,
+      speedAnomalyHint: unifiedSpeed.hoverHint || null,
       duration: duration !== null ? Number(duration.toFixed(2)) : null,
       ttft: ttft !== null ? Number(ttft.toFixed(2)) : null,
       streamingSec: streamingSec !== null ? Number(streamingSec.toFixed(2)) : null,
@@ -779,7 +1225,7 @@
 
     const usedVal = actual ?? (estimate > 0 ? estimate : null);
     const percentVal = actual !== null && budget > 0 && !exceeded ? (actual / budget * 100) : null;
-    const effectiveInputTotal = hasInput ? (input || 0) + (cacheWrite || 0) + (cached || 0) : (prevContext?.input || null);
+    const effectiveInputTotal = hasInput ? inputTotal : (prevContext?.input || null);
     const effectiveCached = hasInput ? (cached || 0) : (prevContext?.cached || 0);
     const effectiveUncached = hasInput
       ? (input || 0) + (cacheWrite || 0)
@@ -848,9 +1294,6 @@
     const middle = (chars - cjk) / 4 + cjk * 1.2;
     return { chars, bytes, low: Math.ceil(middle * .7), high: Math.ceil(Math.max(middle * 1.6, bytes / 2)) };
   }
-  /**
-   * 对上下文组成预览文本执行脱敏与安全截断，屏蔽本地用户目录前缀与敏感凭据
-   */
   function sanitizeCompositionPreview(rawText, maxLen = 120) {
     let clean = sanitizeCommandPreview(String(rawText || ''), maxLen * 2);
     if (!clean) return '';
@@ -980,7 +1423,6 @@
     let postCheckpointText = empty();
     let postCheckpointMediaRefs = new Map();
     const skip = new Set(['metadata', 'userConfig', 'lastUserConfig', 'userAgentSpec', 'activeUserState', 'thinkingSignature', 'thumbnail', 'inlineData', 'media', 'modelUsage', 'tokenUsage', 'mendelExperimentIds']);
-    // 直接按与原 content()+measure() 等价的逻辑流式累计 chars/bytes/cjk，避免分配巨型中间拼接字符串
     const toolAcc = { chars: 0, bytes: 0, cjk: 0 };
     function recordPostCheckpointMedia(uriKey) {
       if (lastCheckpointIndex >= 0 && uriKey) {
@@ -1006,7 +1448,7 @@
         if (wrote) { acc.chars += 1; acc.bytes += 1; }
         wrote = true;
         measure(key, acc);
-        acc.chars += 2; // ': '
+        acc.chars += 2;
         acc.bytes += 2;
         accumulateContent(value[key], acc);
       }
@@ -1075,7 +1517,6 @@
           }
         }
         if (lastCheckpointIndex >= 0) add(postCheckpointText, uMeasured);
-        // Canonical media and item inline previews represent the same upload.
         attachments(u.media?.length ? u.media : u.items, 'user');
       } else if (s.plannerResponse) {
         assistantMessages++; lastAssistantAt = i; lastModelStepAt = i;
@@ -1202,7 +1643,6 @@
               });
             }
           }
-          // 识别技能读取/注入工具步骤（如读取 SKILL.md）
           let isSkillStep = false;
           try {
             const rawToolCalls = Array.isArray(s.tool_calls) ? s.tool_calls : [];
@@ -1257,9 +1697,6 @@
     };
   }
 
-  /**
-   * 汇总会话上下文 9 维组成明细（支持宿主实报与可见内容估算分离、逐步前缀还原、顺序切片、残差标注与脱敏条目列表）
-   */
   function buildSessionCompositionBreakdown(session, latestSummary = null, options = {}) {
     const groups = session?.groups || {};
     const sub = session?.compositionSubgroups || {};
@@ -1368,7 +1805,13 @@
     const estimatedTotalMedian = items
       .filter(it => !it.overlapped)
       .reduce((acc, it) => acc + it.median, 0);
-    const denomForUsed = (actualTokens !== null && actualTokens > 0) ? actualTokens : estimatedTotalMedian;
+    const estimateExceedsActual = actualTokens !== null && actualTokens > 0 && estimatedTotalMedian > actualTokens;
+    const denomForUsed = (actualTokens !== null && actualTokens > 0 && !estimateExceedsActual)
+      ? actualTokens
+      : estimatedTotalMedian;
+    const pctDenomSource = (actualTokens !== null && actualTokens > 0 && !estimateExceedsActual)
+      ? 'actual'
+      : (estimatedTotalMedian > 0 ? 'estimate' : 'none');
     for (const it of items) {
       it.pct = estimatedTotalMedian > 0 ? Math.round((it.median / estimatedTotalMedian) * 1000) / 10 : 0;
       it.pctOfUsed = denomForUsed > 0 ? Math.round((it.median / denomForUsed) * 1000) / 10 : 0;
@@ -1379,9 +1822,11 @@
       : 0;
     const coverageScope = (actualTokens !== null && estimatedTotalMedian === 0)
       ? 'host_only'
-      : (targetStep !== null && !stepBounded && estimatedTotalMedian > 0)
-        ? 'session_approx'
-        : (unaccountedTokens > 0 ? 'partial_estimate' : (estimatedTotalMedian > 0 ? 'estimated_visible' : 'unavailable'));
+      : (estimateExceedsActual
+        ? 'estimate_exceeds_actual'
+        : ((targetStep !== null && !stepBounded && estimatedTotalMedian > 0)
+          ? 'session_approx'
+          : (unaccountedTokens > 0 ? 'partial_estimate' : (estimatedTotalMedian > 0 ? 'estimated_visible' : 'unavailable'))));
 
     const rawSlices = Array.isArray(session?.sequentialSlices) ? session.sequentialSlices : [];
     let sequentialSlices = rawSlices;
@@ -1421,6 +1866,9 @@
       actualTokens,
       budgetTokens,
       unaccountedTokens,
+      estimateExceedsActual,
+      pctDenomSource,
+      usedDenom: denomForUsed,
       diffTokens: (actualTokens !== null && estimatedTotalMedian > 0) ? (actualTokens - estimatedTotalMedian) : null,
       coverageScope,
       stepScope: targetStep !== null ? (stepBounded ? 'step_bounded' : 'session_approx') : 'session_full',
@@ -1429,9 +1877,6 @@
     };
   }
 
-  /**
-   * 命令行敏感凭据脱敏与单行摘要提取（用于文件/命令活动审计，绝不暴露明文密钥或 Token）
-   */
   function sanitizeCommandPreview(cmdText, maxLen = 160) {
     let clean = String(cmdText || '').replace(/\r?\n+/g, ' ; ').replace(/\s+/g, ' ').trim();
     if (!clean) return '';
@@ -1447,9 +1892,6 @@
     return clean;
   }
 
-  /**
-   * 提取命令行实际主程序名（跳过 cd 前缀、环境变量赋值与常见外壳包装器）
-   */
   function extractCommandProgram(cmdText) {
     let s = String(cmdText || '').trim();
     if (!s) return 'unknown';
@@ -1470,9 +1912,6 @@
     return token || 'unknown';
   }
 
-  /**
-   * 提取单条 CortexStepGeneratorMetadata 关联的最大步序号；缺失时返回 -1
-   */
   function extractGeneratorMaxStep(metadata) {
     if (!metadata || typeof metadata !== 'object') return -1;
     let maxStep = -1;
@@ -1491,10 +1930,6 @@
     return maxStep;
   }
 
-  /**
-   * 判定会话最新成功的压缩检查点是否晚于（或恰好对应）最近一次模型调用，
-   * 即当前是否处于“已完成压缩、尚未产生压缩后新对话实测账单”状态。
-   */
   function isCheckpointNewerThanGenerator(session, latestGeneratorMeta = null, summarizedLatest = null) {
     const cpIdx = Number.isInteger(session?.lastCheckpointIndex) ? session.lastCheckpointIndex : -1;
     if (cpIdx < 0) return false;
@@ -1502,25 +1937,17 @@
     const genMaxStep = extractGeneratorMaxStep(latestGeneratorMeta);
     if (genMaxStep >= 0) {
       if (genMaxStep <= cpIdx) return true;
-      // 步序已越过检查点，但新推理尚在流式首包前（无实测 actual 且无错误）时暂保压缩态防闪烁
       const hasPostCompactOutcome = Boolean(
         summarizedLatest && (summarizedLatest.actual !== null || Boolean(summarizedLatest.error))
       );
       return !hasPostCompactOutcome;
     }
-    // 元数据未携带 stepIndices 时，回退核对轨迹中检查点之后是否出现过任何模型响应或工具步骤
     const lastModelStep = Number.isInteger(session?.lastModelStepAt)
       ? session.lastModelStepAt
       : (Number.isInteger(session?.lastAssistantAt) ? session.lastAssistantAt : -1);
     return lastModelStep <= cpIdx;
   }
 
-  /**
-   * 构建压缩后（Post-Compact）上下文窗口状态快照：
-   * - 优先采信宿主当前步序对应的 ContextWindowUsage.estimatedTokensUsed；
-   * - 本地兜底采用 [system + definitions + 最新 checkpoint 摘要 + 检查点后步骤与附件] 的区间中位值；
-   * - actual 严格保持 null（不冒充服务端返回账单），同时提供 postCompactEstimate 与 percent 驱动圆环回落。
-   */
   function buildPostCompactSummary(options = {}) {
     const session = options.session || null;
     const prev = options.previousLatest || null;
@@ -1545,21 +1972,34 @@
       const low = Number(activeRange.low) || 0;
       const high = Number(activeRange.high) || 0;
       const mid = Math.round((low + high) / 2);
-      localMidpoint = (activeRange.chars > 0 && mid <= 0) ? 1 : mid;
+      if (Number.isFinite(mid) && mid > 0) localMidpoint = mid;
     }
 
-    const hostUsed = number(hCwu?.estimatedTokensUsed ?? hCwu?.estimated_tokens_used);
+    const prevBaselineTokens = (() => {
+      const cands = [options.beforeTokens, prev?.actual, (!prev?.compacted ? prev?.used : null)];
+      for (const c of cands) {
+        const n = number(c);
+        if (n !== null && n > 0) return n;
+      }
+      return null;
+    })();
+
+    const rawHostUsed = number(hCwu?.estimatedTokensUsed ?? hCwu?.estimated_tokens_used);
+    const hostUsed = rawHostUsed === null ? null : Math.round(rawHostUsed);
     const hostStep = Number.isInteger(Number(hCwu?.lastStepIndex ?? hCwu?.last_step_index))
       ? Number(hCwu.lastStepIndex ?? hCwu.last_step_index)
       : -1;
     const hostAfterCompact = Boolean(hCwu?.estimatedAfterCompaction ?? hCwu?.estimated_after_compaction);
-    const canUseHostUsage = hostUsed !== null && hostUsed > 0 && (
+    const hostUsedImplausible = Boolean(
+      hostUsed !== null
+      && prevBaselineTokens !== null
+      && hostUsed >= prevBaselineTokens
+    );
+    const canUseHostUsage = hostUsed !== null && hostUsed > 0 && !hostUsedImplausible && (
       hostAfterCompact || (cpIdx >= 0 && hostStep >= cpIdx)
     );
 
-    const estimatedUsed = canUseHostUsage
-      ? Math.round(hostUsed)
-      : localMidpoint;
+    const estimatedUsed = canUseHostUsage ? hostUsed : localMidpoint;
     const estimateSource = canUseHostUsage
       ? 'host_context_window_usage'
       : (localMidpoint !== null ? 'local_post_checkpoint_midpoint' : 'unknown');
@@ -1588,6 +2028,7 @@
       postCompactEstimate: estimatedUsed,
       postCompactRange: activeRange,
       postCompactSource: estimateSource,
+      hostEstimateRejected: hostUsedImplausible,
       compacted: true,
       checkpointIndex: resolvedCpIndex,
       checkpointCount: resolvedCpCount,
@@ -1610,14 +2051,6 @@
     };
   }
 
-  /**
-   * ELV-95: 从会话步骤与模型调用记录中识别五类上下文变化事件及变化前后 Token：
-   * - compaction: 上下文压缩（成功 checkpoint）
-   * - prune: 裁剪上下文（显式 prune 步骤或无检查点时的上下文显著缩水）
-   * - inject: 上下文注入（systemMessage / injectSteps / Post-Compact 恢复 / 大块文件附件）
-   * - model: 主会话模型切换
-   * - mode: 规划/执行模式或思考档位切换
-   */
   function detectContextChangeEvents(steps = [], calls = [], options = {}) {
     const safeSteps = Array.isArray(steps) ? steps : [];
     const validStepInt = (v) => (v !== null && v !== undefined && v !== '' && Number.isInteger(Number(v))) ? Number(v) : null;
@@ -1633,10 +2066,27 @@
 
     const getCallContextTokens = (call) => {
       if (!call || typeof call !== 'object') return null;
-      const inp = number(call.totalInputTokens ?? call.inputTokens ?? call.totalTokens);
-      if (inp !== null) return Math.round(inp);
-      const out = number(call.outputTokens);
-      return out !== null ? Math.round(out) : null;
+      if (call.error || readFailureOutcome(call) || hasStreamingMarker(call)) return null;
+      const actual = readNonNegativeCount(call.contextActualTokens);
+      if (actual !== null && actual > 0) return actual;
+      const explicitTotalIn = number(call.totalInputTokens);
+      if (explicitTotalIn !== null && explicitTotalIn > 0) return Math.round(explicitTotalIn);
+      const fresh = readNonNegativeCount(call.inputTokens ?? call.input_tokens) || 0;
+      const cacheWrite = readNonNegativeCount(
+        call.cacheCreationInputTokens
+        ?? call.cache_creation_input_tokens
+        ?? call.cache_creation_tokens
+        ?? call.cacheWriteTokens
+        ?? call.cacheWriteInputTokens
+        ?? call.cacheCreationTokens
+      ) || 0;
+      const cacheRead = readNonNegativeCount(call.cacheReadTokens ?? call.cacheTokens ?? call.cache_read_tokens) || 0;
+      const out = readNonNegativeCount(call.outputTokens ?? call.output_tokens) || 0;
+      const inputSum = fresh + cacheWrite + cacheRead;
+      if (inputSum > 0) return inputSum + out;
+      const tot = number(call.totalTokens);
+      if (tot !== null && tot > 0) return Math.round(tot);
+      return out > 0 ? out : null;
     };
 
     const midpointTokens = (m) => {
@@ -1649,6 +2099,7 @@
 
     const findNextCallAtOrAfter = (stepIdx, tsMs = null) => {
       for (const c of safeCalls) {
+        if (getCallContextTokens(c) === null) continue;
         const cs = validStepInt(c.stepIndex);
         if (cs !== null && stepIdx >= 0 && cs > stepIdx) return c;
         if (cs === null && tsMs && Number(c.timestamp) > tsMs) return c;
@@ -1659,6 +2110,7 @@
     const findLastCallBefore = (stepIdx, tsMs = null) => {
       let last = null;
       for (const c of safeCalls) {
+        if (getCallContextTokens(c) === null) continue;
         const cs = validStepInt(c.stepIndex);
         if (cs !== null && stepIdx >= 0 && cs < stepIdx) {
           last = c;
@@ -1762,7 +2214,9 @@
           beforeTokens: bTok,
           afterTokens: aTok,
           deltaTokens: injTok,
-          detail: injectText.includes('POST-COMPACT REHYDRATION') ? 'post-compact-rehydrate' : ''
+          detail: injectText.includes('POST-COMPACT REHYDRATION')
+            ? 'post-compact-rehydrate'
+            : (injectText.includes('[进度轻推]') || injectText.includes('[ANTI-SILENCE NUDGE]') ? 'silent-turn-nudge' : '')
         });
         runningEstTokens = aTok;
         lastKnownTokens = aTok;
@@ -1857,7 +2311,6 @@
       }
     }
 
-    // 遍历主调用流检测：model 切换、mode（如 effort/模式）切换、异常中断；无压缩或剪枝证据时的显著降幅记为 unknown_drop 避免误判
     const checkpointSteps = new Set(events.filter(e => e.type === 'compaction').map(e => e.stepIndex));
     const explicitPruneSteps = new Set(events.filter(e => e.type === 'prune').map(e => e.stepIndex));
     let prevCall = null;
@@ -1989,9 +2442,6 @@
     return events.length > 400 ? events.slice(-400) : events;
   }
 
-  /**
-   * 构建全链路会话执行轨迹与多轨横向甘特时间轴数据（严格基于本地真实步骤与调用，设步骤 <= 1500 防膨胀）
-   */
   function buildExecutionTrace(steps = [], calls = [], options = {}) {
     const safeSteps = Array.isArray(steps) ? steps.slice(-1500) : [];
     const safeCalls = Array.isArray(calls) ? calls.slice() : [];
@@ -2207,7 +2657,6 @@
       }
     }
 
-    // 补充 transcript 中有但 rawSteps 未覆盖的子代理/模型调用节点，保持时间线完整
     const existingStepCats = new Set(nodes.map(n => `${n.agentRole}:${n.stepIndex}:${n.category}`));
     for (const c of safeCalls) {
       if (!c) continue;
@@ -2239,7 +2688,6 @@
       });
     }
 
-    // 补充 toolEntries 中尚未出现的操作（如来自 liveSteps 的工具条目）
     const existingToolNodes = new Set(nodes.filter(n => n.category === 'tool').map(n => `${n.stepIndex}:${n.label}`));
     for (const te of toolEntries) {
       if (!te || !te.name) continue;
@@ -2277,10 +2725,28 @@
     });
 
     const boundedNodes = nodes.slice(-1500);
-    const validTsList = boundedNodes.flatMap(n => [n.startMs, n.endMs]).filter(ts => Number.isFinite(ts) && ts > 0);
-    const hasExactTimestamps = validTsList.length >= 2;
-    const minTs = hasExactTimestamps ? Math.min(...validTsList) : 0;
-    const maxTs = hasExactTimestamps ? Math.max(...validTsList) : 0;
+    let validTsCount = 0;
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    for (let i = 0; i < boundedNodes.length; i++) {
+      const sMs = boundedNodes[i].startMs;
+      const eMs = boundedNodes[i].endMs;
+      if (Number.isFinite(sMs) && sMs > 0) {
+        validTsCount++;
+        if (sMs < minTs) minTs = sMs;
+        if (sMs > maxTs) maxTs = sMs;
+      }
+      if (Number.isFinite(eMs) && eMs > 0) {
+        validTsCount++;
+        if (eMs < minTs) minTs = eMs;
+        if (eMs > maxTs) maxTs = eMs;
+      }
+    }
+    const hasExactTimestamps = validTsCount >= 2;
+    if (!hasExactTimestamps) {
+      minTs = 0;
+      maxTs = 0;
+    }
     const totalSpanSec = hasExactTimestamps && maxTs > minTs
       ? Math.max(0.5, Number(((maxTs - minTs) / 1000).toFixed(2)))
       : Math.max(1, boundedNodes.length);
@@ -2326,12 +2792,6 @@
     };
   }
 
-  // 官方 Developer API Standard 公开费率表 (USD / 百万 Token)
-  // 官方 Developer API Standard 公开费率表 (USD / 百万 Token)
-  // 来源: https://ai.google.dev/gemini-api/docs/pricing , https://aistudio.google.com/docs/pricing
-  //       https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-hydrogen/
-  //       https://platform.claude.com/docs/en/about-claude/pricing
-  // 核对日期: 2026-11-16 (合入 PR #9，保留并校验 Gemini 4 Argon / Carbon / Hydrogen 与 Claude 5.5 官方公开费率)
   const GEMINI_PRICING_TABLE = {
     'gemini-3.8-flash': [
       {
@@ -2354,12 +2814,18 @@
         cacheReadPerMillion: 0.075
       }
     ],
-    // Gemini 4 Neon 参考定价（来源：Google Gemini API 官方定价表，2026-11-18 生效：$3.00 / $15.00 / $0.15 per 1M tokens；保持内置表优先级高于单点动态价格）
     'gemini-4-neon': [
       {
         inputPerMillion: 3.00,
         outputPerMillion: 15.00,
         cacheReadPerMillion: 0.15
+      }
+    ],
+    'gemini-helium': [
+      {
+        inputPerMillion: 2.00,
+        outputPerMillion: 10.00,
+        cacheReadPerMillion: 0.10
       }
     ],
     'gemini-4-carbon': [
@@ -2428,6 +2894,7 @@
     'claude-opus-5-5': [
       {
         inputPerMillion: 4.00,
+        cacheWritePerMillion: 5.00,
         outputPerMillion: 20.00,
         cacheReadPerMillion: 0.20
       }
@@ -2435,13 +2902,13 @@
     'claude-sonnet-5-5': [
       {
         inputPerMillion: 2.00,
+        cacheWritePerMillion: 2.50,
         outputPerMillion: 10.00,
         cacheReadPerMillion: 0.10
       }
     ]
   };
 
-  // 运行时动态价格目录（由 models.dev / LiteLLM 自动同步填充）与用户自定义覆写表
   let DYNAMIC_PRICING_TABLE = Object.create(null);
   let CUSTOM_PRICING_TABLE = Object.create(null);
   let DYNAMIC_PRICING_META = {
@@ -2468,11 +2935,16 @@
       if (inp === null || outp === null) continue;
       const rawCache = r.cacheReadPerMillion ?? r.cacheRead ?? r.cache_read;
       const cacheRead = rawCache != null ? roundPricingNum(rawCache) : 0;
+      const rawCacheWrite = r.cacheWritePerMillion ?? r.cacheWrite ?? r.cache_write ?? r.cacheCreationPerMillion ?? r.cache_creation_per_million;
+      const cacheWrite = rawCacheWrite != null ? roundPricingNum(rawCacheWrite) : null;
       const rule = {
         inputPerMillion: inp,
         outputPerMillion: outp,
         cacheReadPerMillion: cacheRead !== null ? cacheRead : 0
       };
+      if (cacheWrite !== null) {
+        rule.cacheWritePerMillion = cacheWrite;
+      }
       if (rawCache == null) rule._cacheMissing = true;
       if (Number.isFinite(Number(r.minPromptTokens)) && Number(r.minPromptTokens) > 0) {
         rule.minPromptTokens = Number(r.minPromptTokens);
@@ -2494,9 +2966,7 @@
   function sanitizeDynamicCatalogKey(rawKey) {
     if (!rawKey || typeof rawKey !== 'string') return '';
     let s = rawKey.trim().toLowerCase();
-    // 剥离尾部括号档位/思考标记，例如 "Gemini 4 Neon (XHigh)" -> "gemini 4 neon"
     s = s.replace(/\s*\((?:low|medium|high|xhigh|minimal|thinking|extended|preview)\)\s*$/i, '').trim();
-    // 剥离常见厂商/路由前缀
     s = s.replace(/^(?:models|google|gemini|vertex_ai|vertex|google-vertex|anthropic|openai|xai|deepseek|mistral|alibaba|qwen|zhipu|moonshotai)\//i, '');
     s = s.replace(/^model_/, '');
     s = s.replace(/[\s_]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
@@ -2521,6 +2991,8 @@
         if (baseIn === null || baseOut === null) continue;
         const hasCache = item.cost.cache_read != null && roundPricingNum(item.cost.cache_read) !== null;
         const baseCache = hasCache ? roundPricingNum(item.cost.cache_read) : 0;
+        const rawBaseCw = item.cost.cache_write ?? item.cost.cache_creation;
+        const baseCacheWrite = rawBaseCw != null ? roundPricingNum(rawBaseCw) : null;
         const rules = [];
         const over200 = item.cost.context_over_200k;
         if (over200 && typeof over200 === 'object' && roundPricingNum(over200.input) !== null && roundPricingNum(over200.output) !== null) {
@@ -2529,20 +3001,25 @@
             inputPerMillion: baseIn,
             outputPerMillion: baseOut,
             cacheReadPerMillion: baseCache,
+            ...(baseCacheWrite !== null ? { cacheWritePerMillion: baseCacheWrite } : {}),
             ...(hasCache ? {} : { _cacheMissing: true })
           });
           const hiCache = over200.cache_read != null ? roundPricingNum(over200.cache_read) : baseCache;
+          const rawHiCw = over200.cache_write ?? over200.cache_creation;
+          const hiCacheWrite = rawHiCw != null ? roundPricingNum(rawHiCw) : baseCacheWrite;
           rules.push({
             minPromptTokens: 200001,
             inputPerMillion: roundPricingNum(over200.input),
             outputPerMillion: roundPricingNum(over200.output),
-            cacheReadPerMillion: hiCache !== null ? hiCache : 0
+            cacheReadPerMillion: hiCache !== null ? hiCache : 0,
+            ...(hiCacheWrite !== null ? { cacheWritePerMillion: hiCacheWrite } : {})
           });
         } else {
           rules.push({
             inputPerMillion: baseIn,
             outputPerMillion: baseOut,
             cacheReadPerMillion: baseCache,
+            ...(baseCacheWrite !== null ? { cacheWritePerMillion: baseCacheWrite } : {}),
             ...(hasCache ? {} : { _cacheMissing: true })
           });
         }
@@ -2550,6 +3027,13 @@
           models[key] = rules;
         } else if (models[key][0]?._cacheMissing && hasCache) {
           models[key] = rules;
+        } else if (models[key][0]?.cacheWritePerMillion == null && baseCacheWrite !== null) {
+          models[key] = models[key].map((r, idx) => {
+            const nr = rules[idx] || rules[0];
+            return (r.cacheWritePerMillion == null && nr?.cacheWritePerMillion != null)
+              ? { ...r, cacheWritePerMillion: nr.cacheWritePerMillion }
+              : r;
+          });
         }
       }
     }
@@ -2585,6 +3069,9 @@
       const rawCacheTok = item.cache_read_input_token_cost;
       const hasCache = rawCacheTok != null && Number.isFinite(Number(rawCacheTok)) && Number(rawCacheTok) >= 0;
       const cacheM = hasCache ? roundPricingNum(Number(rawCacheTok) * 1e6) : 0;
+      const rawCwTok = item.cache_creation_input_token_cost;
+      const hasCw = rawCwTok != null && Number.isFinite(Number(rawCwTok)) && Number(rawCwTok) >= 0;
+      const cwM = hasCw ? roundPricingNum(Number(rawCwTok) * 1e6) : null;
 
       const hiInTok = Number(item.input_cost_per_token_above_200k_tokens);
       const hiOutTok = Number(item.output_cost_per_token_above_200k_tokens);
@@ -2593,24 +3080,29 @@
       if (hasOver200) {
         const hiCacheTok = Number(item.cache_read_input_token_cost_above_200k_tokens);
         const hiCacheM = (Number.isFinite(hiCacheTok) && hiCacheTok >= 0) ? roundPricingNum(hiCacheTok * 1e6) : cacheM;
+        const hiCwTok = Number(item.cache_creation_input_token_cost_above_200k_tokens);
+        const hiCwM = (Number.isFinite(hiCwTok) && hiCwTok >= 0) ? roundPricingNum(hiCwTok * 1e6) : cwM;
         rules.push({
           maxPromptTokens: 200000,
           inputPerMillion: inpM,
           outputPerMillion: outM,
           cacheReadPerMillion: cacheM,
+          ...(cwM !== null ? { cacheWritePerMillion: cwM } : {}),
           ...(hasCache ? {} : { _cacheMissing: true })
         });
         rules.push({
           minPromptTokens: 200001,
           inputPerMillion: roundPricingNum(hiInTok * 1e6),
           outputPerMillion: roundPricingNum(hiOutTok * 1e6),
-          cacheReadPerMillion: hiCacheM
+          cacheReadPerMillion: hiCacheM,
+          ...(hiCwM !== null ? { cacheWritePerMillion: hiCwM } : {})
         });
       } else {
         rules.push({
           inputPerMillion: inpM,
           outputPerMillion: outM,
           cacheReadPerMillion: cacheM,
+          ...(cwM !== null ? { cacheWritePerMillion: cwM } : {}),
           ...(hasCache ? {} : { _cacheMissing: true })
         });
       }
@@ -2618,6 +3110,7 @@
       const shouldReplace = prevRank === undefined
         || rank < prevRank
         || (rank === prevRank && models[key]?.[0]?._cacheMissing && hasCache)
+        || (rank === prevRank && models[key]?.[0]?.cacheWritePerMillion == null && cwM !== null)
         || (rank === prevRank && rules.length > (models[key]?.length || 0));
       if (shouldReplace) {
         chosenRank[key] = rank;
@@ -2682,10 +3175,6 @@
     return s > 0 ? `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s` : `${h}h ${String(m).padStart(2, '0')}m`;
   }
 
-  /**
-   * 汇总最新一轮用户交互 (基于最新 userInput stepIndex 边界) 的真实端到端墙钟耗时与去向拆解：
-   * wallDurationSec = ttftSec (各步首字等待合计) + streamingSec (各步流式生成合计) + toolWallSec (工具并发去重墙钟) + scheduleGapSec (钩子/等待/间隙)
-   */
   function summarizeTurnTiming(options = {}) {
     const steps = Array.isArray(options.steps) ? options.steps : [];
     const baseStepOffset = Number.isInteger(Number(options.stepOffset)) && Number(options.stepOffset) >= 0
@@ -2702,7 +3191,14 @@
       ? options.cascadeStatus.trim()
       : null;
     const fallbackTurnStartMs = parseTimestampMs(options.fallbackTurnStartMs);
-    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : (parseTimestampMs(options.nowMs) ?? Date.now());
+    const parseNowMsStrict = (v) => {
+      if (v === null || v === undefined || typeof v === 'boolean') return null;
+      if (typeof v === 'string' && !v.trim()) return null;
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+      return parseTimestampMs(v);
+    };
+    const nowMs = parseNowMsStrict(options.nowMs) ?? Date.now();
 
     const getStepGlobalIndex = (s, localIdx) => {
       const rawIdx = s?.metadata?.sourceTrajectoryStepInfo?.stepIndex;
@@ -3031,23 +3527,33 @@
         if (!merged[key]) {
           merged[key] = rules;
         } else {
-          // 若主源缺 cache_read 或缺 200K 阶梯而备源更完整，则定向补齐
           const existing = merged[key];
-          if (existing[0]?._cacheMissing && !rules[0]?._cacheMissing) {
+          if (existing.length === 1 && rules.length > 1 && existing[0].inputPerMillion === rules[0].inputPerMillion) {
+            merged[key] = rules.map((nr, idx) => {
+              const er = existing[idx] || existing[0];
+              if (nr.cacheWritePerMillion == null && er?.cacheWritePerMillion != null) {
+                return { ...nr, cacheWritePerMillion: er.cacheWritePerMillion };
+              }
+              return nr;
+            });
+          } else {
             merged[key] = existing.map((er, idx) => {
               const fb = rules[idx] || rules[0];
-              if (!er._cacheMissing || !fb) return er;
-              const copy = { ...er, cacheReadPerMillion: fb.cacheReadPerMillion };
-              delete copy._cacheMissing;
+              if (!fb) return er;
+              let copy = er;
+              if (er._cacheMissing && !fb._cacheMissing) {
+                copy = { ...copy, cacheReadPerMillion: fb.cacheReadPerMillion };
+                delete copy._cacheMissing;
+              }
+              if (copy.cacheWritePerMillion == null && fb.cacheWritePerMillion != null) {
+                copy = { ...copy, cacheWritePerMillion: fb.cacheWritePerMillion };
+              }
               return copy;
             });
-          } else if (existing.length === 1 && rules.length > 1 && existing[0].inputPerMillion === rules[0].inputPerMillion) {
-            merged[key] = rules;
           }
         }
       }
     }
-    // 清理内部临时标记
     const clean = Object.create(null);
     for (const [k, list] of Object.entries(merged)) {
       clean[k] = list.map((r) => {
@@ -3128,10 +3634,8 @@
     if (!base) return null;
     const candidates = [base];
     const pushUnique = (v) => { if (v && !candidates.includes(v)) candidates.push(v); };
-    // 尝试点号与连字符互换（如 claude-sonnet-4.6 <-> claude-sonnet-4-6）
     if (base.includes('.')) pushUnique(base.replace(/\./g, '-'));
     if (/(?:^|-)(\d+)-(\d+)(?=-|$)/.test(base)) pushUnique(base.replace(/(\d+)-(\d+)/g, '$1.$2'));
-    // 尝试剥离尾部档位词或 8 位日期后缀 / -latest / -preview（绝不剥离独立补丁版本号如 -5-5-1）
     for (const c of [...candidates]) {
       pushUnique(c.replace(/-(?:low|medium|high|xhigh|minimal|thinking)$/i, ''));
       pushUnique(c.replace(/-\d{8}$/, ''));
@@ -3146,9 +3650,198 @@
     return null;
   }
 
+  const MODEL_PLACEHOLDER_BIDIRECTIONAL_MAP = Object.freeze({
+    placeholderToId: Object.freeze({
+      'model_placeholder_m556': 'gemini-helium-high',
+      'model_placeholder_m557': 'gemini-helium-medium',
+      'model_placeholder_m558': 'gemini-helium-low',
+      'model_placeholder_m559': 'gemini-helium-xhigh',
+      'model_placeholder_m532': 'gemini-4-neon-high',
+      'model_placeholder_m533': 'gemini-4-neon-medium',
+      'model_placeholder_m534': 'gemini-4-neon-low',
+      'model_placeholder_m535': 'gemini-4-neon-xhigh',
+      'model_placeholder_m525': 'gemini-4-hydrogen-high',
+      'model_placeholder_m526': 'gemini-4-hydrogen-medium',
+      'model_placeholder_m527': 'gemini-4-hydrogen-low',
+      'model_placeholder_m528': 'gemini-4-hydrogen-xhigh',
+      'model_placeholder_m417': 'gemini-4-argon-high',
+      'model_placeholder_m418': 'gemini-4-argon-medium',
+      'model_placeholder_m419': 'gemini-4-argon-low',
+      'model_placeholder_m427': 'gemini-4-carbon-high',
+      'model_placeholder_m437': 'gemini-4-carbon-medium',
+      'model_placeholder_m438': 'gemini-4-carbon-low'
+    }),
+    idToPlaceholder: Object.freeze({
+      'gemini-helium-high': 'MODEL_PLACEHOLDER_M556',
+      'gemini-helium-medium': 'MODEL_PLACEHOLDER_M557',
+      'gemini-helium-low': 'MODEL_PLACEHOLDER_M558',
+      'gemini-helium-xhigh': 'MODEL_PLACEHOLDER_M559',
+      'gemini-4-neon-high': 'MODEL_PLACEHOLDER_M532',
+      'gemini-4-neon-medium': 'MODEL_PLACEHOLDER_M533',
+      'gemini-4-neon-low': 'MODEL_PLACEHOLDER_M534',
+      'gemini-4-neon-xhigh': 'MODEL_PLACEHOLDER_M535',
+      'gemini-4-hydrogen-high': 'MODEL_PLACEHOLDER_M525',
+      'gemini-4-hydrogen-medium': 'MODEL_PLACEHOLDER_M526',
+      'gemini-4-hydrogen-low': 'MODEL_PLACEHOLDER_M527',
+      'gemini-4-hydrogen-xhigh': 'MODEL_PLACEHOLDER_M528',
+      'gemini-4-argon-high': 'MODEL_PLACEHOLDER_M417',
+      'gemini-4-argon-medium': 'MODEL_PLACEHOLDER_M418',
+      'gemini-4-argon-low': 'MODEL_PLACEHOLDER_M419',
+      'gemini-4-carbon-high': 'MODEL_PLACEHOLDER_M427',
+      'gemini-4-carbon-medium': 'MODEL_PLACEHOLDER_M437',
+      'gemini-4-carbon-low': 'MODEL_PLACEHOLDER_M438'
+    })
+  });
+
+  const STATIC_MODEL_MAX_CONTEXT_TOKENS = Object.freeze({
+    'gemini-helium': 1000000,
+    'gemini-helium-high': 1000000,
+    'gemini-helium-medium': 1000000,
+    'gemini-helium-low': 1000000,
+    'gemini-helium-xhigh': 1000000,
+    'model_placeholder_m556': 1000000,
+    'model_placeholder_m557': 1000000,
+    'model_placeholder_m558': 1000000,
+    'model_placeholder_m559': 1000000,
+    'gemini-4-neon': 1000000,
+    'gemini-4-hydrogen': 1000000,
+    'gemini-4-carbon': 1000000,
+    'gemini-4-argon': 1000000,
+    'gemini-3.8-flash': 1000000,
+    'gemini-3.1-pro-preview': 1000000,
+    'gemini-3.5-flash-lite': 1000000,
+    'gemini-2.5-pro': 1000000,
+    'claude-opus-5-5': 200000,
+    'claude-sonnet-5-5': 200000,
+    'gpt-oss-120b': 128000
+  });
+
+  const POOL_FALLBACK_PRICING_MODEL = Object.freeze({
+    shared_gemini_main: 'gemini-4-hydrogen',
+    shared_gemini_helium: 'gemini-helium',
+    shared_gemini_carbon: 'gemini-4-carbon',
+    shared_gemini_argon: 'gemini-4-argon',
+    shared_3p_pool: 'claude-sonnet-5-5'
+  });
+
+  function resolvePlaceholderBidirectionalId(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    const clean = raw.trim().toLowerCase();
+    if (!clean) return null;
+    const keys = buildLookupKeysForModel(clean);
+    for (const k of keys) {
+      if (Object.prototype.hasOwnProperty.call(MODEL_PLACEHOLDER_BIDIRECTIONAL_MAP.placeholderToId, k)) {
+        return MODEL_PLACEHOLDER_BIDIRECTIONAL_MAP.placeholderToId[k];
+      }
+      if (Object.prototype.hasOwnProperty.call(MODEL_PLACEHOLDER_BIDIRECTIONAL_MAP.idToPlaceholder, k)) {
+        return MODEL_PLACEHOLDER_BIDIRECTIONAL_MAP.idToPlaceholder[k];
+      }
+    }
+    return null;
+  }
+
+  function resolveModelMaxContextTokens(modelInput, cascadeModelConfigs = [], availableModels = null) {
+    const rawList = [];
+    if (typeof modelInput === 'string') {
+      if (modelInput.trim()) rawList.push(modelInput.trim());
+    } else if (Array.isArray(modelInput)) {
+      for (const item of modelInput) {
+        if (typeof item === 'string' && item.trim()) rawList.push(item.trim());
+      }
+    } else if (modelInput && typeof modelInput === 'object') {
+      const directCap = Number(
+        modelInput.maxTokens
+        ?? modelInput.max_tokens
+        ?? modelInput.maxContextTokens
+        ?? modelInput.max_context_tokens
+        ?? modelInput.contextWindowTokens
+      );
+      if (Number.isFinite(directCap) && directCap > 0) return Math.round(directCap);
+      for (const cand of [
+        modelInput.modelExactId,
+        modelInput.modelId,
+        modelInput.modelOrAlias?.model,
+        modelInput.model,
+        modelInput.label,
+        modelInput.modelDisplayName,
+        modelInput.rawPlaceholderId
+      ]) {
+        if (typeof cand === 'string' && cand.trim()) rawList.push(cand.trim());
+      }
+    }
+    if (!rawList.length) return null;
+
+    const expandedSet = new Set();
+    for (const raw of rawList) {
+      for (const lk of buildLookupKeysForModel(raw)) expandedSet.add(lk);
+      const bi = resolvePlaceholderBidirectionalId(raw);
+      if (bi) {
+        for (const lk of buildLookupKeysForModel(bi)) expandedSet.add(lk);
+      }
+      const norm = normalizeModelId(raw);
+      if (norm) expandedSet.add(norm);
+    }
+
+    if (Array.isArray(cascadeModelConfigs)) {
+      for (const cfg of cascadeModelConfigs) {
+        if (!cfg || typeof cfg !== 'object') continue;
+        const cap = Number(cfg.maxTokens ?? cfg.max_tokens ?? cfg.maxContextTokens ?? cfg.max_context_tokens ?? cfg.contextWindowTokens ?? cfg.serviceLimit);
+        if (!Number.isFinite(cap) || cap <= 0) continue;
+        const cfgCands = [cfg.modelId, cfg.model, cfg.modelOrAlias?.model, cfg.modelOrAlias?.alias, cfg.label, cfg.modelDisplayName]
+          .filter(v => typeof v === 'string' && v.trim());
+        for (const cc of cfgCands) {
+          const ccKeys = buildLookupKeysForModel(cc);
+          const ccBi = resolvePlaceholderBidirectionalId(cc);
+          if (ccBi) ccKeys.push(...buildLookupKeysForModel(ccBi));
+          if (ccKeys.some(k => expandedSet.has(k))) return Math.round(cap);
+        }
+      }
+    }
+
+    if (availableModels && typeof availableModels === 'object') {
+      for (const [k, v] of Object.entries(availableModels)) {
+        const cap = Number(v?.maxTokens ?? v?.max_tokens ?? v?.maxContextTokens ?? v?.max_context_tokens ?? v?.contextWindowTokens);
+        if (!Number.isFinite(cap) || cap <= 0) continue;
+        const avCands = [k, v?.model, v?.modelId, v?.displayName, v?.label].filter(x => typeof x === 'string' && x.trim());
+        for (const ac of avCands) {
+          const acKeys = buildLookupKeysForModel(ac);
+          const acBi = resolvePlaceholderBidirectionalId(ac);
+          if (acBi) acKeys.push(...buildLookupKeysForModel(acBi));
+          if (acKeys.some(x => expandedSet.has(x))) return Math.round(cap);
+        }
+      }
+    }
+
+    for (const k of expandedSet) {
+      if (Object.prototype.hasOwnProperty.call(STATIC_MODEL_MAX_CONTEXT_TOKENS, k)) {
+        return STATIC_MODEL_MAX_CONTEXT_TOKENS[k];
+      }
+    }
+    return null;
+  }
+
+  function sanitizeNonNegativeFiniteNumber(val, fallback = 0) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return n;
+  }
+
+  function resolveFallbackPricingRulesForPoolModel(rawModel) {
+    const sharedGroup = getSharedQuotaGroupKey(rawModel);
+    const fallbackKey = POOL_FALLBACK_PRICING_MODEL[sharedGroup];
+    if (!fallbackKey) return null;
+    return GEMINI_PRICING_TABLE[fallbackKey] || null;
+  }
+
   function getEffectivePricingRules(modelKey) {
     if (!modelKey) return null;
-    return CUSTOM_PRICING_TABLE[modelKey] || GEMINI_PRICING_TABLE[modelKey] || DYNAMIC_PRICING_TABLE[modelKey] || null;
+    const direct = CUSTOM_PRICING_TABLE[modelKey] || GEMINI_PRICING_TABLE[modelKey] || DYNAMIC_PRICING_TABLE[modelKey] || null;
+    if (direct && Array.isArray(direct) && direct.length > 0) return direct;
+    const norm = normalizeModelId(modelKey);
+    if (norm && norm !== modelKey) {
+      return CUSTOM_PRICING_TABLE[norm] || GEMINI_PRICING_TABLE[norm] || DYNAMIC_PRICING_TABLE[norm] || null;
+    }
+    return null;
   }
 
 
@@ -3176,7 +3869,6 @@
   function normalizeModelId(raw) {
     if (!raw || typeof raw !== 'string') return null;
     const str = raw.trim().toLowerCase();
-    // 优先命中自定义覆写表中的精确模型名
     const customHit = Object.keys(CUSTOM_PRICING_TABLE).length > 0 ? (() => {
       const cleaned = sanitizeDynamicCatalogKey(raw);
       return cleaned && CUSTOM_PRICING_TABLE[cleaned] ? cleaned : null;
@@ -3185,7 +3877,7 @@
     if (str.includes('3.8-flash') || str.includes('3.8 flash') || str.includes('flash-n') || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:318|319|320|322)(?=$|[^a-z0-9])/.test(str)) return 'gemini-3.8-flash';
     if (str.includes('4-hydrogen') || str.includes('4 hydrogen') || str.includes('hydrogen') || str.includes('worker-agy') || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:525|526|527|528|530|531|578|669)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-hydrogen';
     if (str.includes('4-neon') || str.includes('4 neon') || /\bneon\b/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:532|533|534|535|537)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-neon';
-    // 注：2.32.1 客户端已将裸 gemini-pro-orchestrator 明确归为 Orchestrator (Argon)，而 M667/M670/carbon 归为 gemini-4-carbon；未知 orchestrator 后缀保持未计价
+    if (str.includes('gemini-helium') || str.includes('gemini helium') || str.includes('4-helium') || str.includes('4 helium') || /\bhelium\b/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:556|557|558|559)(?=$|[^a-z0-9])/.test(str)) return 'gemini-helium';
     if (str.includes('4-carbon') || str.includes('4 carbon') || str.includes('carbon') || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:427|437|438|667|670)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-carbon';
     if (str.includes('4-argon') || str.includes('4 argon') || str.includes('argon') || /\bgemini-pro-orchestrator(?:-(?:argon|g1(?:-pro)?))?$/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:417|418|419|668|681)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-argon';
     if (str.includes('3.1-pro') || str.includes('3.1 pro')) return 'gemini-3.1-pro-preview';
@@ -3196,10 +3888,6 @@
     return lookupDynamicModelKey(raw);
   }
 
-  /**
-   * 解析准确模型标识用于按模型保存上下文偏好（不做计费家族归一化）
-   * 优先级：精确 ID 字段 -> cascadeModelConfigs 精确 ID 匹配 -> 仅在无准确 ID 时按唯一 label 反查 -> 规范化原始标识
-   */
   function resolveStableModelId(input, cascadeModelConfigs = []) {
     let idCandidates = [];
     let labelCandidates = [];
@@ -3229,7 +3917,6 @@
         if (typeof val !== 'string') continue;
         const t = val.trim();
         if (!t || seenId.has(t)) continue;
-        // summarize 结果里的 model 可能是纯显示名（与 modelDisplayName 相同），此时不应挤占准确 ID
         if (val === cm.model && displaySet.has(t) && (cm.modelId || cm.modelRaw || cm.modelOrAlias?.model)) {
           continue;
         }
@@ -3245,7 +3932,6 @@
       const alias = String(cfg?.modelOrAlias?.model || '').trim();
       const mId = String(cfg?.modelId || '').trim();
       if (alias && mId) {
-        // 若同一 alias 被多个不同 modelId（如 low/high 档位）共用，则以具体 modelId 区分档位；否则优先 alias
         const sameAliasCount = cascadeModelConfigs.filter(
           x => String(x?.modelOrAlias?.model || '').trim().toLowerCase() === alias.toLowerCase()
         ).length;
@@ -3258,7 +3944,6 @@
     const stripModelPrefix = (v) => String(v || '').trim().toLowerCase().replace(/^model_/, '');
 
     if (Array.isArray(cascadeModelConfigs) && cascadeModelConfigs.length) {
-      // 1. 优先按准确 ID 精确匹配（兼容 Protobuf MODEL_ 前缀，绝不受 label 文本影响）
       for (const cand of idCandidates) {
         const candLower = cand.toLowerCase();
         const candStripped = stripModelPrefix(cand);
@@ -3275,7 +3960,6 @@
         }
       }
 
-      // 2. 仅当没有任何可独立识别的准确 ID 时，才允许按唯一 label 反查
       const hasDistinctId = idCandidates.some(id => !labelCandidates.includes(id));
       if (!hasDistinctId) {
         for (const lblCand of labelCandidates) {
@@ -3294,33 +3978,49 @@
     return chosen || null;
   }
 
-  // 力度档位白名单（按长度降序排列，防止 Extra High / XHigh 被部分匹配为 High/Extra）
   const EFFORT_WHITELIST = ['Extra High', 'XHigh', 'Low', 'Medium', 'High', 'Extra', 'Minimal', 'Max'];
-  // 预编译档位解析正则，避免 groupModelProduct 高频调用时重复编译 RegExp
+  const EFFORT_ZH_TO_EN = {
+    '极低': 'Minimal',
+    '極低': 'Minimal',
+    '低思考': 'Low',
+    '低': 'Low',
+    '中等': 'Medium',
+    '中': 'Medium',
+    '高思考': 'High',
+    '高': 'High',
+    '超高': 'Extra High',
+    '最高': 'Max'
+  };
+  const EFFORT_ZH_PARTS = Object.keys(EFFORT_ZH_TO_EN).sort((a, b) => b.length - a.length).join('|');
   const EFFORT_REGEX_PARTS = EFFORT_WHITELIST.map(e => e.replace(/\s+/g, '\\s+')).join('|');
-  const EFFORT_PAREN_RE = new RegExp(`^(.+?)\\s*[\\(（](${EFFORT_REGEX_PARTS})[\\)）]\\s*$`, 'i');
-  const EFFORT_SUFFIX_RE = new RegExp(`^(.+?)\\s+(${EFFORT_REGEX_PARTS})\\s*$`, 'i');
+  const EFFORT_PAREN_RE = new RegExp(`^(.+?)\\s*[\\(（](${EFFORT_REGEX_PARTS}|${EFFORT_ZH_PARTS})[\\)）]\\s*$`, 'i');
+  const EFFORT_SUFFIX_RE = new RegExp(`^(.+?)(?:\\s+(${EFFORT_REGEX_PARTS})|\\s*(${EFFORT_ZH_PARTS}))\\s*$`, 'i');
   const EFFORT_LABEL_ZH = {
-    Low: '低（Low）',
-    Medium: '中（Medium）',
-    High: '高（High）',
-    XHigh: '超高（XHigh）',
-    Extra: '超高（Extra）',
-    'Extra High': '超高（Extra High）'
+    Minimal: '极低',
+    Low: '低思考',
+    Medium: '中等',
+    High: '高思考',
+    XHigh: '超高',
+    Extra: '超高',
+    'Extra High': '超高',
+    Max: '最高'
   };
   const EFFORT_LABEL_TW = {
-    Low: '低（Low）',
-    Medium: '中（Medium）',
-    High: '高（High）',
-    XHigh: '超高（XHigh）',
-    Extra: '超高（Extra）',
-    'Extra High': '超高（Extra High）'
+    Minimal: '極低',
+    Low: '低思考',
+    Medium: '中等',
+    High: '高思考',
+    XHigh: '超高',
+    Extra: '超高',
+    'Extra High': '超高',
+    Max: '最高'
   };
 
   function normalizeEffortValue(raw) {
     if (typeof raw !== 'string') return null;
     const s = raw.trim().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').toLowerCase();
     if (!s) return null;
+    if (Object.prototype.hasOwnProperty.call(EFFORT_ZH_TO_EN, s)) return EFFORT_ZH_TO_EN[s];
     if (s === 'x high' || s === 'xhigh') return 'XHigh';
     for (const item of EFFORT_WHITELIST) {
       if (item.toLowerCase() === s) return item;
@@ -3328,10 +4028,6 @@
     return null;
   }
 
-  /**
-   * 拆分模型展示名与尾部重复档位括号，确保产品名与思考档位分离且不重复拼接。
-   * 例如 "Gemini 4 Hydrogen (High) (High)" -> { baseLabel: "Gemini 4 Hydrogen", effort: "High" }
-   */
   function splitModelDisplayAndEffort(displayText, explicitEffort = null) {
     let baseLabel = String(displayText || '').trim();
     let extractedEffort = normalizeEffortValue(explicitEffort || '');
@@ -3345,7 +4041,7 @@
       const mSuffix = baseLabel.match(EFFORT_SUFFIX_RE);
       if (mSuffix) {
         baseLabel = mSuffix[1].trim();
-        if (!extractedEffort) extractedEffort = normalizeEffortValue(mSuffix[2]);
+        if (!extractedEffort) extractedEffort = normalizeEffortValue(mSuffix[2] || mSuffix[3]);
         continue;
       }
       break;
@@ -3356,11 +4052,6 @@
     };
   }
 
-  /**
-   * 核对 MODEL_PLACEHOLDER_* 原始 ID 与客户端配置/可用模型表的可靠映射关系：
-   * 分别输出 rawPlaceholderId、stableModelId、displayName 与 effort；
-   * 严禁把未映射的原始占位 ID 直接冒充为已验证的实际路由模型。
-   */
   function resolvePlaceholderModelInfo(rawInput, cascadeModelConfigs = [], availableModels = null) {
     const rawStr = typeof rawInput === 'string'
       ? rawInput.trim()
@@ -3444,9 +4135,6 @@
     };
   }
 
-  /**
-   * 统一解析请求模型标识：支持字符串或对象入参、解析 MODEL_PLACEHOLDER_* 占位符并保留原始值以供回退对比
-   */
   function resolveRequestedModelDisplay(rawRequested, cascadeModelConfigs = [], availableModels = null) {
     let rawStr = '';
     if (typeof rawRequested === 'string') {
@@ -3499,11 +4187,6 @@
     };
   }
 
-  /**
-   * 档位展示映射：默认/英文返回标准英文名（如 Extra High），中文面板按繁简返回对照标签
-   * @param {string} effort 原始力度值
-   * @param {string} [lang='en'] 语言代码（'en' | 'zh-CN' | 'zh-TW'）
-   */
   function formatEffortLabel(effort, lang = 'en') {
     if (!effort) return '';
     const norm = normalizeEffortValue(effort);
@@ -3518,9 +4201,6 @@
     return norm;
   }
 
-  /**
-   * 按名称或准确 ID 前缀识别厂商（不使用模糊子串匹配）
-   */
   function detectModelVendor(productLabel, modelId) {
     const candidates = [productLabel, modelId]
       .filter(v => typeof v === 'string' && v.trim())
@@ -3529,29 +4209,25 @@
       if (c.startsWith('product:google:')) return 'Google';
       if (c.startsWith('product:anthropic:')) return 'Anthropic';
       if (c.startsWith('product:openai:')) return 'OpenAI';
+      if (c.startsWith('product:deepseek:')) return 'DeepSeek';
       if (/^(?:models\/)?(?:gemini|google|gemma|imagen|veo)\b/.test(c)) return 'Google';
       if (/^(?:models\/)?(?:claude|anthropic)\b/.test(c)) return 'Anthropic';
       if (/^(?:models\/)?(?:gpt|openai|o1|o3|o4|chatgpt|codex)\b/.test(c)) return 'OpenAI';
+      if (/^(?:models\/)?deepseek\b/.test(c)) return 'DeepSeek';
     }
     return '其他';
   }
 
-  /**
-   * 模型产品分组纯函数：
-   * 将同一产品的不同力度档位归为同一个 productKey；
-   * Carbon/Argon 等产品后缀、版本号与代际保持独立，不进行模糊合并。
-   */
   function groupModelProduct(config) {
     const obj = (config && typeof config === 'object') ? config : { label: typeof config === 'string' ? config : '' };
     const cm = obj.chatModel || obj;
-    const rawId = String(cm.modelId || cm.modelOrAlias?.model || cm.modelRaw || (typeof config === 'string' ? config : '') || '').trim();
-    const rawLabel = String(cm.label || cm.modelDisplayName || cm.model || '').trim();
-    const explicitEffort = normalizeEffortValue(cm.effort || cm.thinkingEffort || cm.reasoningEffort || obj.effort || '');
+    const rawId = String(cm.modelId || cm.model_id || cm.modelOrAlias?.model || cm.model_or_alias?.model || cm.modelRaw || (typeof config === 'string' ? config : '') || '').trim();
+    const rawLabel = String(cm.label || cm.modelDisplayName || cm.model_display_name || cm.displayName || cm.display_name || cm.model || '').trim();
+    const explicitEffort = normalizeEffortValue(cm.effort || cm.thinkingEffort || cm.thinking_effort || cm.reasoningEffort || cm.reasoning_effort || obj.effort || '');
 
     let effort = explicitEffort;
     let productLabel = rawLabel;
 
-    // 仅当末尾括号（半角或全角）或后缀属于白名单档位词时才拆分为 effort（复用模块级预编译正则）
     const parenRe = EFFORT_PAREN_RE;
     const suffixRe = EFFORT_SUFFIX_RE;
 
@@ -3582,12 +4258,12 @@
 
     if (!productLabel) productLabel = 'Unknown';
     const vendor = detectModelVendor(productLabel, rawId);
-    const vendorSlugMap = { Google: 'google', Anthropic: 'anthropic', OpenAI: 'openai', 其他: 'other' };
+    const vendorSlugMap = { Google: 'google', Anthropic: 'anthropic', OpenAI: 'openai', DeepSeek: 'deepseek', 其他: 'other' };
     let slug = productLabel
       .toLowerCase()
       .replace(/[^a-z0-9.\u4e00-\u9fa5]+/g, '-')
       .replace(/^-+|-+$/g, '');
-    const pkMatch = rawId.toLowerCase().match(/^product:(google|anthropic|openai|other):(.+)$/);
+    const pkMatch = rawId.toLowerCase().match(/^product:(google|anthropic|openai|deepseek|other):(.+)$/);
     if (pkMatch && productLabel.toLowerCase() === rawId.toLowerCase()) {
       slug = pkMatch[2];
     }
@@ -3601,9 +4277,6 @@
     };
   }
 
-  /**
-   * 1000 进制 K 换算格式化，全项目统一口径（如 512000 -> 512K, 786432 -> 786.4K）
-   */
   function formatTokensK(v) {
     if (v == null || !Number.isFinite(Number(v))) return '—';
     const num = Number(v);
@@ -3612,9 +4285,222 @@
     return Math.round(num).toLocaleString('en-US');
   }
 
-  /**
-   * 判定单条记录是否为有效的实测速度样本
-   */
+  const MIN_SETTLED_STREAM_SEC = 0.45;
+  const MAX_REASONABLE_TPS = 1500;
+  const SPEED_ANOMALY_HOVER_HINT = '耗时过短，速度不可靠';
+  const speedAnomalyLogs = [];
+  const speedAnomalyLoggedKeys = new Set();
+
+  function getSpeedAnomalyHoverHint(lang = 'zh-CN') {
+    if (lang !== 'zh-CN' && lang !== 'zh-TW') return 'Duration too short, speed unreliable';
+    if (lang === 'zh-TW') return '耗時過短，速度不可靠';
+    return SPEED_ANOMALY_HOVER_HINT;
+  }
+
+  function recordSpeedAnomalyLog(entry) {
+    if (!entry || typeof entry !== 'object') return;
+    const dedupKey = [
+      entry.callId || '',
+      entry.outputTokens ?? '',
+      entry.ttftSec ?? '',
+      entry.streamingSec ?? '',
+      entry.durationSec ?? '',
+      entry.mode || ''
+    ].join('|');
+    if (speedAnomalyLoggedKeys.has(dedupKey)) return;
+    speedAnomalyLoggedKeys.add(dedupKey);
+    if (speedAnomalyLoggedKeys.size > 400) {
+      const firstKey = speedAnomalyLoggedKeys.values().next().value;
+      if (firstKey !== undefined) speedAnomalyLoggedKeys.delete(firstKey);
+    }
+    speedAnomalyLogs.push(entry);
+    if (speedAnomalyLogs.length > 200) {
+      speedAnomalyLogs.splice(0, speedAnomalyLogs.length - 200);
+    }
+    if (entry.emitConsole !== false && typeof console !== 'undefined' && typeof console.warn === 'function') {
+      try {
+        console.warn(
+          `[ContextMeter][SpeedAnomaly] 速度超合理上限 (> ${MAX_REASONABLE_TPS} tok/s)，已判异常并显示 — | ` +
+          `outputTokens=${entry.outputTokens} ttftSec=${entry.ttftSec} streamingSec=${entry.streamingSec} durationSec=${entry.durationSec} computedTps=${entry.computedTps} source=${entry.source}`
+        );
+      } catch { }
+    }
+  }
+
+  function getSpeedAnomalyLogs() {
+    return speedAnomalyLogs.slice();
+  }
+
+  function resetSpeedAnomalyLogsForTest() {
+    speedAnomalyLogs.length = 0;
+    speedAnomalyLoggedKeys.clear();
+  }
+
+  function parseOptionalNonNegNum(val) {
+    if (val === undefined || val === null || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function parseOptionalPosNum(val) {
+    if (val === undefined || val === null || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  function computeUnifiedDisplaySpeed(sample, options = {}) {
+    const lang = options.lang || 'zh-CN';
+    const isEn = lang !== 'zh-CN' && lang !== 'zh-TW';
+    const isTw = lang === 'zh-TW';
+    const requestedMode = normalizeSpeedDisplayMode(options.mode || 'streaming');
+    const decimals = Number.isInteger(options.decimals) ? Math.max(0, Math.min(2, options.decimals)) : 1;
+    const source = String(options.source || 'display');
+    const shouldLog = options.logAnomaly !== false;
+
+    const e2eTag = isEn ? 'End-to-End' : (isTw ? '端到端' : '端到端');
+    const streamTag = isEn ? 'Streaming' : (isTw ? '累計串流' : '累计流式');
+    const anomalyHint = getSpeedAnomalyHoverHint(lang);
+
+    if (!sample || typeof sample !== 'object') {
+      return {
+        valid: false,
+        tps: null,
+        rawTps: null,
+        displayText: '—',
+        compactText: '',
+        actualKind: requestedMode === 'e2e' ? 'e2e' : 'streaming',
+        kindLabel: requestedMode === 'e2e' ? e2eTag : streamTag,
+        degradedToE2e: false,
+        isAnomaly: false,
+        hoverHint: '',
+        reason: 'missing_sample',
+        raw: { outputTokens: null, ttftSec: null, streamingSec: null, durationSec: null }
+      };
+    }
+
+    const outputTokens = parseOptionalNonNegNum(sample.outputTokens ?? sample.output);
+    const ttftSec = parseOptionalNonNegNum(sample.ttftSec ?? sample.ttft);
+    const streamingSec = parseOptionalNonNegNum(sample.streamingSec);
+    const rawDurationSec = parseOptionalPosNum(sample.durationSec ?? sample.totalDurationSec ?? sample.duration);
+    const summedDurationSec = (ttftSec !== null && streamingSec !== null && (ttftSec + streamingSec) > 0)
+      ? (ttftSec + streamingSec)
+      : null;
+    const durationSec = summedDurationSec ?? rawDurationSec ?? (streamingSec !== null && streamingSec > 0 ? streamingSec : null);
+
+    const raw = {
+      outputTokens,
+      ttftSec,
+      streamingSec,
+      durationSec
+    };
+
+    const providedStreamTps = parseOptionalPosNum(sample.streamingTps ?? sample.streamSpeed);
+    const providedE2eTps = parseOptionalPosNum(sample.tps ?? sample.overallTps);
+
+    const computedStreamTps = (outputTokens !== null && outputTokens > 0 && streamingSec !== null && streamingSec > 0)
+      ? (outputTokens / streamingSec)
+      : providedStreamTps;
+    const computedE2eTps = (outputTokens !== null && outputTokens > 0 && durationSec !== null && durationSec > 0)
+      ? (outputTokens / durationSec)
+      : providedE2eTps;
+
+    const explicitUnsettled = sample.isSettledStream === false || sample.isWarmingStream === true || sample.phase === 'warming';
+    const hasShortStreamSec = streamingSec !== null && streamingSec < MIN_SETTLED_STREAM_SEC;
+    const isSettledStream = !explicitUnsettled && !hasShortStreamSec && (
+      streamingSec !== null ? streamingSec >= MIN_SETTLED_STREAM_SEC : (computedStreamTps !== null)
+    );
+
+    const formatTpsNum = (val) => Number(val.toFixed(decimals));
+    const buildAnomaly = (computedTps, actualKind, degradedToE2e) => {
+      if (shouldLog) {
+        recordSpeedAnomalyLog({
+          atMs: Date.now(),
+          atIso: new Date().toISOString(),
+          callId: sample.callId || null,
+          source,
+          mode: requestedMode,
+          actualKind,
+          outputTokens,
+          ttftSec,
+          streamingSec,
+          durationSec,
+          computedTps: Number(computedTps.toFixed(1)),
+          emitConsole: options.emitConsole !== false
+        });
+      }
+      return {
+        valid: false,
+        tps: null,
+        rawTps: computedTps,
+        displayText: '—',
+        compactText: '—',
+        actualKind,
+        kindLabel: actualKind === 'e2e' ? e2eTag : streamTag,
+        degradedToE2e: Boolean(degradedToE2e),
+        isAnomaly: true,
+        hoverHint: anomalyHint,
+        reason: 'exceeds_max_reasonable_tps',
+        raw
+      };
+    };
+
+    const buildUnavailable = (actualKind, degradedToE2e) => ({
+      valid: false,
+      tps: null,
+      rawTps: null,
+      displayText: '—',
+      compactText: '',
+      actualKind,
+      kindLabel: actualKind === 'e2e' ? e2eTag : streamTag,
+      degradedToE2e: Boolean(degradedToE2e),
+      isAnomaly: false,
+      hoverHint: '',
+      reason: 'uncalculable',
+      raw
+    });
+
+    const buildValid = (rawVal, actualKind, degradedToE2e) => {
+      const rounded = formatTpsNum(rawVal);
+      const txt = `${decimals === 0 ? Math.round(rawVal) : rounded} tok/s`;
+      return {
+        valid: true,
+        tps: rounded,
+        rawTps: rawVal,
+        displayText: txt,
+        compactText: txt,
+        actualKind,
+        kindLabel: actualKind === 'e2e' ? e2eTag : streamTag,
+        degradedToE2e: Boolean(degradedToE2e),
+        isAnomaly: false,
+        hoverHint: '',
+        reason: degradedToE2e ? 'degraded_short_stream_to_e2e' : 'ok',
+        raw
+      };
+    };
+
+    if (requestedMode === 'e2e') {
+      if (computedE2eTps === null) return buildUnavailable('e2e', false);
+      if (computedE2eTps > MAX_REASONABLE_TPS) return buildAnomaly(computedE2eTps, 'e2e', false);
+      return buildValid(computedE2eTps, 'e2e', false);
+    }
+
+    const isExplicitShortOrUnsettled = Boolean(explicitUnsettled || hasShortStreamSec);
+    if (!isSettledStream || computedStreamTps === null) {
+      if (computedE2eTps === null) {
+        return buildUnavailable('e2e', isExplicitShortOrUnsettled);
+      }
+      if (computedE2eTps > MAX_REASONABLE_TPS) {
+        return buildAnomaly(computedE2eTps, 'e2e', isExplicitShortOrUnsettled);
+      }
+      return buildValid(computedE2eTps, 'e2e', isExplicitShortOrUnsettled);
+    }
+
+    if (computedStreamTps > MAX_REASONABLE_TPS) {
+      return buildAnomaly(computedStreamTps, 'streaming', false);
+    }
+    return buildValid(computedStreamTps, 'streaming', false);
+  }
+
   function isValidSpeedSample(call) {
     if (!call || typeof call !== 'object') return false;
     if (call.status !== 'final') return false;
@@ -3623,15 +4509,283 @@
     const dur = Number(call.durationSec);
     if (!Number.isFinite(out) || out <= 0) return false;
     if (!Number.isFinite(dur) || dur <= 0) return false;
+    const e2eTps = out / dur;
+    if (!Number.isFinite(e2eTps) || e2eTps > MAX_REASONABLE_TPS) return false;
+    if (call.tps != null && Number.isFinite(Number(call.tps)) && Number(call.tps) > MAX_REASONABLE_TPS) return false;
     return true;
   }
 
-  /**
-   * 逐条请求速率统一口径：保留原始小数耗时精度，解除 < 0.2s 有效流式样本限制，并标明不可计算原因
-   */
-  function resolveRequestRowSpeed(rec) {
+  function resolveRequestTableSpeed(rec) {
     if (!rec || typeof rec !== 'object') {
-      return { calculable: false, speed: null, rawSpeed: null, source: 'unavailable', reasonCode: 'missing_record', isShortStream: false };
+      return {
+        calculable: false,
+        speed: null,
+        rawSpeed: null,
+        sortValue: null,
+        source: 'unavailable',
+        reasonCode: 'missing_record',
+        rawDurationSec: null,
+        durationSource: 'missing',
+        outputTokens: 0,
+        streamingDetail: {
+          calculable: false,
+          speed: null,
+          rawSpeed: null,
+          reliability: 'unavailable',
+          isShortStream: false,
+          rawStreamingSec: null,
+          outputCountSource: 'missing',
+          streamingDurationSource: 'missing',
+          reasonCode: 'missing_record'
+        }
+      };
+    }
+
+    const outp = Math.max(0, Number(rec.outputTokens ?? 0) || 0);
+    const isStreaming = rec.status === 'streaming' || String(rec.outcomeStatus || '').toLowerCase() === 'streaming';
+    const dispatchedAtMs = Number.isFinite(Number(rec.dispatchedAtMs)) && Number(rec.dispatchedAtMs) > 0 ? Number(rec.dispatchedAtMs) : null;
+    const completedAtMs = Number.isFinite(Number(rec.completedAtMs)) && Number(rec.completedAtMs) > 0 ? Number(rec.completedAtMs) : null;
+    const firstTokenAtMs = Number.isFinite(Number(rec.firstTokenAtMs)) && Number(rec.firstTokenAtMs) > 0 ? Number(rec.firstTokenAtMs) : null;
+    const ttftRaw = rec.ttftSec != null && Number.isFinite(Number(rec.ttftSec)) && Number(rec.ttftSec) >= 0 ? Number(rec.ttftSec) : null;
+    const sSecRaw = rec.streamingSec != null && Number.isFinite(Number(rec.streamingSec)) && Number(rec.streamingSec) >= 0 ? Number(rec.streamingSec) : null;
+    const explicitRawDur = rec.rawDurationSec != null && Number.isFinite(Number(rec.rawDurationSec)) && Number(rec.rawDurationSec) > 0
+      ? Number(rec.rawDurationSec)
+      : null;
+    const durField = rec.durationSec != null && Number.isFinite(Number(rec.durationSec)) && Number(rec.durationSec) > 0
+      ? Number(rec.durationSec)
+      : null;
+
+    let rawDurationSec = null;
+    let durationSource = 'missing';
+    if (rec.untrustedTiming === true || rec.timingUnlinked === true) {
+      rawDurationSec = null;
+      durationSource = 'unlinked';
+    } else if (dispatchedAtMs !== null && completedAtMs !== null && completedAtMs > dispatchedAtMs) {
+      rawDurationSec = (completedAtMs - dispatchedAtMs) / 1000;
+      durationSource = 'dispatch_to_complete_timestamps';
+    } else if (explicitRawDur !== null) {
+      rawDurationSec = explicitRawDur;
+      durationSource = 'raw_duration_field';
+    } else if (ttftRaw !== null && sSecRaw !== null && (ttftRaw + sSecRaw) > 0) {
+      rawDurationSec = ttftRaw + sSecRaw;
+      durationSource = 'ttft_plus_streaming';
+    } else if (durField !== null) {
+      rawDurationSec = durField;
+      durationSource = 'duration_field';
+    }
+
+    const outputCountSource = rec.outputCountSource || (rec.isEstimated ? 'estimated_output' : (outp > 0 ? 'host_usage_output_tokens' : 'missing'));
+    const rawStreamSecFromTs = (firstTokenAtMs !== null && completedAtMs !== null && completedAtMs > firstTokenAtMs)
+      ? (completedAtMs - firstTokenAtMs) / 1000
+      : null;
+    const effectiveStreamSec = rawStreamSecFromTs !== null ? rawStreamSecFromTs : sSecRaw;
+    const streamingDurationSource = rec.streamingDurationSource
+      || (rawStreamSecFromTs !== null ? 'first_to_last_token_timestamps' : (sSecRaw !== null ? 'host_streaming_duration' : 'missing'));
+
+    const timingGranularityMs = Number.isFinite(Number(rec.timingGranularityMs)) ? Number(rec.timingGranularityMs) : null;
+    const isCoarseTiming = timingGranularityMs !== null && timingGranularityMs >= 500;
+    const segmentMismatch = rec.segmentMismatch === true || rec.outputDurationMismatch === true;
+    const isBatchArrival = Boolean(
+      rec.batchArrival === true
+      || (effectiveStreamSec !== null && effectiveStreamSec <= 0)
+      || (effectiveStreamSec === null && ttftRaw !== null && rawDurationSec !== null && rawDurationSec <= ttftRaw)
+    );
+
+    let streamingDetail;
+    if (isStreaming) {
+      streamingDetail = {
+        calculable: false,
+        speed: null,
+        rawSpeed: null,
+        reliability: 'in_progress',
+        isShortStream: false,
+        rawStreamingSec: effectiveStreamSec,
+        outputCountSource,
+        streamingDurationSource,
+        reasonCode: 'in_progress'
+      };
+    } else if (outp <= 0) {
+      streamingDetail = {
+        calculable: false,
+        speed: null,
+        rawSpeed: null,
+        reliability: 'unavailable',
+        isShortStream: false,
+        rawStreamingSec: effectiveStreamSec,
+        outputCountSource,
+        streamingDurationSource,
+        reasonCode: 'no_output_tokens'
+      };
+    } else if (rec.untrustedTiming === true || rec.timingUnlinked === true || segmentMismatch) {
+      streamingDetail = {
+        calculable: false,
+        speed: null,
+        rawSpeed: null,
+        reliability: 'unavailable',
+        isShortStream: false,
+        rawStreamingSec: effectiveStreamSec,
+        outputCountSource,
+        streamingDurationSource,
+        reasonCode: segmentMismatch ? 'segment_mismatch' : 'unlinked_timing'
+      };
+    } else if (isBatchArrival) {
+      streamingDetail = {
+        calculable: false,
+        speed: null,
+        rawSpeed: null,
+        reliability: 'unavailable',
+        isShortStream: false,
+        rawStreamingSec: effectiveStreamSec,
+        outputCountSource,
+        streamingDurationSource,
+        reasonCode: 'batch_arrival_non_streaming'
+      };
+    } else if (effectiveStreamSec === null || effectiveStreamSec <= 0) {
+      streamingDetail = {
+        calculable: false,
+        speed: null,
+        rawSpeed: null,
+        reliability: 'unavailable',
+        isShortStream: false,
+        rawStreamingSec: null,
+        outputCountSource,
+        streamingDurationSource,
+        reasonCode: 'missing_streaming_duration'
+      };
+    } else {
+      const rawStreamSpeed = outp / effectiveStreamSec;
+      const isShortStream = effectiveStreamSec < 0.2;
+      let reliability = 'measured';
+      let detailReason = null;
+      if (isShortStream) {
+        reliability = 'short_sample';
+        detailReason = 'short_streaming_window';
+      } else if (isCoarseTiming || rec.isObservedOnly === true) {
+        reliability = 'observed';
+        detailReason = isCoarseTiming ? 'coarse_timing_granularity' : 'observed_only';
+      }
+      streamingDetail = {
+        calculable: true,
+        speed: Number(rawStreamSpeed.toFixed(1)),
+        rawSpeed: rawStreamSpeed,
+        reliability,
+        isShortStream,
+        rawStreamingSec: effectiveStreamSec,
+        outputCountSource,
+        streamingDurationSource,
+        reasonCode: detailReason
+      };
+    }
+
+    if (isStreaming) {
+      return {
+        calculable: false,
+        hasValidE2e: false,
+        speed: null,
+        endToEndTps: null,
+        rawSpeed: null,
+        sortValue: null,
+        e2eSortValue: null,
+        source: 'streaming_live',
+        status: 'in_progress',
+        reasonCode: outp > 0 ? 'in_progress' : 'awaiting_first_token',
+        rawDurationSec,
+        durationSource,
+        outputTokens: outp,
+        streamingDetail
+      };
+    }
+
+    if (outp <= 0) {
+      return {
+        calculable: false,
+        hasValidE2e: false,
+        speed: null,
+        endToEndTps: null,
+        rawSpeed: null,
+        sortValue: null,
+        e2eSortValue: null,
+        source: 'unavailable',
+        status: 'unavailable',
+        reasonCode: 'no_output_tokens',
+        rawDurationSec,
+        durationSource,
+        outputTokens: 0,
+        streamingDetail
+      };
+    }
+
+    if (rawDurationSec === null || rawDurationSec <= 0 || segmentMismatch) {
+      return {
+        calculable: false,
+        hasValidE2e: false,
+        speed: null,
+        endToEndTps: null,
+        rawSpeed: null,
+        sortValue: null,
+        e2eSortValue: null,
+        source: 'unavailable',
+        status: 'unavailable',
+        reasonCode: segmentMismatch ? 'segment_mismatch' : (durationSource === 'unlinked' ? 'unlinked_timing' : 'missing_trusted_duration'),
+        rawDurationSec,
+        durationSource,
+        outputTokens: outp,
+        streamingDetail
+      };
+    }
+
+    const rawE2e = outp / rawDurationSec;
+    const roundedE2e = Number(rawE2e.toFixed(1));
+    return {
+      calculable: true,
+      hasValidE2e: true,
+      speed: roundedE2e,
+      endToEndTps: roundedE2e,
+      rawSpeed: rawE2e,
+      sortValue: rawE2e,
+      e2eSortValue: rawE2e,
+      source: 'e2e',
+      status: isCoarseTiming ? 'observed' : 'measured',
+      reasonCode: isCoarseTiming ? 'coarse_timing_granularity' : null,
+      rawDurationSec,
+      durationSource,
+      outputTokens: outp,
+      streamingDetail
+    };
+  }
+
+  function compareRequestRowsByE2eSpeed(a, b) {
+    const aLive = (a?.status === 'streaming' || String(a?.outcomeStatus || '').toLowerCase() === 'streaming') ? 1 : 0;
+    const bLive = (b?.status === 'streaming' || String(b?.outcomeStatus || '').toLowerCase() === 'streaming') ? 1 : 0;
+    if (bLive !== aLive) return bLive - aLive;
+    const sa = resolveRequestTableSpeed(a);
+    const sb = resolveRequestTableSpeed(b);
+    if (sb.calculable !== sa.calculable) return sb.calculable ? 1 : -1;
+    if (sa.calculable && sb.calculable) {
+      const diff = sb.sortValue - sa.sortValue;
+      if (Math.abs(diff) > 1e-12) return diff > 0 ? 1 : -1;
+    }
+    const tb = Number(b?.timestamp) || 0;
+    const ta = Number(a?.timestamp) || 0;
+    if (tb !== ta) return tb - ta;
+    return String(b?.callId || '').localeCompare(String(a?.callId || ''));
+  }
+
+  function resolveRequestRowSpeed(rec, opts = {}) {
+    if (opts && opts.mode === 'e2e') {
+      return resolveRequestTableSpeed(rec);
+    }
+    const tableInfo = resolveRequestTableSpeed(rec);
+    const attachE2eMeta = (obj) => ({
+      ...obj,
+      hasValidE2e: Boolean(tableInfo.hasValidE2e),
+      endToEndTps: tableInfo.endToEndTps ?? null,
+      e2eSortValue: tableInfo.e2eSortValue ?? null,
+      e2e: tableInfo,
+      streamingDetail: tableInfo.streamingDetail
+    });
+    if (!rec || typeof rec !== 'object') {
+      return attachE2eMeta({ calculable: false, speed: null, rawSpeed: null, source: 'unavailable', reasonCode: 'missing_record', isShortStream: false });
     }
     const outp = Math.max(0, Number(rec.outputTokens ?? 0) || 0);
     const isStreaming = rec.status === 'streaming' || String(rec.outcomeStatus || '').toLowerCase() === 'streaming';
@@ -3642,7 +4796,7 @@
     const tpsRaw = rec.tps != null && Number.isFinite(Number(rec.tps)) && Number(rec.tps) > 0 ? Number(rec.tps) : null;
 
     if (outp <= 0) {
-      return {
+      return attachE2eMeta({
         calculable: false,
         speed: null,
         rawSpeed: null,
@@ -3651,13 +4805,13 @@
         isShortStream: false,
         streamingSec: sSecRaw,
         durationSec: durRaw
-      };
+      });
     }
 
     if (sTpsRaw !== null && !(sSecRaw !== null && sSecRaw <= 0)) {
       const exactRaw = (sSecRaw !== null && sSecRaw > 0) ? (outp / sSecRaw) : sTpsRaw;
       const calcVal = (sSecRaw !== null && sSecRaw > 0) ? exactRaw : sTpsRaw;
-      return {
+      return attachE2eMeta({
         calculable: true,
         speed: Number(calcVal.toFixed(1)),
         rawSpeed: calcVal,
@@ -3666,12 +4820,12 @@
         isShortStream: sSecRaw !== null && sSecRaw < 0.2,
         streamingSec: sSecRaw,
         durationSec: durRaw
-      };
+      });
     }
 
     if (sSecRaw !== null && sSecRaw > 0) {
       const calcRaw = outp / sSecRaw;
-      return {
+      return attachE2eMeta({
         calculable: true,
         speed: Number(calcRaw.toFixed(1)),
         rawSpeed: calcRaw,
@@ -3680,11 +4834,11 @@
         isShortStream: sSecRaw < 0.2,
         streamingSec: sSecRaw,
         durationSec: durRaw
-      };
+      });
     }
 
     if ((sSecRaw !== null && sSecRaw <= 0) || (sSecRaw === null && ttftRaw !== null && durRaw !== null && durRaw <= ttftRaw)) {
-      return {
+      return attachE2eMeta({
         calculable: false,
         speed: null,
         rawSpeed: null,
@@ -3693,11 +4847,11 @@
         isShortStream: false,
         streamingSec: sSecRaw,
         durationSec: durRaw
-      };
+      });
     }
 
     if (durRaw === null || durRaw <= 0) {
-      return {
+      return attachE2eMeta({
         calculable: false,
         speed: null,
         rawSpeed: null,
@@ -3706,12 +4860,12 @@
         isShortStream: false,
         streamingSec: sSecRaw,
         durationSec: durRaw
-      };
+      });
     }
 
     if (!isStreaming && sSecRaw === null && tpsRaw !== null && outp >= 20) {
       const calcOverall = durRaw > 0 ? (outp / durRaw) : tpsRaw;
-      return {
+      return attachE2eMeta({
         calculable: true,
         speed: Number(calcOverall.toFixed(1)),
         rawSpeed: calcOverall,
@@ -3720,10 +4874,10 @@
         isShortStream: false,
         streamingSec: null,
         durationSec: durRaw
-      };
+      });
     }
 
-    return {
+    return attachE2eMeta({
       calculable: false,
       speed: null,
       rawSpeed: null,
@@ -3732,22 +4886,25 @@
       isShortStream: false,
       streamingSec: sSecRaw,
       durationSec: durRaw
-    };
+    });
   }
 
-  /**
-   * 汇总当前会话的平均生成速度（与 ELV-91 纯流式口径对齐：优先累计输出 / 累计流式耗时，缺失流式耗时时回退整体平均）
-   */
   function summarizeSessionSpeed(sessionCalls, fallbackSpeed = null) {
     let count = 0;
     let totalOutputTokens = 0;
     let totalDurationSec = 0;
     let singleOverallTps = null;
+    let peakOverallTps = null;
+    let recentOverallTps = null;
+    let recentOverallAtMs = null;
 
     let streamCount = 0;
     let totalStreamTokens = 0;
     let totalStreamingSec = 0;
     let singleStreamTps = null;
+    let peakStreamTps = null;
+    let recentStreamTps = null;
+    let recentStreamAtMs = null;
 
     const list = Array.isArray(sessionCalls) ? sessionCalls : [];
     for (let i = 0; i < list.length; i++) {
@@ -3755,21 +4912,39 @@
       if (!isValidSpeedSample(c)) continue;
       const out = Number(c.outputTokens);
       const dur = Number(c.durationSec);
+      const ts = Number.isFinite(Number(c.timestamp)) && Number(c.timestamp) > 0 ? Number(c.timestamp) : null;
+      const sampleOverall = out / dur;
       count += 1;
       totalOutputTokens += out;
       totalDurationSec += dur;
       if (count === 1) singleOverallTps = c.tps;
+      if (peakOverallTps === null || sampleOverall > peakOverallTps) peakOverallTps = sampleOverall;
+      if (recentOverallAtMs === null || ts === null || ts >= recentOverallAtMs) {
+        recentOverallTps = sampleOverall;
+        recentOverallAtMs = ts ?? recentOverallAtMs;
+      }
 
       let sSec = Number(c.streamingSec);
       const sTps = Number(c.streamingTps ?? c.streamSpeed);
-      if ((!Number.isFinite(sSec) || sSec < 0.05) && Number.isFinite(sTps) && sTps > 0) {
+      if ((!Number.isFinite(sSec) || sSec < MIN_SETTLED_STREAM_SEC) && Number.isFinite(sTps) && sTps > 0 && sTps <= MAX_REASONABLE_TPS && (c.streamingSec === undefined || c.streamingSec === null)) {
         sSec = out / sTps;
       }
-      if (Number.isFinite(sSec) && sSec >= 0.05) {
-        streamCount += 1;
-        totalStreamTokens += out;
-        totalStreamingSec += sSec;
-        if (streamCount === 1) singleStreamTps = (Number.isFinite(sTps) && sTps > 0) ? sTps : null;
+      const isSampleStreamSettled = c.isSettledStream !== false && Number.isFinite(sSec) && sSec >= MIN_SETTLED_STREAM_SEC;
+      if (isSampleStreamSettled) {
+        const sampleStream = (Number.isFinite(sTps) && sTps > 0 && !(Number.isFinite(Number(c.streamingSec)) && Number(c.streamingSec) >= MIN_SETTLED_STREAM_SEC))
+          ? sTps
+          : (out / sSec);
+        if (Number.isFinite(sampleStream) && sampleStream > 0 && sampleStream <= MAX_REASONABLE_TPS) {
+          streamCount += 1;
+          totalStreamTokens += out;
+          totalStreamingSec += sSec;
+          if (streamCount === 1) singleStreamTps = (Number.isFinite(sTps) && sTps > 0 && sTps <= MAX_REASONABLE_TPS) ? sTps : null;
+          if (peakStreamTps === null || sampleStream > peakStreamTps) peakStreamTps = sampleStream;
+          if (recentStreamAtMs === null || ts === null || ts >= recentStreamAtMs) {
+            recentStreamTps = sampleStream;
+            recentStreamAtMs = ts ?? recentStreamAtMs;
+          }
+        }
       }
     }
 
@@ -3787,9 +4962,15 @@
         avgTps: avgStreamTps ?? avgOverallTps,
         avgStreamTps,
         avgOverallTps,
+        peakStreamTps: peakStreamTps !== null ? Number(peakStreamTps.toFixed(1)) : null,
+        peakOverallTps: peakOverallTps !== null ? Number(peakOverallTps.toFixed(1)) : null,
+        recentStreamTps: recentStreamTps !== null ? Number(recentStreamTps.toFixed(1)) : null,
+        recentOverallTps: recentOverallTps !== null ? Number(recentOverallTps.toFixed(1)) : null,
+        recentSampleAtMs: recentStreamAtMs ?? recentOverallAtMs ?? null,
         count,
         streamCount,
         totalOutputTokens,
+        totalStreamTokens: streamCount > 0 ? totalStreamTokens : 0,
         totalDurationSec: Number(totalDurationSec.toFixed(2)),
         totalStreamingSec: totalStreamingSec >= 0.05 ? Number(totalStreamingSec.toFixed(2)) : null,
         isFallback: false
@@ -3797,30 +4978,146 @@
     }
 
     if (fallbackSpeed && !fallbackSpeed.isSampleSparse) {
-      const fbStreamTps = Number(fallbackSpeed.streamSpeed ?? fallbackSpeed.streamingTps);
-      const fbOverallTps = Number(fallbackSpeed.overallTps ?? fallbackSpeed.tps);
-      const fbHeadline = (Number.isFinite(fbStreamTps) && fbStreamTps > 0)
-        ? Number(fbStreamTps.toFixed(1))
-        : ((Number.isFinite(fbOverallTps) && fbOverallTps > 0) ? Number(fbOverallTps.toFixed(1)) : null);
+      const fbUnifiedStream = computeUnifiedDisplaySpeed(fallbackSpeed, { mode: 'streaming', source: 'session_avg_fallback', logAnomaly: false });
+      const fbUnifiedE2e = computeUnifiedDisplaySpeed(fallbackSpeed, { mode: 'e2e', source: 'session_avg_fallback', logAnomaly: false });
+      const cleanStream = (fbUnifiedStream.valid && fbUnifiedStream.actualKind === 'streaming') ? fbUnifiedStream.tps : null;
+      const cleanOverall = fbUnifiedE2e.valid ? fbUnifiedE2e.tps : null;
+      const fbHeadline = cleanStream ?? cleanOverall;
       if (fbHeadline !== null) {
         const fbOut = Number(fallbackSpeed.outputTokens);
         const fbDur = Number(fallbackSpeed.totalDurationSec ?? fallbackSpeed.durationSec ?? fallbackSpeed.duration);
         const fbStreamSec = Number(fallbackSpeed.streamingSec);
         return {
           avgTps: fbHeadline,
-          avgStreamTps: (Number.isFinite(fbStreamTps) && fbStreamTps > 0) ? Number(fbStreamTps.toFixed(1)) : null,
-          avgOverallTps: (Number.isFinite(fbOverallTps) && fbOverallTps > 0) ? Number(fbOverallTps.toFixed(1)) : null,
+          avgStreamTps: cleanStream,
+          avgOverallTps: cleanOverall,
+          peakStreamTps: cleanStream,
+          peakOverallTps: cleanOverall,
+          recentStreamTps: cleanStream,
+          recentOverallTps: cleanOverall,
+          recentSampleAtMs: (fallbackSpeed.timestamp !== null && fallbackSpeed.timestamp !== undefined && fallbackSpeed.timestamp !== '' && typeof fallbackSpeed.timestamp !== 'boolean' && Number.isFinite(Number(fallbackSpeed.timestamp)) && Number(fallbackSpeed.timestamp) > 0)
+          ? Number(fallbackSpeed.timestamp)
+          : null,
           count: 1,
-          streamCount: (Number.isFinite(fbStreamTps) && fbStreamTps > 0) ? 1 : 0,
+          streamCount: cleanStream !== null ? 1 : 0,
           totalOutputTokens: Number.isFinite(fbOut) && fbOut > 0 ? fbOut : 0,
+          totalStreamTokens: (cleanStream !== null && Number.isFinite(fbOut) && fbOut > 0) ? fbOut : 0,
           totalDurationSec: Number.isFinite(fbDur) && fbDur > 0 ? Number(fbDur.toFixed(2)) : null,
-          totalStreamingSec: Number.isFinite(fbStreamSec) && fbStreamSec >= 0.05 ? Number(fbStreamSec.toFixed(2)) : null,
+          totalStreamingSec: Number.isFinite(fbStreamSec) && fbStreamSec >= MIN_SETTLED_STREAM_SEC ? Number(fbStreamSec.toFixed(2)) : null,
           isFallback: true
         };
       }
     }
 
     return null;
+  }
+
+  function normalizeSpeedDisplayMode(mode) {
+    const raw = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+    return raw === 'e2e' ? 'e2e' : 'stream';
+  }
+
+  function resolveSpeedDisplayMetrics(avgSp, evalRes, mode = 'stream') {
+    const normalizedMode = normalizeSpeedDisplayMode(mode);
+    const isOkTps = (v) => v != null && Number.isFinite(Number(v)) && Number(v) > 0 && Number(v) <= MAX_REASONABLE_TPS;
+    const hasAvgStream = isOkTps(avgSp?.avgStreamTps);
+    const hasAvgOverall = isOkTps(avgSp?.avgOverallTps);
+    const fallbackAvg = isOkTps(avgSp?.avgTps) ? Number(avgSp.avgTps) : null;
+
+    let sessionPrimaryTps = null;
+    let sessionSecondaryTps = null;
+    let sessionPrimaryKind = normalizedMode;
+    if (normalizedMode === 'e2e') {
+      if (hasAvgOverall) {
+        sessionPrimaryTps = Number(avgSp.avgOverallTps);
+        sessionSecondaryTps = hasAvgStream ? Number(avgSp.avgStreamTps) : null;
+        sessionPrimaryKind = 'e2e';
+      } else if (hasAvgStream) {
+        sessionPrimaryTps = Number(avgSp.avgStreamTps);
+        sessionSecondaryTps = null;
+        sessionPrimaryKind = 'stream';
+      } else if (fallbackAvg !== null) {
+        sessionPrimaryTps = fallbackAvg;
+        sessionPrimaryKind = 'e2e';
+      }
+    } else if (hasAvgStream) {
+      sessionPrimaryTps = Number(avgSp.avgStreamTps);
+      sessionSecondaryTps = hasAvgOverall ? Number(avgSp.avgOverallTps) : null;
+      sessionPrimaryKind = 'stream';
+    } else if (hasAvgOverall) {
+      sessionPrimaryTps = Number(avgSp.avgOverallTps);
+      sessionSecondaryTps = null;
+      sessionPrimaryKind = 'e2e';
+    } else if (fallbackAvg !== null) {
+      sessionPrimaryTps = fallbackAvg;
+      sessionPrimaryKind = 'stream';
+    }
+
+    const hasStepStream = isOkTps(evalRes?.streamSpeed);
+    const hasStepOverall = isOkTps(evalRes?.overallTps);
+    let stepPrimaryTps = null;
+    let stepSecondaryTps = null;
+    let stepPrimaryKind = normalizedMode;
+    if (normalizedMode === 'e2e') {
+      if (hasStepOverall) {
+        stepPrimaryTps = Number(evalRes.overallTps);
+        stepSecondaryTps = hasStepStream ? Number(evalRes.streamSpeed) : null;
+        stepPrimaryKind = 'e2e';
+      } else if (hasStepStream) {
+        stepPrimaryTps = Number(evalRes.streamSpeed);
+        stepSecondaryTps = null;
+        stepPrimaryKind = 'stream';
+      }
+    } else if (hasStepStream) {
+      stepPrimaryTps = Number(evalRes.streamSpeed);
+      stepSecondaryTps = hasStepOverall ? Number(evalRes.overallTps) : null;
+      stepPrimaryKind = 'stream';
+    } else if (hasStepOverall) {
+      stepPrimaryTps = Number(evalRes.overallTps);
+      stepSecondaryTps = null;
+      stepPrimaryKind = 'e2e';
+    }
+
+    return {
+      mode: normalizedMode,
+      sessionPrimaryTps,
+      sessionSecondaryTps,
+      sessionPrimaryKind,
+      stepPrimaryTps,
+      stepSecondaryTps,
+      stepPrimaryKind
+    };
+  }
+
+  function pickCallDisplayTps(call, mode = 'stream') {
+    if (!call || typeof call !== 'object') return null;
+    const res = computeUnifiedDisplaySpeed(call, { mode, source: 'pickCallDisplayTps', logAnomaly: false });
+    return res.valid ? res.tps : null;
+  }
+
+  function resolveSessionSpeedByMode(summary, mode = 'streaming') {
+    const useE2e = mode === 'e2e';
+    if (!summary || typeof summary !== 'object') {
+      return { mode: useE2e ? 'e2e' : 'streaming', avg: null, peak: null, recent: null, sampleCount: 0, recentSampleAtMs: null };
+    }
+    if (useE2e) {
+      return {
+        mode: 'e2e',
+        avg: summary.avgOverallTps ?? null,
+        peak: summary.peakOverallTps ?? null,
+        recent: summary.recentOverallTps ?? null,
+        sampleCount: Number(summary.count || 0),
+        recentSampleAtMs: summary.recentSampleAtMs ?? null
+      };
+    }
+    return {
+      mode: 'streaming',
+      avg: summary.avgStreamTps ?? null,
+      peak: summary.peakStreamTps ?? null,
+      recent: summary.recentStreamTps ?? null,
+      sampleCount: Number(summary.streamCount || 0),
+      recentSampleAtMs: summary.recentSampleAtMs ?? null
+    };
   }
 
   function computeMedian(values) {
@@ -3835,35 +5132,93 @@
 
   const MAX_SPEED_SAMPLES_PER_MODEL = 200;
 
-  function parseSpeedDateRange(raw) {
-    const parse = value => {
-      const hit = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value || '');
-      if (!hit) return null;
-      const [, y, m, d] = hit.map(Number);
-      const date = new Date(y, m - 1, d);
-      return date.getFullYear() === y && date.getMonth() === m - 1 && date.getDate() === d ? date : null;
-    };
-    const first = parse(raw?.start);
-    const last = parse(raw?.end);
-    if (!first || !last || +first > +last) return null;
-    return { startMs: +first, endMs: +new Date(last.getFullYear(), last.getMonth(), last.getDate() + 1) };
+  function normalizeTzOffsetMinutes(tzOffsetMinutes) {
+    if (
+      tzOffsetMinutes !== null
+      && tzOffsetMinutes !== undefined
+      && typeof tzOffsetMinutes !== 'boolean'
+      && !(typeof tzOffsetMinutes === 'string' && !tzOffsetMinutes.trim())
+      && Number.isFinite(Number(tzOffsetMinutes))
+    ) {
+      return Number(tzOffsetMinutes);
+    }
+    return null;
   }
 
-  /**
-   * 按准确模型 ID（含档位）汇总速度对比统计（中位数、样本数、时间范围与折线序列）
-   */
+  function parseNumericTimestampMs(value) {
+    if (value === null || value === undefined || typeof value === 'boolean') return NaN;
+    if (typeof value === 'string' && !value.trim()) return NaN;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return NaN;
+    return num > 1e11 ? num : num * 1000;
+  }
+
+  function parseCalendarDayStartMs(value, tzOffsetMinutes = null, plusDays = 0) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    const hit = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+    if (!hit) return null;
+    const [, y, m, d] = hit.map(Number);
+    const probe = new Date(Date.UTC(y, m - 1, d));
+    if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== m - 1 || probe.getUTCDate() !== d) return null;
+    const tz = normalizeTzOffsetMinutes(tzOffsetMinutes);
+    if (tz !== null) {
+      return Date.UTC(y, m - 1, d + plusDays) - tz * 60000;
+    }
+    return new Date(y, m - 1, d + plusDays).getTime();
+  }
+
+  function parseTimestampStringMs(rawStr, tzOffsetMinutes = null) {
+    if (typeof rawStr !== 'string') return 0;
+    const text = rawStr.trim();
+    if (!text) return 0;
+    const dayStartMs = parseCalendarDayStartMs(text, tzOffsetMinutes, 0);
+    if (dayStartMs !== null) return dayStartMs;
+    const parsedMs = Date.parse(text);
+    return Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : 0;
+  }
+
+  function parseSpeedDateRange(raw, options = null) {
+    const optTz = (options && typeof options === 'object')
+      ? normalizeTzOffsetMinutes(options.tzOffsetMinutes)
+      : normalizeTzOffsetMinutes(options);
+    const tz = optTz !== null ? optTz : normalizeTzOffsetMinutes(raw?.tzOffsetMinutes);
+    const startMs = parseCalendarDayStartMs(raw?.start, tz, 0);
+    const lastDayStartMs = parseCalendarDayStartMs(raw?.end, tz, 0);
+    if (startMs === null || lastDayStartMs === null || startMs > lastDayStartMs) return null;
+    const endMs = parseCalendarDayStartMs(raw?.end, tz, 1);
+    return { startMs, endMs };
+  }
+
   function summarizeSpeedByModel(calls, options = {}) {
     const days = options.days;
     const originFilter = options.origin || 'all';
     const metric = options.metric || 'tps';
-    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    const tzOffsetMinutes = normalizeTzOffsetMinutes(options.tzOffsetMinutes);
+    const rawNowMs = (options.nowMs !== null && options.nowMs !== undefined && typeof options.nowMs !== 'boolean' && !(typeof options.nowMs === 'string' && !options.nowMs.trim()))
+      ? Number(options.nowMs)
+      : NaN;
+    const nowMs = (Number.isFinite(rawNowMs) && rawNowMs > 0)
+      ? (rawNowMs < 1e11 ? Math.round(rawNowMs * 1000) : Math.round(rawNowMs))
+      : Date.now();
     const rangeDays = Number(days);
     let cutoffMs = Number.isFinite(options.startMs) ? options.startMs : null;
-    const endMs = Number.isFinite(options.endMs) ? options.endMs : null;
+    let endMs = Number.isFinite(options.endMs) ? options.endMs : null;
+    if (cutoffMs === null && endMs === null && options.dateRange) {
+      const parsedRange = parseSpeedDateRange(options.dateRange, { tzOffsetMinutes });
+      if (parsedRange) {
+        cutoffMs = parsedRange.startMs;
+        endMs = parsedRange.endMs;
+      }
+    }
     if (cutoffMs === null && [1, 3, 5, 7, 30].includes(rangeDays)) {
       if (options.calendarDays) {
-        const now = new Date(nowMs);
-        cutoffMs = new Date(now.getFullYear(), now.getMonth(), now.getDate() - rangeDays + 1).getTime();
+        if (tzOffsetMinutes !== null) {
+          const shifted = new Date(nowMs + tzOffsetMinutes * 60000);
+          cutoffMs = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate() - rangeDays + 1) - tzOffsetMinutes * 60000;
+        } else {
+          const now = new Date(nowMs);
+          cutoffMs = new Date(now.getFullYear(), now.getMonth(), now.getDate() - rangeDays + 1).getTime();
+        }
       } else cutoffMs = nowMs - rangeDays * 86400000;
     }
     const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
@@ -3875,7 +5230,19 @@
         const recOrigin = c.origin === 'speed-test' ? 'speed-test' : 'chat';
         if (recOrigin !== originFilter) continue;
       }
-      const ts = Number(c.timestamp) || (c.created_at ? Date.parse(c.created_at) : 0) || (c.date ? Date.parse(c.date) : 0) || 0;
+      let tsNumMs = 0;
+      for (const candidate of [c.timestampMs, c.tsMs, c.recordedAtMs, c.timestamp]) {
+        const parsed = parseNumericTimestampMs(candidate);
+        if (Number.isFinite(parsed)) {
+          tsNumMs = parsed;
+          break;
+        }
+      }
+      const rawCreatedStr = c.created_at || c.createdAt || c.recordedAt || '';
+      const ts = tsNumMs
+        || parseTimestampStringMs(rawCreatedStr, tzOffsetMinutes)
+        || parseTimestampStringMs(c.date, tzOffsetMinutes)
+        || 0;
       if (cutoffMs !== null && (!ts || ts < cutoffMs)) continue;
       if (endMs !== null && (!ts || ts >= endMs)) continue;
 
@@ -3895,8 +5262,17 @@
       const streamingVal = (c.streamingSec !== undefined && c.streamingSec !== null && Number.isFinite(Number(c.streamingSec)) && Number(c.streamingSec) >= 0)
         ? Number(c.streamingSec)
         : null;
-      const inVal = (c.inputTokens != null || c.cacheReadTokens != null || c.cacheTokens != null)
-        ? (Number(c.inputTokens) || 0) + (Number(c.cacheReadTokens ?? c.cacheTokens) || 0)
+      const rawCw = c.cacheCreationInputTokens
+        ?? c.cache_creation_input_tokens
+        ?? c.cache_creation_tokens
+        ?? c.cacheWriteTokens
+        ?? c.cacheCreationTokens
+        ?? c.cacheWrite;
+      const cwVal = (rawCw != null && Number.isFinite(Number(rawCw)) && Number(rawCw) > 0) ? Number(rawCw) : 0;
+      const inpFresh = (c.inputTokens != null && Number(c.inputTokens) > 0) ? Number(c.inputTokens) : 0;
+      const capVal = Number(c.cacheReadTokens ?? c.cacheTokens) > 0 ? Number(c.cacheReadTokens ?? c.cacheTokens) : 0;
+      const inVal = (c.inputTokens != null || rawCw != null || c.cacheReadTokens != null || c.cacheTokens != null)
+        ? (inpFresh + cwVal + capVal)
         : null;
 
       if (!groups.has(exactId)) {
@@ -3920,13 +5296,18 @@
         durationSec,
         outputTokens,
         inputTokens: inVal,
+        streamingTps: (c.streamingTps != null && Number.isFinite(Number(c.streamingTps)) && Number(c.streamingTps) > 0)
+          ? Number(c.streamingTps)
+          : (streamingVal != null && streamingVal > 0 && outputTokens > 0 ? Number((outputTokens / streamingVal).toFixed(1)) : null),
+        uncachedInputTokens: inpFresh + cwVal,
+        cacheCreationTokens: cwVal,
+        cacheHitTokens: capVal,
         origin: c.origin === 'speed-test' ? 'speed-test' : 'chat'
       });
     }
 
     const result = [];
     for (const g of groups.values()) {
-      // 按时间降序截断保留最近 200 条
       g.records.sort((a, b) => b.ts - a.ts);
       const recent = options.fullHistory === true ? g.records : g.records.slice(0, MAX_SPEED_SAMPLES_PER_MODEL);
       if (!recent.length) continue;
@@ -3939,11 +5320,30 @@
       const inList = recent.map(r => r.inputTokens).filter(v => v !== null && v > 0);
       const medIn = inList.length ? computeMedian(inList) : null;
 
-      const tsList = recent.map(r => r.ts).filter(t => t > 0);
-      const minTs = tsList.length ? Math.min(...tsList) : null;
-      const maxTs = tsList.length ? Math.max(...tsList) : null;
+      const settledStreamVals = recent
+        .filter(r => r.streamingTps != null
+          && r.streamingTps <= MAX_REASONABLE_TPS
+          && (r.streamingSec != null ? r.streamingSec >= MIN_SETTLED_STREAM_SEC : r.outputTokens >= 12))
+        .map(r => r.streamingTps);
+      const streamVals = settledStreamVals.length
+        ? settledStreamVals
+        : recent.map(r => r.streamingTps).filter(v => v != null && v <= MAX_REASONABLE_TPS);
+      const medStreamingTps = streamVals.length ? computeMedian(streamVals) : null;
+      const speedCacheHit = calculateCacheHitStats(
+        recent.reduce((acc, r) => acc + (r.uncachedInputTokens || 0), 0),
+        recent.reduce((acc, r) => acc + (r.cacheHitTokens || 0), 0)
+      );
 
-      // 折线图使用时间升序排列
+      let minTs = null;
+      let maxTs = null;
+      for (let i = 0; i < recent.length; i++) {
+        const t = recent[i].ts;
+        if (t > 0) {
+          if (minTs === null || t < minTs) minTs = t;
+          if (maxTs === null || t > maxTs) maxTs = t;
+        }
+      }
+
       const samples = recent.slice().sort((a, b) => a.ts - b.ts);
 
       result.push({
@@ -3956,6 +5356,8 @@
         count: recent.length,
         lowSample: recent.length < 3,
         medianTps: medTps !== null ? Number(medTps.toFixed(1)) : null,
+        medianStreamingTps: medStreamingTps !== null ? Number(medStreamingTps.toFixed(1)) : null,
+        cacheHitRate: speedCacheHit.hitRate,
         medianTtft: medTtft !== null ? Number(medTtft.toFixed(2)) : null,
         medianDuration: medDur !== null ? Number(medDur.toFixed(2)) : null,
         medianOutputTokens: medOut !== null ? Math.round(medOut) : null,
@@ -3989,6 +5391,21 @@
   }
 
   function calculateRequestApiCost(req) {
+    if (req?.externalModel === true) {
+      const inputTokens = sanitizeNonNegativeFiniteNumber(req.inputTokens, 0);
+      const cacheTokens = sanitizeNonNegativeFiniteNumber(req.cacheReadTokens ?? req.cacheTokens, 0);
+      const outputTokens = sanitizeNonNegativeFiniteNumber(req.outputTokens, 0);
+      const safeExternalCost = Number.isFinite(Number(req.costUSD)) && Number(req.costUSD) >= 0 ? Number(req.costUSD) : null;
+      return {
+        isPriced: req.isPriced === true && safeExternalCost !== null,
+        costUSD: safeExternalCost,
+        modelKey: 'external:' + req.billingLabel,
+        inputTokens,
+        cacheTokens,
+        outputTokens,
+        totalTokens: inputTokens + cacheTokens + outputTokens
+      };
+    }
     if (!req) return { costUSD: null, isPriced: false, reason: '缺失请求数据' };
     const rawModel = extractModelString(req);
     const modelKey = normalizeModelId(rawModel);
@@ -3996,28 +5413,51 @@
     if (!modelKey || !tierRules || !tierRules.length) {
       return { costUSD: null, isPriced: false, modelKey: null, rawModel, reason: !rawModel ? '缺模型名称' : '未知模型或无官方公开费率' };
     }
-    const input = Number(req.inputTokens ?? req.input_tokens ?? req.input ?? 0);
-    const cache = Number(req.cacheTokens ?? req.cacheReadTokens ?? req.cache_read_tokens ?? req.cached ?? 0);
-    const output = Number(req.outputTokens ?? req.output_tokens ?? req.output ?? 0);
-    const thinking = Number(req.thinkingTokens ?? req.thinking_output_tokens ?? req.thinking ?? 0);
-    const totalPrompt = input + cache;
+    const hasExplicitInput = req.inputTokens != null || req.input_tokens != null || req.input != null;
+    const input = sanitizeNonNegativeFiniteNumber(req.inputTokens ?? req.input_tokens ?? req.input ?? req.uncachedInput, 0);
+    const rawCacheWrite = sanitizeNonNegativeFiniteNumber(
+      req.cacheCreationInputTokens
+      ?? req.cache_creation_input_tokens
+      ?? req.cache_creation_tokens
+      ?? req.cacheWriteTokens
+      ?? req.cacheWriteInputTokens
+      ?? req.cacheCreationTokens
+      ?? req.cacheWrite,
+      0
+    );
+
+    const cacheWrite = (!hasExplicitInput && req.uncachedInput != null)
+      ? 0
+      : rawCacheWrite;
+    const cache = sanitizeNonNegativeFiniteNumber(req.cacheTokens ?? req.cacheReadTokens ?? req.cache_read_tokens ?? req.cached, 0);
+    const output = sanitizeNonNegativeFiniteNumber(req.outputTokens ?? req.output_tokens ?? req.output, 0);
+    const thinking = sanitizeNonNegativeFiniteNumber(req.thinkingTokens ?? req.thinking_output_tokens ?? req.thinking, 0);
+    const totalPrompt = input + cacheWrite + cache;
 
     const reqDate = (() => {
       let d = '2026-11-08';
       const hasExplicitDate = req.date && /^\d{4}-\d{2}-\d{2}/.test(String(req.date));
       const isProv = req.dateIsProvisional === true || req.dateSource === 'provisional';
-      if (!isProv && req.created_at && (!hasExplicitDate || !req.dateSource || req.dateSource === 'created_at')) {
-        const dt = new Date(req.created_at);
+      const rawCreatedStr = req.created_at || req.createdAt || req.recordedAt || '';
+      const rawTsNum = Number(req.timestampMs ?? req.tsMs ?? req.recordedAtMs ?? req.timestamp);
+      const tsNumMs = (Number.isFinite(rawTsNum) && rawTsNum > 0) ? (rawTsNum > 1e11 ? rawTsNum : rawTsNum * 1000) : 0;
+
+      if (!isProv && rawCreatedStr && (!hasExplicitDate || !req.dateSource || req.dateSource === 'created_at')) {
+        const dt = new Date(rawCreatedStr);
         if (!Number.isNaN(dt.getTime())) {
           d = formatLocalDateStr(dt);
         } else if (hasExplicitDate) {
           d = String(req.date).slice(0, 10);
         }
+      } else if (!isProv && tsNumMs > 0 && (!hasExplicitDate || !req.dateSource || req.dateSource === 'created_at')) {
+        d = formatLocalDateStr(new Date(tsNumMs));
       } else if (hasExplicitDate) {
         d = String(req.date).slice(0, 10);
-      } else if (req.created_at) {
-        const dt = new Date(req.created_at);
-        d = !Number.isNaN(dt.getTime()) ? formatLocalDateStr(dt) : String(req.created_at).slice(0, 10);
+      } else if (tsNumMs > 0) {
+        d = formatLocalDateStr(new Date(tsNumMs));
+      } else if (rawCreatedStr) {
+        const dt = new Date(rawCreatedStr);
+        d = !Number.isNaN(dt.getTime()) ? formatLocalDateStr(dt) : String(rawCreatedStr).slice(0, 10);
       }
       return d;
     })();
@@ -4036,10 +5476,16 @@
       matchedTier = tierRules[0];
     }
 
-    const costInput = (input * matchedTier.inputPerMillion) / 1000000;
-    const costCache = (cache * matchedTier.cacheReadPerMillion) / 1000000;
-    const costOutput = (output * matchedTier.outputPerMillion) / 1000000;
-    const totalCost = costInput + costCache + costOutput;
+    const inputRate = sanitizeNonNegativeFiniteNumber(matchedTier?.inputPerMillion, 0);
+    const cacheWriteRate = sanitizeNonNegativeFiniteNumber(matchedTier?.cacheWritePerMillion ?? inputRate, inputRate);
+    const cacheReadRate = sanitizeNonNegativeFiniteNumber(matchedTier?.cacheReadPerMillion, 0);
+    const outputRate = sanitizeNonNegativeFiniteNumber(matchedTier?.outputPerMillion, 0);
+    const costInput = sanitizeNonNegativeFiniteNumber((input * inputRate) / 1000000, 0);
+    const costCacheWrite = sanitizeNonNegativeFiniteNumber((cacheWrite * cacheWriteRate) / 1000000, 0);
+    const costCache = sanitizeNonNegativeFiniteNumber((cache * cacheReadRate) / 1000000, 0);
+    const costOutput = sanitizeNonNegativeFiniteNumber((output * outputRate) / 1000000, 0);
+    const totalCost = sanitizeNonNegativeFiniteNumber(costInput + costCacheWrite + costCache + costOutput, 0);
+    const cacheSavings = sanitizeNonNegativeFiniteNumber((cache * Math.max(0, inputRate - cacheReadRate)) / 1000000, 0);
 
     return {
       costUSD: Number(totalCost.toFixed(6)),
@@ -4047,11 +5493,18 @@
       modelKey,
       matchedTier,
       inputTokens: input,
+      cacheWriteTokens: cacheWrite,
+      cacheCreationTokens: cacheWrite,
       cacheTokens: cache,
       cacheReadTokens: cache,
       outputTokens: output,
       thinkingTokens: thinking,
-      totalTokens: input + cache + output
+      totalTokens: totalPrompt + output,
+      inputCostUSD: Number(costInput.toFixed(6)),
+      cacheWriteCostUSD: Number(costCacheWrite.toFixed(6)),
+      cacheReadCostUSD: Number(costCache.toFixed(6)),
+      outputCostUSD: Number(costOutput.toFixed(6)),
+      cacheSavingsUSD: Number(cacheSavings.toFixed(6))
     };
   }
 
@@ -4064,22 +5517,35 @@
       if (!call || call.error || (call.status && call.status !== 'final')) continue;
       const calc = calculateRequestApiCost(call);
       const input = Number(call.inputTokens ?? call.input_tokens ?? 0);
+      const cacheWrite = Math.max(
+        0,
+        Number(
+          call.cacheCreationInputTokens
+          ?? call.cache_creation_input_tokens
+          ?? call.cache_creation_tokens
+          ?? call.cacheWriteTokens
+          ?? call.cacheWriteInputTokens
+          ?? call.cacheCreationTokens
+          ?? call.cacheWrite
+          ?? 0
+        ) || 0
+      );
       const cache = Number(call.cacheTokens ?? call.cacheReadTokens ?? call.cache_read_tokens ?? 0);
       const output = Number(call.outputTokens ?? call.output_tokens ?? 0);
-      if (!(input + cache + output > 0)) continue;
+      if (!(input + cacheWrite + cache + output > 0)) continue;
       const saved = calc.isPriced ? Math.max(0, cache * (calc.matchedTier.inputPerMillion - calc.matchedTier.cacheReadPerMillion) / 1e6) : null;
       if (calc.isPriced) {
         costUSD += calc.costUSD;
         savingsUSD += saved;
       } else unpriced++;
-      rows.push({ call, input, cache, output, costUSD: calc.costUSD, savingsUSD: saved });
+      rows.push({ call, input, cacheWrite, cache, output, costUSD: calc.costUSD, savingsUSD: saved });
     }
     return { rows, costUSD, savingsUSD, unpriced, savingsRatio: costUSD + savingsUSD > 0 ? savingsUSD / (costUSD + savingsUSD) : 0 };
   }
 
   function summarizeSessionHybridCost(calls = []) {
     let knownCostUSD = 0;
-    const residual = { inputTokens: 0, cacheTokens: 0, outputTokens: 0 };
+    const residual = { inputTokens: 0, cacheCreationInputTokens: 0, cacheTokens: 0, outputTokens: 0 };
     let latestEstimateUSD = null;
     const latest = calls[calls.length - 1];
     for (const call of calls) {
@@ -4089,14 +5555,27 @@
         continue;
       }
       const usage = {
-        inputTokens: Math.max(0, Number(call.inputTokens) || 0),
-        cacheTokens: Math.max(0, Number(call.cacheTokens ?? call.cacheReadTokens) || 0),
-        outputTokens: Math.max(0, Number(call.outputTokens) || 0)
+        inputTokens: Math.max(0, Number(call.inputTokens ?? call.input_tokens ?? call.input ?? 0) || 0),
+        cacheCreationInputTokens: Math.max(
+          0,
+          Number(
+            call.cacheCreationInputTokens
+            ?? call.cache_creation_input_tokens
+            ?? call.cache_creation_tokens
+            ?? call.cacheWriteTokens
+            ?? call.cacheWriteInputTokens
+            ?? call.cacheWrite
+            ?? 0
+          ) || 0
+        ),
+        cacheTokens: Math.max(0, Number(call.cacheTokens ?? call.cacheReadTokens ?? call.cache_read_tokens ?? call.cached ?? 0) || 0),
+        outputTokens: Math.max(0, Number(call.outputTokens ?? call.output_tokens ?? call.output ?? 0) || 0)
       };
       residual.inputTokens += usage.inputTokens;
+      residual.cacheCreationInputTokens += usage.cacheCreationInputTokens;
       residual.cacheTokens += usage.cacheTokens;
       residual.outputTokens += usage.outputTokens;
-      if (call === latest && usage.inputTokens + usage.cacheTokens + usage.outputTokens > 0) {
+      if (call === latest && usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheTokens + usage.outputTokens > 0) {
         latestEstimateUSD = calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: '2026-11-09' }).totalCostUSD;
       }
     }
@@ -4108,8 +5587,14 @@
 
   function summarizeApiCost(requests = [], extraUnpricedCount = 0, extraUnpricedReasons = {}, extraUnpricedTokens = 0) {
     let pricedCostUSD = 0;
+    let pricedInputCostUSD = 0;
+    let pricedCacheCreationCostUSD = 0;
+    let pricedCacheReadCostUSD = 0;
+    let pricedOutputCostUSD = 0;
+    let pricedCacheSavingsUSD = 0;
     let pricedTokens = 0;
     let pricedInputTokens = 0;
+    let pricedCacheCreationTokens = 0;
     let pricedCacheTokens = 0;
     let pricedOutputTokens = 0;
     let pricedThinkingTokens = 0;
@@ -4127,24 +5612,44 @@
       const calc = calculateRequestApiCost(req);
       if (calc.isPriced) {
         pricedCostUSD += calc.costUSD;
+        pricedInputCostUSD += (calc.inputCostUSD || 0);
+        pricedCacheCreationCostUSD += (calc.cacheWriteCostUSD || 0);
+        pricedCacheReadCostUSD += (calc.cacheReadCostUSD || 0);
+        pricedOutputCostUSD += (calc.outputCostUSD || 0);
+        pricedCacheSavingsUSD += (calc.cacheSavingsUSD || 0);
         pricedTokens += calc.totalTokens;
         pricedInputTokens += (calc.inputTokens || 0);
+        pricedCacheCreationTokens += (calc.cacheWriteTokens || 0);
         pricedCacheTokens += (calc.cacheTokens || 0);
         pricedOutputTokens += (calc.outputTokens || 0);
         pricedThinkingTokens += (calc.thinkingTokens || 0);
         pricedRequestsCount += 1;
         if (!byModel[calc.modelKey]) {
-          byModel[calc.modelKey] = { requests: 0, costUSD: 0, tokens: 0 };
+          byModel[calc.modelKey] = { requests: 0, costUSD: 0, tokens: 0, cacheSavingsUSD: 0 };
         }
         byModel[calc.modelKey].requests += 1;
         byModel[calc.modelKey].costUSD = Number((byModel[calc.modelKey].costUSD + calc.costUSD).toFixed(6));
         byModel[calc.modelKey].tokens += calc.totalTokens;
+        byModel[calc.modelKey].cacheSavingsUSD = Number((byModel[calc.modelKey].cacheSavingsUSD + (calc.cacheSavingsUSD || 0)).toFixed(6));
       } else {
         unpricedRequestsCount += 1;
-        const inp = Number(req.inputTokens ?? req.input_tokens ?? req.input ?? 0);
-        const cap = Number(req.cacheTokens ?? req.cacheReadTokens ?? req.cache_read_tokens ?? req.cached ?? 0);
-        const outp = Number(req.outputTokens ?? req.output_tokens ?? req.output ?? 0);
-        const tot = inp + cap + outp;
+        const safeNonNeg = (v) => {
+          const n = Number(v);
+          return Number.isFinite(n) && n > 0 ? n : 0;
+        };
+        const inp = safeNonNeg(req?.inputTokens ?? req?.input_tokens ?? req?.input ?? 0);
+        const cw = safeNonNeg(
+          req?.cacheCreationInputTokens
+          ?? req?.cache_creation_input_tokens
+          ?? req?.cache_creation_tokens
+          ?? req?.cacheWriteTokens
+          ?? req?.cacheCreationTokens
+          ?? req?.cacheWrite
+          ?? 0
+        );
+        const cap = safeNonNeg(req?.cacheTokens ?? req?.cacheReadTokens ?? req?.cache_read_tokens ?? req?.cached ?? 0);
+        const outp = safeNonNeg(req?.outputTokens ?? req?.output_tokens ?? req?.output ?? 0);
+        const tot = inp + cw + cap + outp;
         unpricedTokens += tot;
         const rawM = extractModelString(req);
         if (!rawM) unpricedReasons.missingModel += 1;
@@ -4171,7 +5676,6 @@
         coveragePercent = 0;
       } else if (unpricedRequestsCount > 0 || unpricedTokens > 0) {
         isPartialCoverage = true;
-        // 当存在未计价历史记录或未知 token 未计时，不能虚假呈现 100% 覆盖
         if (unpricedTokens === 0) {
           coveragePercent = requestCoveragePercent;
         } else {
@@ -4186,12 +5690,20 @@
 
     return {
       pricedCostUSD: Number((Math.round((pricedCostUSD + Number.EPSILON) * 10000) / 10000).toFixed(4)),
+      cacheSavingsUSD: Number((Math.round((pricedCacheSavingsUSD + Number.EPSILON) * 10000) / 10000).toFixed(4)),
+      costBreakdown: {
+        inputUSD: Number(pricedInputCostUSD.toFixed(4)),
+        cacheCreationUSD: Number(pricedCacheCreationCostUSD.toFixed(4)),
+        cacheReadUSD: Number(pricedCacheReadCostUSD.toFixed(4)),
+        outputUSD: Number(pricedOutputCostUSD.toFixed(4))
+      },
       pricedRequestsCount,
       unpricedRequestsCount,
       pricedTokens,
       unpricedTokens,
       byCategory: {
         inputTokens: pricedInputTokens,
+        cacheCreationTokens: pricedCacheCreationTokens,
         cacheTokens: pricedCacheTokens,
         outputTokens: pricedOutputTokens,
         thinkingTokens: pricedThinkingTokens
@@ -4201,6 +5713,195 @@
       requestCoveragePercent,
       isPartialCoverage,
       unpricedReasons,
+      byModel
+    };
+  }
+
+  function summarizeSessionApiValue(calls = [], options = {}) {
+    const includeFailed = options.includeFailed === true;
+    const list = Array.isArray(calls) ? calls : [];
+    const effectiveCalls = [];
+    for (const call of list) {
+      if (!call || typeof call !== 'object') continue;
+      if (!includeFailed && (call.error || (call.status && call.status !== 'final'))) continue;
+      effectiveCalls.push(call);
+    }
+
+    let equivalentApiSpendUsd = 0;
+    let inputUsd = 0;
+    let cacheCreationUsd = 0;
+    let cacheReadUsd = 0;
+    let outputUsd = 0;
+    let cacheSavingsUsd = 0;
+    let inputTokens = 0;
+    let cacheCreationTokens = 0;
+    let cacheReadTokens = 0;
+    let outputTokens = 0;
+    let thinkingTokens = 0;
+    let pricedCalls = 0;
+    let unpricedCalls = 0;
+    let pricedTokens = 0;
+    let unpricedTokens = 0;
+    const byModelMap = Object.create(null);
+
+    for (const call of effectiveCalls) {
+      const calc = calculateRequestApiCost(call);
+      const explicitUsd = Number(call.costUsd ?? call.costUSD);
+      const hasExplicitUsd = Number.isFinite(explicitUsd) && explicitUsd > 0;
+
+      if (calc.isPriced) {
+        const useUsd = hasExplicitUsd && calc.costUSD === 0 ? explicitUsd : calc.costUSD;
+        equivalentApiSpendUsd += useUsd;
+        inputUsd += calc.inputCostUSD || 0;
+        cacheCreationUsd += calc.cacheWriteCostUSD || 0;
+        cacheReadUsd += calc.cacheReadCostUSD || 0;
+        outputUsd += calc.outputCostUSD || 0;
+        cacheSavingsUsd += calc.cacheSavingsUSD || 0;
+        inputTokens += calc.inputTokens || 0;
+        cacheCreationTokens += calc.cacheWriteTokens || 0;
+        cacheReadTokens += calc.cacheReadTokens || 0;
+        outputTokens += calc.outputTokens || 0;
+        thinkingTokens += calc.thinkingTokens || 0;
+        pricedTokens += calc.totalTokens || 0;
+        pricedCalls += 1;
+        if (!byModelMap[calc.modelKey]) {
+          byModelMap[calc.modelKey] = {
+            modelKey: calc.modelKey,
+            calls: 0,
+            costUsd: 0,
+            cacheSavingsUsd: 0,
+            inputTokens: 0,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0
+          };
+        }
+        const m = byModelMap[calc.modelKey];
+        m.calls += 1;
+        m.costUsd += useUsd;
+        m.cacheSavingsUsd += calc.cacheSavingsUSD || 0;
+        m.inputTokens += calc.inputTokens || 0;
+        m.cacheCreationTokens += calc.cacheWriteTokens || 0;
+        m.cacheReadTokens += calc.cacheReadTokens || 0;
+        m.outputTokens += calc.outputTokens || 0;
+        m.totalTokens += calc.totalTokens || 0;
+      } else if (hasExplicitUsd) {
+        const inp = Math.max(0, Number(call.inputTokens ?? call.input_tokens ?? call.input ?? 0) || 0);
+        const cw = Math.max(0, Number(
+          call.cacheCreationInputTokens
+          ?? call.cache_creation_input_tokens
+          ?? call.cache_creation_tokens
+          ?? call.cacheWriteTokens
+          ?? call.cacheCreationTokens
+          ?? call.cacheWrite
+          ?? 0
+        ) || 0);
+        const cap = Math.max(0, Number(call.cacheTokens ?? call.cacheReadTokens ?? call.cache_read_tokens ?? call.cached ?? 0) || 0);
+        const outp = Math.max(0, Number(call.outputTokens ?? call.output_tokens ?? call.output ?? 0) || 0);
+        const think = Math.max(0, Number(call.thinkingTokens ?? call.thinking_output_tokens ?? call.thinking ?? 0) || 0);
+        const tot = inp + cw + cap + outp;
+        equivalentApiSpendUsd += explicitUsd;
+        inputTokens += inp;
+        cacheCreationTokens += cw;
+        cacheReadTokens += cap;
+        outputTokens += outp;
+        thinkingTokens += think;
+        pricedTokens += tot;
+        pricedCalls += 1;
+        const mKey = String(extractModelString(call) || 'unknown').trim() || 'unknown';
+        if (!byModelMap[mKey]) {
+          byModelMap[mKey] = {
+            modelKey: mKey,
+            calls: 0,
+            costUsd: 0,
+            cacheSavingsUsd: 0,
+            inputTokens: 0,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0
+          };
+        }
+        const m = byModelMap[mKey];
+        m.calls += 1;
+        m.costUsd += explicitUsd;
+        m.inputTokens += inp;
+        m.cacheCreationTokens += cw;
+        m.cacheReadTokens += cap;
+        m.outputTokens += outp;
+        m.totalTokens += tot;
+      } else {
+        const inp = Math.max(0, Number(call.inputTokens ?? call.input_tokens ?? call.input ?? 0) || 0);
+        const cw = Math.max(0, Number(
+          call.cacheCreationInputTokens
+          ?? call.cache_creation_input_tokens
+          ?? call.cache_creation_tokens
+          ?? call.cacheWriteTokens
+          ?? call.cacheCreationTokens
+          ?? call.cacheWrite
+          ?? 0
+        ) || 0);
+        const cap = Math.max(0, Number(call.cacheTokens ?? call.cacheReadTokens ?? call.cache_read_tokens ?? call.cached ?? 0) || 0);
+        const outp = Math.max(0, Number(call.outputTokens ?? call.output_tokens ?? call.output ?? 0) || 0);
+        const tot = inp + cw + cap + outp;
+        inputTokens += inp;
+        cacheCreationTokens += cw;
+        cacheReadTokens += cap;
+        outputTokens += outp;
+        unpricedTokens += tot;
+        unpricedCalls += 1;
+      }
+    }
+
+    const totalCalls = pricedCalls + unpricedCalls;
+    const totalTokens = pricedTokens + unpricedTokens;
+    let coveragePercent = null;
+    if (totalCalls > 0) {
+      if (pricedCalls === 0) coveragePercent = 0;
+      else if (unpricedCalls === 0 && unpricedTokens === 0) coveragePercent = 100;
+      else {
+        const reqCov = (pricedCalls / totalCalls) * 100;
+        const tokCov = totalTokens > 0 ? (pricedTokens / totalTokens) * 100 : reqCov;
+        coveragePercent = Number(Math.min(99.9, Math.min(reqCov, tokCov)).toFixed(1));
+      }
+    }
+
+    const byModel = {};
+    for (const [mk, mv] of Object.entries(byModelMap)) {
+      byModel[mk] = {
+        ...mv,
+        costUsd: Number(mv.costUsd.toFixed(4)),
+        cacheSavingsUsd: Number(mv.cacheSavingsUsd.toFixed(4))
+      };
+    }
+
+    const roundedSpend = Number(equivalentApiSpendUsd.toFixed(4));
+    const roundedSavings = Number(cacheSavingsUsd.toFixed(4));
+    return {
+      equivalentApiSpendUsd: roundedSpend,
+      pricedCostUsd: roundedSpend,
+      cacheSavingsUsd: roundedSavings,
+      grossWithoutCacheUsd: Number((equivalentApiSpendUsd + cacheSavingsUsd).toFixed(4)),
+      pricedCalls,
+      unpricedCalls,
+      totalCalls,
+      coveragePercent,
+      isPartialCoverage: Boolean(pricedCalls > 0 && (unpricedCalls > 0 || unpricedTokens > 0)),
+      tokenBreakdown: {
+        inputTokens: Math.round(inputTokens),
+        cacheCreationTokens: Math.round(cacheCreationTokens),
+        cacheReadTokens: Math.round(cacheReadTokens),
+        outputTokens: Math.round(outputTokens),
+        thinkingTokens: Math.round(thinkingTokens),
+        totalTokens: Math.round(totalTokens)
+      },
+      costBreakdown: {
+        inputUsd: Number(inputUsd.toFixed(4)),
+        cacheCreationUsd: Number(cacheCreationUsd.toFixed(4)),
+        cacheReadUsd: Number(cacheReadUsd.toFixed(4)),
+        outputUsd: Number(outputUsd.toFixed(4))
+      },
       byModel
     };
   }
@@ -4228,14 +5929,31 @@
     return '';
   }
 
+  function hasStreamingMarker(info) {
+    return info && (info.isStreaming || info.done === false || info.status === 'streaming' || info.outcomeStatus === 'streaming');
+  }
+
+  function readFailureOutcome(info) {
+    if (!info) return null;
+    for (const value of [info.outcomeStatus, info.status]) {
+      if (!value) continue;
+      const outcome = String(value).toLowerCase();
+      if (/^(?:failed|error|aborted)$/.test(outcome)) return 'failed';
+      if (/^(?:cancell?ed|exceeded|rate_limited|quota_exhausted|network|service_unavailable|auth_error)$/.test(outcome)) return outcome;
+    }
+    return null;
+  }
+
   function parseGeneratorCall(row, cascadeId = null, source = 'desktop', options = {}) {
     if (!row || typeof row !== 'object') return null;
     const cm = row.chatModel || {};
     const u = cm.usage || {};
     const hasExplicitInput = u.inputTokens !== undefined || row.inputTokens !== undefined || row.input_tokens !== undefined;
+    const hasExplicitCacheWrite = u.cacheCreationInputTokens !== undefined || u.cacheWriteTokens !== undefined || u.cacheWriteInputTokens !== undefined
+      || row.cacheCreationInputTokens !== undefined || row.cacheWriteTokens !== undefined || row.cacheWriteInputTokens !== undefined;
     const hasExplicitCache = u.cacheReadTokens !== undefined || row.cacheTokens !== undefined || row.cacheReadTokens !== undefined || row.cache_read_tokens !== undefined;
     const hasExplicitOutput = u.outputTokens !== undefined || row.outputTokens !== undefined || row.output_tokens !== undefined;
-    const hasInputCacheFields = Boolean(hasExplicitInput || hasExplicitCache);
+    const hasInputCacheFields = Boolean(hasExplicitInput || hasExplicitCacheWrite || hasExplicitCache);
     const model = cm.modelDisplayName || cm.responseModel || cm.model || row.model || row.modelId || '';
     const modelKey = normalizeModelId(model);
     const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
@@ -4258,13 +5976,16 @@
     });
 
     const input = hasExplicitInput ? (Number(u.inputTokens ?? row.inputTokens ?? row.input_tokens) || 0) : 0;
+    const cacheWrite = hasExplicitCacheWrite
+      ? (Number(u.cacheCreationInputTokens ?? u.cacheWriteTokens ?? u.cacheWriteInputTokens ?? row.cacheCreationInputTokens ?? row.cacheWriteTokens ?? row.cacheWriteInputTokens) || 0)
+      : 0;
     const cached = hasExplicitCache ? (Number(u.cacheReadTokens ?? row.cacheTokens ?? row.cacheReadTokens ?? row.cache_read_tokens) || 0) : 0;
     const output = hasExplicitOutput ? (Number(u.outputTokens ?? row.outputTokens ?? row.output_tokens) || 0) : 0;
     const thinking = Number(u.thinkingOutputTokens ?? row.thinkingTokens ?? row.thinking_output_tokens ?? 0);
     const responseTokens = Number(u.responseOutputTokens ?? row.responseTokens ?? (output - thinking > 0 ? output - thinking : output));
-    const totalTokens = input + cached + output;
+    const totalTokens = input + cacheWrite + cached + output;
 
-    const lastRetry = Array.isArray(cm.retryInfos) && cm.retryInfos.length ? cm.retryInfos[cm.retryInfos.length - 1] : null;
+    const { lastRetry, cacheWrite: contextCacheWrite, output: contextOutput, actual: measured } = readModelContextUsage(cm, row);
     const rawError = String(lastRetry?.error || cm.error || row.error || '').trim();
     const errorClassification = rawError
       ? classifyRequestError(rawError, {
@@ -4274,27 +5995,26 @@
       })
       : null;
 
-    const rawStepIdx = row.stepIndices?.[0] ?? row.stepIndex ?? row.step_index;
-    const parsedStepIdx = rawStepIdx !== undefined && rawStepIdx !== null && rawStepIdx !== '' ? Number(rawStepIdx) : NaN;
-    const stepIndex = Number.isInteger(parsedStepIdx) && parsedStepIdx >= 0 ? parsedStepIdx : null;
+    const stepIndex = readNonNegativeCount(row.stepIndices?.[0] ?? row.stepIndex ?? row.step_index);
 
     const callId = extractCallId(row, cascadeId, stepIndex ?? 0);
     if (!callId) return null;
 
-    // 完成状态管理：依据完成标记或耗时证据判定 final，流式中或只有部分文本时判定 streaming
-    const hasExplicitFinish = Boolean(
-      row.status === 'final' ||
-      row.status === 'completed' ||
-      cm.finishReason ||
-      row.finishReason ||
-      row.done === true ||
-      (cm.streamingDuration != null && cm.timeToFirstToken != null)
-    );
+    const markers = [row, cm, lastRetry];
+    const hasExplicitFinish = markers.some(info => info && (
+      info.status === 'final' || info.status === 'completed' || info.finishReason || info.done === true
+    )) || (cm.streamingDuration != null && cm.timeToFirstToken != null);
     const hasUsage = totalTokens > 0;
-    const status = hasExplicitFinish || (hasUsage && !row.isStreaming && row.status !== 'streaming') ? 'final' : 'streaming';
+    const explicitlyStreaming = markers.some(hasStreamingMarker);
+    const failureOutcome = readFailureOutcome(lastRetry) || readFailureOutcome(cm) || readFailureOutcome(row);
+    const hasCompletedUsage = measured > 0 && contextOutput > 0;
+    const status = !explicitlyStreaming && (failureOutcome || hasExplicitFinish || hasUsage || hasCompletedUsage) ? 'final' : 'streaming';
+
+    const validOutcome = !rawError && !failureOutcome && markers.every(info => !info?.outcomeStatus || info.outcomeStatus === 'success');
+    const contextActualTokens = status === 'final' && validOutcome && contextOutput !== null
+      && (contextOutput > 0 || hasExplicitFinish) ? measured : null;
     const isEstimated = !hasUsage || output === 0;
 
-    // 日期与时间戳：优先按真实创建时间转为本地日历日；RPC 缺失时间时显式标记 provisional 以便后续被权威时间校准覆盖
     let callDate = null;
     let callTimestamp = null;
     let dateSource = null;
@@ -4339,6 +6059,7 @@
       inputTokens: input,
       cacheTokens: cached,
       cacheReadTokens: cached,
+      ...(contextCacheWrite > 0 ? { cacheCreationInputTokens: contextCacheWrite } : {}),
       outputTokens: output,
       thinkingTokens: thinking,
       date: callDate,
@@ -4347,7 +6068,6 @@
     };
     const costCalc = calculateRequestApiCost(reqObj);
 
-    // 解析实测速度字段（绝不补零或估算缺失速度）
     const ttftSecRaw = parseDurationSec(cm.timeToFirstToken) ?? (row.ttftSec !== undefined && row.ttftSec !== null && Number.isFinite(Number(row.ttftSec)) && Number(row.ttftSec) >= 0 ? Number(row.ttftSec) : null);
     const streamingSecRaw = parseDurationSec(cm.streamingDuration) ?? (row.streamingSec !== undefined && row.streamingSec !== null && Number.isFinite(Number(row.streamingSec)) && Number(row.streamingSec) >= 0 ? Number(row.streamingSec) : null);
     let durationSecRaw = null;
@@ -4377,7 +6097,7 @@
       if (durationSecRaw !== null && durationSecRaw > 0) speedFields.durationSec = Number(durationSecRaw.toFixed(4));
     }
 
-    let outcomeStatus = status === 'streaming' ? 'streaming' : 'success';
+    let outcomeStatus = status === 'streaming' ? 'streaming' : (failureOutcome || 'success');
     if (rawError) {
       outcomeStatus = (errorClassification && errorClassification.kind && errorClassification.kind !== 'none')
         ? errorClassification.kind
@@ -4387,10 +6107,23 @@
       else if (outcomeStatus === 'unknown') outcomeStatus = 'failed';
     }
 
+    const billingSource = ledgerBillingSource(row);
+
+    const billedUsage = lastRetry?.usage || u;
+    const hourWrites = billedUsage.cache_creation?.ephemeral_1h_input_tokens
+      ?? billedUsage.cacheCreation?.ephemeral1hInputTokens ?? row.cache_creation?.ephemeral_1h_input_tokens
+      ?? row.cacheWriteOneHourTokens
+      ?? ((billedUsage.cacheWriteTtl ?? row.cacheWriteTtl) === '1h' ? contextCacheWrite : null);
     const callRecord = {
       callId,
       source,
       cascadeId,
+      ...(billingSource !== 'unknown' ? { billingSource } : {}),
+      ...(row.externalModel || row.external_model || row.isExternal || row.is_external || row.externalProvider
+        || row.isCustom || row.is_custom || cm.externalModel || cm.isExternal || cm.externalProvider ? { externalModel: true } : {}),
+      ...(row.agentRole === 'subagent' || row.parentCascadeId || row.parent_cascade_id || row.isSubagent || row.subagentId
+        || row.subagentType ? { agentRole: 'subagent' } : {}),
+      ...(row.executionId || cm.executionId ? { executionId: String(row.executionId || cm.executionId) } : {}),
       stepIndex,
       ...(reqModelMeta.text ? { requestedModel: reqModelMeta.text } : {}),
       ...(reqModelMeta.rawId && reqModelMeta.rawId !== reqModelMeta.text ? { requestedModelRaw: reqModelMeta.rawId } : {}),
@@ -4402,10 +6135,17 @@
       inputTokens: input,
       cacheTokens: cached,
       cacheReadTokens: cached,
+      ...(contextCacheWrite > 0 ? { cacheCreationInputTokens: contextCacheWrite } : {}),
+      ...(hourWrites != null && contextCacheWrite > 0 ? {
+        cacheWriteOneHourTokens: (typeof hourWrites === 'number' || (typeof hourWrites === 'string' && /^\d+$/.test(hourWrites)))
+          && Number.isSafeInteger(Number(hourWrites))
+          && Number(hourWrites) >= 0 && Number(hourWrites) <= contextCacheWrite ? Number(hourWrites) : -1
+      } : {}),
       outputTokens: output,
       thinkingTokens: thinking,
       responseTokens,
       totalTokens,
+      contextActualTokens,
       hasInputCacheFields,
       status,
       outcomeStatus,
@@ -4418,6 +6158,7 @@
       dateIsProvisional,
       created_at: rawCreatedAt ? String(rawCreatedAt) : null,
       timestamp: callTimestamp,
+      ...(options.isQuotaAutoStartProbe === true || isQuotaAutoStartProbeCall(row) ? { isQuotaAutoStartProbe: true } : {}),
       ...(sourceRevision !== null ? { sourceRevision } : {}),
       ...speedFields
     };
@@ -4448,20 +6189,30 @@
         updatedAt: null
       };
     }
-    const us = raw.userStatus || raw;
-    const userTier = us.userTier || {};
-    const planStatus = us.planStatus || {};
-    const planInfo = planStatus.planInfo || {};
+    const us = raw.userStatus || raw.user_status || raw;
+    const userTier = us.userTier || us.user_tier || {};
+    const planStatus = us.planStatus || us.plan_status || {};
+    const planInfo = planStatus.planInfo || planStatus.plan_info || {};
     const email = us.email || null;
-    const rawTierName = String(userTier.name || planInfo.planName || '').trim();
+    const rawPlanName = String(planInfo.planName || planInfo.plan_name || '').trim();
+    const rawPlanTierName = String(planInfo.tierName || planInfo.tier_name || '').trim();
+    const rawUserTierName = String(userTier.name || userTier.displayName || userTier.display_name || '').trim();
+    const rawTierName = String(rawUserTierName || rawPlanName || rawPlanTierName || '').trim();
+    const rawTeamsTier = typeof (planInfo.teamsTier ?? planInfo.teams_tier) === 'string'
+      ? String(planInfo.teamsTier ?? planInfo.teams_tier).trim()
+      : '';
+    const availablePromptCredits = planStatus.availablePromptCredits ?? planStatus.available_prompt_credits;
+    const monthlyPromptCredits = planInfo.monthlyPromptCredits ?? planInfo.monthly_prompt_credits;
+    const availableFlowCredits = planStatus.availableFlowCredits ?? planStatus.available_flow_credits;
+    const monthlyFlowCredits = planInfo.monthlyFlowCredits ?? planInfo.monthly_flow_credits;
+    const upgradeSubscriptionUri = planInfo.upgradeSubscriptionUri || planInfo.upgrade_subscription_uri || '';
 
-    // 只有具备明确权益证据时才识别套餐，避免空对象或缺省状态被当成 Free
     const hasTierEvidence = Boolean(
       rawTierName ||
       userTier.id ||
-      planInfo.teamsTier ||
-      planStatus.availablePromptCredits !== undefined ||
-      planInfo.monthlyPromptCredits !== undefined
+      rawTeamsTier ||
+      availablePromptCredits !== undefined ||
+      monthlyPromptCredits !== undefined
     );
 
     if (!hasTierEvidence) {
@@ -4493,29 +6244,102 @@
     let tierDisplayName = '未知';
     let officialPrice = null;
     let priceRange = null;
-    const rawTeamsTier = typeof planInfo.teamsTier === 'string' ? planInfo.teamsTier.trim() : '';
 
     let multiplier = null;
-    if (Number.isFinite(Number(userTier.multiplier)) && Number(userTier.multiplier) > 0) {
-      multiplier = Number(userTier.multiplier);
-    } else if (Number.isFinite(Number(planInfo.multiplier)) && Number(planInfo.multiplier) > 0) {
-      multiplier = Number(planInfo.multiplier);
-    } else if (Number.isFinite(Number(planStatus.quotaMultiplier)) && Number(planStatus.quotaMultiplier) > 0) {
-      multiplier = Number(planStatus.quotaMultiplier);
-    } else if (Number.isFinite(Number(userTier.tierMultiplier)) && Number(userTier.tierMultiplier) > 0) {
-      multiplier = Number(userTier.tierMultiplier);
+    const multCandidates = [
+      userTier.multiplier,
+      userTier.quotaMultiplier,
+      userTier.quota_multiplier,
+      userTier.tierMultiplier,
+      userTier.tier_multiplier,
+      planInfo.multiplier,
+      planInfo.quotaMultiplier,
+      planInfo.quota_multiplier,
+      planInfo.tierMultiplier,
+      planInfo.tier_multiplier,
+      planStatus.quotaMultiplier,
+      planStatus.quota_multiplier
+    ];
+    for (const cand of multCandidates) {
+      const n = Number(cand);
+      if (Number.isFinite(n) && n > 0) {
+        multiplier = n;
+        break;
+      }
     }
 
-    if (/ultra/i.test(rawTierName) || /ultra/i.test(userTier.id || '') || /pro_ultimate|teams_tier_ultra/i.test(rawTeamsTier)) {
+    const combinedEnterpriseSignal = [
+      rawTierName,
+      userTier.id || '',
+      userTier.description || '',
+      rawPlanName,
+      rawPlanTierName,
+      rawTeamsTier
+    ].filter(Boolean).join(' ');
+
+    if (/pay[\s_-]*as[\s_-]*you[\s_-]*go|\bpayg\b|workspace\s+ai\s+credits|gemini\s+platform\s+api/i.test(combinedEnterpriseSignal)) {
+      tierKey = 'payg';
+      tierSpecKey = 'payg';
+      tierDisplayName = 'Workspace Pay-As-You-Go';
+      officialPrice = 0;
+      priceRange = '$0 席位费 · 按 Token API 费率计费';
+    } else if (/team[\s_-]*premium|teams_tier_premium|gemini\s+for\s+business\s+premium/i.test(combinedEnterpriseSignal)) {
+      tierKey = 'team';
+      tierSpecKey = 'team_premium';
+      tierDisplayName = 'Team Premium';
+      if (!multiplier) multiplier = 5;
+      officialPrice = 100;
+      priceRange = '$100/席/月 · 公开参考';
+    } else if (
+      /team[\s_-]*standard|teams_tier_standard|gemini\s+teams\b|gemini\s+for\s+business\b|code[\s_-]*assist[\s_-]*standard|cloudaicompanion[\s_-]*standard/i.test(combinedEnterpriseSignal)
+      || /^(?:g1[\s_-]*)?standard[\s_-]*tier$/i.test(String(userTier.id || '').trim())
+      || /^(?:g1[\s_-]*)?standard[\s_-]*tier$/i.test(rawTeamsTier)
+    ) {
+      tierKey = 'team';
+      tierSpecKey = 'team_standard';
+      tierDisplayName = 'Team Standard';
+      if (!multiplier) multiplier = 1;
+      officialPrice = 20;
+      priceRange = '$20/席/月 · 公开参考';
+    } else if (/\benterprise\b|teams_tier_enterprise|cloudaicompanion[\s_-]*enterprise|code[\s_-]*assist[\s_-]*enterprise/i.test(combinedEnterpriseSignal)) {
+      tierKey = 'enterprise';
+      tierSpecKey = 'enterprise';
+      tierDisplayName = 'Gemini Enterprise';
+      if (!multiplier) multiplier = 5;
+      officialPrice = 45;
+      priceRange = '$45/席/月 · 公开参考';
+    } else if (/ultra/i.test(rawTierName) || /ultra/i.test(userTier.id || '') || /pro_ultimate|teams_tier_ultra/i.test(rawTeamsTier)) {
       tierKey = 'ultra';
       let detectedMultiplierStr = null;
-      const combinedMeta = `${rawTierName} ${userTier.id || ''} ${rawTeamsTier}`;
-      const multStrMatch = combinedMeta.match(/(?:ultra)?[_\-\s]*(\d+x)\b/i);
+      const combinedMeta = [
+        rawTierName,
+        userTier.id || '',
+        userTier.description || '',
+        rawPlanName,
+        rawPlanTierName,
+        upgradeSubscriptionUri,
+        rawTeamsTier
+      ].filter(Boolean).join(' ');
+      const multStrMatch = combinedMeta.match(/(?:^|[^0-9a-z])(20|5)\s*(?:[x×](?:[^a-z0-9]|$)|倍)/i)
+        || combinedMeta.match(/\bultra[_\-\s]*(20|5)(?:[x×]|[^0-9]|$)/i);
       if (multStrMatch) {
-        detectedMultiplierStr = multStrMatch[1].toLowerCase();
-        if (!multiplier) multiplier = parseInt(detectedMultiplierStr, 10);
-      } else if (multiplier) {
+        const parsedM = parseInt(multStrMatch[1], 10);
+        if (parsedM === 5 || parsedM === 20) {
+          detectedMultiplierStr = `${parsedM}x`;
+          if (!multiplier || (multiplier !== 5 && multiplier !== 20)) multiplier = parsedM;
+        }
+      } else if (multiplier === 5 || multiplier === 20) {
         detectedMultiplierStr = `${multiplier}x`;
+      } else {
+        const mp = Number(monthlyPromptCredits);
+        const mf = Number(monthlyFlowCredits);
+        if ((Number.isFinite(mp) && mp >= 500000) || (Number.isFinite(mf) && mf >= 2000000)) {
+          multiplier = 20;
+          detectedMultiplierStr = '20x';
+        } else if ((Number.isFinite(mp) && mp >= 200000) || (Number.isFinite(mf) && mf >= 500000)) {
+          multiplier = 5;
+          detectedMultiplierStr = '5x';
+        }
       }
 
       const subTierMatch = rawTierName.match(/ultra\s*([0-9a-zA-Z\-_]+)/i);
@@ -4568,8 +6392,8 @@
       tierName: tierDisplayName,
       multiplier,
       tierId: userTier.id || null,
-      teamsTier: planInfo.teamsTier || null,
-      planName: planInfo.planName || tierDisplayName,
+      teamsTier: rawTeamsTier || null,
+      planName: rawPlanName || tierDisplayName,
       email,
       region: '未知',
       currency: 'USD',
@@ -4579,12 +6403,12 @@
       actualPricePaid: null,
       isPriceEstimated: true,
       promptCredits: {
-        available: planStatus.availablePromptCredits ?? null,
-        monthly: planInfo.monthlyPromptCredits ?? null
+        available: availablePromptCredits ?? null,
+        monthly: monthlyPromptCredits ?? null
       },
       flowCredits: {
-        available: planStatus.availableFlowCredits ?? null,
-        monthly: planInfo.monthlyFlowCredits ?? null
+        available: availableFlowCredits ?? null,
+        monthly: monthlyFlowCredits ?? null
       },
       pricingTableVerifiedDate: '2026-11',
       updatedAt: new Date().toISOString()
@@ -4595,14 +6419,29 @@
     if (!tokenTotals || typeof tokenTotals !== 'object') {
       tokenTotals = {};
     }
-    const input = Number(tokenTotals.inputTokens ?? tokenTotals.input ?? tokenTotals.totalInputTokens ?? 0);
-    const cache = Number(tokenTotals.cacheTokens ?? tokenTotals.cacheReadTokens ?? tokenTotals.cache ?? tokenTotals.totalCacheTokens ?? 0);
-    const output = Number(tokenTotals.outputTokens ?? tokenTotals.output ?? tokenTotals.totalOutputTokens ?? 0);
-    const total = Number(tokenTotals.totalTokens ?? tokenTotals.total ?? tokenTotals.grandTotalTokens ?? (input + cache + output));
-    const hasBreakdown = (input + cache + output) > 0;
+    const input = Math.max(0, Number(tokenTotals.inputTokens ?? tokenTotals.input_tokens ?? tokenTotals.input ?? tokenTotals.totalInputTokens ?? 0) || 0);
+    const cacheWrite = Math.max(
+      0,
+      Number(
+        tokenTotals.cacheCreationInputTokens
+        ?? tokenTotals.cache_creation_input_tokens
+        ?? tokenTotals.cache_creation_tokens
+        ?? tokenTotals.cacheWriteTokens
+        ?? tokenTotals.cacheCreationTokens
+        ?? tokenTotals.cacheWrite
+        ?? tokenTotals.totalCacheCreationTokens
+        ?? 0
+      ) || 0
+    );
+    const cache = Math.max(0, Number(tokenTotals.cacheTokens ?? tokenTotals.cacheReadTokens ?? tokenTotals.cache_read_tokens ?? tokenTotals.cache ?? tokenTotals.totalCacheTokens ?? 0) || 0);
+    const output = Math.max(0, Number(tokenTotals.outputTokens ?? tokenTotals.output_tokens ?? tokenTotals.output ?? tokenTotals.totalOutputTokens ?? 0) || 0);
+    const total = Math.max(0, Number(tokenTotals.totalTokens ?? tokenTotals.total ?? tokenTotals.grandTotalTokens ?? (input + cacheWrite + cache + output)) || 0);
+    const hasBreakdown = (input + cacheWrite + cache + output) > 0;
 
     const normKey = normalizeModelId(modelKey) || 'gemini-3.8-flash';
-    const tierRules = getEffectivePricingRules(normKey) || GEMINI_PRICING_TABLE['gemini-3.8-flash'];
+    const tierRules = getEffectivePricingRules(normKey)
+      || resolveFallbackPricingRulesForPoolModel(modelKey)
+      || GEMINI_PRICING_TABLE['gemini-3.8-flash'];
     const reqDate = options.pricingDate ? String(options.pricingDate).slice(0, 10) : '2026-11-08';
     let matchedTier = tierRules[0];
     for (const rule of tierRules) {
@@ -4612,60 +6451,70 @@
       break;
     }
 
+    const refInputRate = sanitizeNonNegativeFiniteNumber(matchedTier?.inputPerMillion, 0);
+    const cacheWriteRate = sanitizeNonNegativeFiniteNumber(matchedTier?.cacheWritePerMillion ?? refInputRate, refInputRate);
+    const refCacheReadRate = sanitizeNonNegativeFiniteNumber(matchedTier?.cacheReadPerMillion, 0);
+    const refOutputRate = sanitizeNonNegativeFiniteNumber(matchedTier?.outputPerMillion, 0);
     let inputCost = 0;
+    let cacheWriteCost = 0;
     let cacheCost = 0;
     let outputCost = 0;
     let totalCost = 0;
     let unpricedTokens = 0;
 
     if (hasBreakdown) {
-      inputCost = (input * matchedTier.inputPerMillion) / 1000000;
-      cacheCost = (cache * matchedTier.cacheReadPerMillion) / 1000000;
-      outputCost = (output * matchedTier.outputPerMillion) / 1000000;
-      totalCost = inputCost + cacheCost + outputCost;
+      inputCost = sanitizeNonNegativeFiniteNumber((input * refInputRate) / 1000000, 0);
+      cacheWriteCost = sanitizeNonNegativeFiniteNumber((cacheWrite * cacheWriteRate) / 1000000, 0);
+      cacheCost = sanitizeNonNegativeFiniteNumber((cache * refCacheReadRate) / 1000000, 0);
+      outputCost = sanitizeNonNegativeFiniteNumber((output * refOutputRate) / 1000000, 0);
+      totalCost = sanitizeNonNegativeFiniteNumber(inputCost + cacheWriteCost + cacheCost + outputCost, 0);
     } else if (total > 0) {
       if (options.simulationSplit && typeof options.simulationSplit === 'object') {
-        const inRatio = Number(options.simulationSplit.inputRatio || 0.8);
-        const outRatio = Number(options.simulationSplit.outputRatio || 0.2);
+        const inRatio = sanitizeNonNegativeFiniteNumber(options.simulationSplit.inputRatio, 0.8);
+        const outRatio = sanitizeNonNegativeFiniteNumber(options.simulationSplit.outputRatio, 0.2);
         const simIn = total * inRatio;
         const simOut = total * outRatio;
-        inputCost = (simIn * matchedTier.inputPerMillion) / 1000000;
-        outputCost = (simOut * matchedTier.outputPerMillion) / 1000000;
-        totalCost = inputCost + outputCost;
+        inputCost = sanitizeNonNegativeFiniteNumber((simIn * refInputRate) / 1000000, 0);
+        outputCost = sanitizeNonNegativeFiniteNumber((simOut * refOutputRate) / 1000000, 0);
+        totalCost = sanitizeNonNegativeFiniteNumber(inputCost + outputCost, 0);
       } else {
         unpricedTokens = total;
       }
     }
 
-    // 混合模式：已识别按实际模型，仅未知部分按参考模型折算（精确按分类扣除残差）
     let hybrid = null;
     if (options.mode === 'unpriced_only' || options.knownUsage) {
       const ku = options.knownUsage || {};
-      const knownIn = Number(ku.inputTokens ?? ku.byCategory?.inputTokens ?? ku.input ?? 0);
-      const knownCache = Number(ku.cacheTokens ?? ku.cacheReadTokens ?? ku.byCategory?.cacheTokens ?? ku.cache ?? 0);
-      const knownOut = Number(ku.outputTokens ?? ku.byCategory?.outputTokens ?? ku.output ?? 0);
-      const knownCost = Number(ku.costUSD ?? ku.pricedCostUSD ?? 0);
+      const knownIn = sanitizeNonNegativeFiniteNumber(ku.inputTokens ?? ku.byCategory?.inputTokens ?? ku.input, 0);
+      const knownCacheWrite = sanitizeNonNegativeFiniteNumber(ku.cacheCreationTokens ?? ku.cacheCreationInputTokens ?? ku.cacheWriteTokens ?? ku.byCategory?.cacheCreationTokens ?? ku.cacheWrite, 0);
+      const knownCache = sanitizeNonNegativeFiniteNumber(ku.cacheTokens ?? ku.cacheReadTokens ?? ku.byCategory?.cacheTokens ?? ku.cache, 0);
+      const knownOut = sanitizeNonNegativeFiniteNumber(ku.outputTokens ?? ku.byCategory?.outputTokens ?? ku.output, 0);
+      const knownCost = sanitizeNonNegativeFiniteNumber(ku.costUSD ?? ku.pricedCostUSD, 0);
 
       const residualIn = Math.max(0, input - knownIn);
+      const residualCacheWrite = Math.max(0, cacheWrite - knownCacheWrite);
       const residualCache = Math.max(0, cache - knownCache);
       const residualOut = Math.max(0, output - knownOut);
 
-      const resInCost = (residualIn * matchedTier.inputPerMillion) / 1000000;
-      const resCacheCost = (residualCache * matchedTier.cacheReadPerMillion) / 1000000;
-      const resOutCost = (residualOut * matchedTier.outputPerMillion) / 1000000;
-      const resTotalCost = resInCost + resCacheCost + resOutCost;
+      const resInCost = sanitizeNonNegativeFiniteNumber((residualIn * refInputRate) / 1000000, 0);
+      const resCacheWriteCost = sanitizeNonNegativeFiniteNumber((residualCacheWrite * cacheWriteRate) / 1000000, 0);
+      const resCacheCost = sanitizeNonNegativeFiniteNumber((residualCache * refCacheReadRate) / 1000000, 0);
+      const resOutCost = sanitizeNonNegativeFiniteNumber((residualOut * refOutputRate) / 1000000, 0);
+      const resTotalCost = sanitizeNonNegativeFiniteNumber(resInCost + resCacheWriteCost + resCacheCost + resOutCost, 0);
 
       const combined = resTotalCost === 0 ? knownCost : Number((knownCost + resTotalCost).toFixed(4));
       hybrid = {
         knownCostUSD: knownCost,
-        unpricedResidualTokens: residualIn + residualCache + residualOut,
+        unpricedResidualTokens: residualIn + residualCacheWrite + residualCache + residualOut,
         unpricedResidualCostUSD: Number(resTotalCost.toFixed(4)),
         combinedTotalUSD: combined,
         residualTokensBreakdown: {
           input: residualIn,
+          cacheWrite: residualCacheWrite,
           cache: residualCache,
           output: residualOut,
           inputCostUSD: Number(resInCost.toFixed(4)),
+          cacheWriteCostUSD: Number(resCacheWriteCost.toFixed(4)),
           cacheCostUSD: Number(resCacheCost.toFixed(4)),
           outputCostUSD: Number(resOutCost.toFixed(4))
         }
@@ -4675,6 +6524,8 @@
     const modelNameMap = {
       'gemini-3.8-flash': 'Gemini 3.8 Flash Standard',
       'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+      'gemini-4-neon': 'Gemini 4 Neon',
+      'gemini-helium': 'Gemini Helium',
       'gemini-4-carbon': 'Gemini 4 Carbon',
       'gemini-4-argon': 'Gemini 4 Argon',
       'gemini-3.1-pro-preview': 'Gemini 3.1 Pro Preview',
@@ -4691,11 +6542,14 @@
       matchedTier,
       hasBreakdown,
       inputTokens: input,
+      cacheWriteTokens: cacheWrite,
+      cacheCreationTokens: cacheWrite,
       cacheTokens: cache,
       cacheReadTokens: cache,
       outputTokens: output,
       totalTokens: total,
       inputCostUSD: Number(inputCost.toFixed(4)),
+      cacheWriteCostUSD: Number(cacheWriteCost.toFixed(4)),
       cacheCostUSD: Number(cacheCost.toFixed(4)),
       outputCostUSD: Number(outputCost.toFixed(4)),
       totalCostUSD: Number(totalCost.toFixed(4)),
@@ -4705,6 +6559,11 @@
           tokens: input,
           ratePerMillion: matchedTier.inputPerMillion,
           costUSD: Number(inputCost.toFixed(4))
+        },
+        cacheWrite: {
+          tokens: cacheWrite,
+          ratePerMillion: cacheWriteRate,
+          costUSD: Number(cacheWriteCost.toFixed(4))
         },
         cache: {
           tokens: cache,
@@ -4725,7 +6584,6 @@
     };
   }
 
-  // 官方依据订阅获取方式预设表 · 2026-11 口径
   const SUBSCRIPTION_ACQUISITION_PRESETS = [
     {
       id: 'normal_paid',
@@ -4829,7 +6687,6 @@
     }
   ];
 
-  // 2026-11 各档位规格、倍率、云存储、Prompt/Flow 额度池基准及 Cloud Credits 参考
   const SUBSCRIPTION_TIER_SPECS = {
     free: {
       key: 'free',
@@ -4966,10 +6823,97 @@
       cloudCreditsZh: '$40–$100/月 Cloud Credits',
       cloudCreditsTw: '$40–$100/月 Cloud Credits',
       cloudCreditsEn: '$40–$100/mo Cloud Credits'
+    },
+    team_standard: {
+      key: 'team_standard',
+      tierKey: 'team',
+      name: 'Team Standard',
+      nameZh: 'Team Standard',
+      nameTw: 'Team Standard',
+      nameEn: 'Team Standard',
+      officialPriceUSD: 20,
+      multiplier: 1,
+      windowDescZh: '1x · 团队席位共享池',
+      windowDescTw: '1x · 團隊席位共享池',
+      windowDescEn: '1x · Team seat shared pool',
+      storage: null,
+      promptMonthly: 50000,
+      flowPoolMonthly: 150000,
+      flowOfficialZh: '团队席位共享 · 可选 PAYG 扩展',
+      flowOfficialTw: '團隊席位共享 · 可選 PAYG 擴展',
+      flowOfficialEn: 'Shared seat quota · optional PAYG',
+      cloudCreditsZh: null,
+      cloudCreditsTw: null,
+      cloudCreditsEn: null
+    },
+    team_premium: {
+      key: 'team_premium',
+      tierKey: 'team',
+      name: 'Team Premium',
+      nameZh: 'Team Premium',
+      nameTw: 'Team Premium',
+      nameEn: 'Team Premium',
+      officialPriceUSD: 100,
+      multiplier: 5,
+      windowDescZh: '5x · 团队高阶共享池',
+      windowDescTw: '5x · 團隊高階共享池',
+      windowDescEn: '5x · High-capacity team pool',
+      storage: null,
+      promptMonthly: 250000,
+      flowPoolMonthly: 750000,
+      flowOfficialZh: '5x 席位共享 · 可选 PAYG 扩展',
+      flowOfficialTw: '5x 席位共享 · 可選 PAYG 擴展',
+      flowOfficialEn: '5x seat quota · optional PAYG',
+      cloudCreditsZh: null,
+      cloudCreditsTw: null,
+      cloudCreditsEn: null
+    },
+    enterprise: {
+      key: 'enterprise',
+      tierKey: 'enterprise',
+      name: 'Gemini Enterprise',
+      nameZh: 'Gemini Enterprise',
+      nameTw: 'Gemini Enterprise',
+      nameEn: 'Gemini Enterprise',
+      officialPriceUSD: 45,
+      multiplier: 5,
+      windowDescZh: '企业组织级 7D 共享池',
+      windowDescTw: '企業組織級 7D 共享池',
+      windowDescEn: 'Enterprise pooled 7D quota',
+      storage: null,
+      promptMonthly: 250000,
+      flowPoolMonthly: 750000,
+      flowOfficialZh: '组织席位池化共享 · Cloud 治理',
+      flowOfficialTw: '組織席位池化共享 · Cloud 治理',
+      flowOfficialEn: 'Pooled org seats · Cloud governance',
+      cloudCreditsZh: null,
+      cloudCreditsTw: null,
+      cloudCreditsEn: null
+    },
+    payg: {
+      key: 'payg',
+      tierKey: 'payg',
+      name: 'Workspace Pay-As-You-Go',
+      nameZh: 'Workspace / Cloud 按量计费',
+      nameTw: 'Workspace / Cloud 按量計費',
+      nameEn: 'Workspace / Cloud PAYG',
+      officialPriceUSD: 0,
+      multiplier: null,
+      windowDescZh: '按 Token API 费率实时计费',
+      windowDescTw: '按 Token API 費率即時計算',
+      windowDescEn: 'Billed per token at API pricing',
+      storage: null,
+      promptMonthly: null,
+      flowPoolMonthly: null,
+      flowOfficialZh: '预付 AI Credits / Cloud 账单结算',
+      flowOfficialTw: '預付 AI Credits / Cloud 帳單結算',
+      flowOfficialEn: 'Prepaid AI Credits / Cloud Billing',
+      cloudCreditsZh: null,
+      cloudCreditsTw: null,
+      cloudCreditsEn: null
     }
   };
 
-  // 分套餐 × 分地区官方月付参考价二维矩阵 · 2026-11 校准
   const SUBSCRIPTION_TIER_REGION_PRICES = {
     US: { currency: 'USD', symbol: '$', plus: 4.99, pro: 19.99, ultra_5x: 99.99, ultra_20x: 199.99 },
     JP: { currency: 'JPY', symbol: '¥', plus: 750, pro: 2900, ultra_5x: 14500, ultra_20x: 32000 },
@@ -5032,63 +6976,61 @@
     ILS: '₪ '
   };
 
-  // 订阅地区参考价与静态汇率，供本地估算使用 · 基准货币 CNY · 2026-11
   const SUBSCRIPTION_REGIONS_PRESET = [
-    // 亚太与大洋洲
-    { id: 'TW', name: '中国台湾', nameTw: '中國台灣', nameEn: 'Taiwan', flag: '🇹🇼', currency: 'TWD', symbol: 'NT$', monthlyPrice: 650, rateToCNY: 0.21, aliases: ['tw', 'ntd', 'twd', 'taiwan', '台湾', '台灣', '中国台湾', '中國台灣', '台区', '台區'] },
-    { id: 'HK', name: '中国香港', nameTw: '中國香港', nameEn: 'Hong Kong', flag: '🇭🇰', currency: 'HKD', symbol: 'HK$', monthlyPrice: 158.00, rateToCNY: 0.857, aliases: ['hk', 'hong kong', '香港', '中国香港', '中國香港', '港区', '港區'] },
-    { id: 'JP', name: '日本', nameTw: '日本', nameEn: 'Japan', flag: '🇯🇵', currency: 'JPY', symbol: '¥', monthlyPrice: 2900, rateToCNY: 0.0425, aliases: ['jp', 'japan', '日本', '日区', '日區'] },
-    { id: 'KR', name: '韩国', nameTw: '韓國', nameEn: 'South Korea', flag: '🇰🇷', currency: 'KRW', symbol: '₩', monthlyPrice: 29000, rateToCNY: 0.0051, aliases: ['kr', 'korea', 'south korea', '韩国', '韓國', '韩区', '韓區'] },
-    { id: 'AU', name: '澳大利亚', nameTw: '澳洲', nameEn: 'Australia', flag: '🇦🇺', currency: 'AUD', symbol: 'AU$', monthlyPrice: 32.99, rateToCNY: 4.45, aliases: ['au', 'aud', 'australia', '澳大利亚', '澳洲', '澳大利亞', '澳区', '澳區', '澳大利亚 (澳区)', '澳洲 (澳區)'] },
-    { id: 'NZ', name: '新西兰', nameTw: '紐西蘭', nameEn: 'New Zealand', flag: '🇳🇿', currency: 'NZD', symbol: 'NZ$', monthlyPrice: 34.99, rateToCNY: 4.05, aliases: ['nz', 'nzd', 'new zealand', '新西兰', '紐西蘭'] },
-    { id: 'SG', name: '新加坡', nameTw: '新加坡', nameEn: 'Singapore', flag: '🇸🇬', currency: 'SGD', symbol: 'S$', monthlyPrice: 28.99, rateToCNY: 5.12, aliases: ['sg', 'singapore', '新加坡', '星洲'] },
-    { id: 'MY', name: '马来西亚', nameTw: '馬來西亞', nameEn: 'Malaysia', flag: '🇲🇾', currency: 'MYR', symbol: 'RM ', monthlyPrice: 97.99, rateToCNY: 1.55, aliases: ['my', 'myr', 'malaysia', '马来西亚', '馬來西亞', '大马', '大馬'] },
-    { id: 'TH', name: '泰国', nameTw: '泰國', nameEn: 'Thailand', flag: '🇹🇭', currency: 'THB', symbol: '฿', monthlyPrice: 750, rateToCNY: 0.20, aliases: ['th', 'thb', 'thailand', '泰国', '泰國'] },
-    { id: 'VN', name: '越南', nameTw: '越南', nameEn: 'Vietnam', flag: '🇻🇳', currency: 'VND', symbol: '₫', monthlyPrice: 489000, rateToCNY: 0.00028, aliases: ['vn', 'vnd', 'vietnam', '越南'] },
-    { id: 'ID', name: '印度尼西亚', nameTw: '印度尼西亞', nameEn: 'Indonesia', flag: '🇮🇩', currency: 'IDR', symbol: 'Rp ', monthlyPrice: 309000, rateToCNY: 0.00044, aliases: ['id', 'idr', 'indonesia', '印度尼西亚', '印度尼西亞', '印尼'] },
-    { id: 'PH', name: '菲律宾', nameTw: '菲律賓', nameEn: 'Philippines', flag: '🇵🇭', currency: 'PHP', symbol: '₱', monthlyPrice: 1100, rateToCNY: 0.117, aliases: ['ph', 'php', 'philippines', '菲律宾', '菲律賓'] },
-    { id: 'IN', name: '印度', nameTw: '印度', nameEn: 'India', flag: '🇮🇳', currency: 'INR', symbol: '₹', monthlyPrice: 1950, rateToCNY: 0.076, aliases: ['in', 'inr', 'india', '印度', '印区', '印區'] },
-    { id: 'PK', name: '巴基斯坦', nameTw: '巴基斯坦', nameEn: 'Pakistan', flag: '🇵🇰', currency: 'PKR', symbol: '₨ ', monthlyPrice: 5600, rateToCNY: 0.024, aliases: ['pk', 'pkr', 'pakistan', '巴基斯坦'] },
+    { id: 'TW', name: '中国台湾', nameTw: '中國台灣', nameEn: 'Taiwan', flag: '', currency: 'TWD', symbol: 'NT$', monthlyPrice: 650, rateToCNY: 0.21, aliases: ['tw', 'ntd', 'twd', 'taiwan', '台湾', '台灣', '中国台湾', '中國台灣', '台区', '台區'] },
+    { id: 'HK', name: '中国香港', nameTw: '中國香港', nameEn: 'Hong Kong', flag: '', currency: 'HKD', symbol: 'HK$', monthlyPrice: 158.00, rateToCNY: 0.857, aliases: ['hk', 'hong kong', '香港', '中国香港', '中國香港', '港区', '港區'] },
+    { id: 'JP', name: '日本', nameTw: '日本', nameEn: 'Japan', flag: '', currency: 'JPY', symbol: '¥', monthlyPrice: 2900, rateToCNY: 0.0425, aliases: ['jp', 'japan', '日本', '日区', '日區'] },
+    { id: 'KR', name: '韩国', nameTw: '韓國', nameEn: 'South Korea', flag: '', currency: 'KRW', symbol: '₩', monthlyPrice: 29000, rateToCNY: 0.0051, aliases: ['kr', 'korea', 'south korea', '韩国', '韓國', '韩区', '韓區'] },
+    { id: 'AU', name: '澳大利亚', nameTw: '澳洲', nameEn: 'Australia', flag: '', currency: 'AUD', symbol: 'AU$', monthlyPrice: 32.99, rateToCNY: 4.45, aliases: ['au', 'aud', 'australia', '澳大利亚', '澳洲', '澳大利亞', '澳区', '澳區', '澳大利亚 (澳区)', '澳洲 (澳區)'] },
+    { id: 'NZ', name: '新西兰', nameTw: '紐西蘭', nameEn: 'New Zealand', flag: '', currency: 'NZD', symbol: 'NZ$', monthlyPrice: 34.99, rateToCNY: 4.05, aliases: ['nz', 'nzd', 'new zealand', '新西兰', '紐西蘭'] },
+    { id: 'SG', name: '新加坡', nameTw: '新加坡', nameEn: 'Singapore', flag: '', currency: 'SGD', symbol: 'S$', monthlyPrice: 28.99, rateToCNY: 5.12, aliases: ['sg', 'singapore', '新加坡', '星洲'] },
+    { id: 'MY', name: '马来西亚', nameTw: '馬來西亞', nameEn: 'Malaysia', flag: '', currency: 'MYR', symbol: 'RM ', monthlyPrice: 97.99, rateToCNY: 1.55, aliases: ['my', 'myr', 'malaysia', '马来西亚', '馬來西亞', '大马', '大馬'] },
+    { id: 'TH', name: '泰国', nameTw: '泰國', nameEn: 'Thailand', flag: '', currency: 'THB', symbol: '฿', monthlyPrice: 750, rateToCNY: 0.20, aliases: ['th', 'thb', 'thailand', '泰国', '泰國'] },
+    { id: 'VN', name: '越南', nameTw: '越南', nameEn: 'Vietnam', flag: '', currency: 'VND', symbol: '₫', monthlyPrice: 489000, rateToCNY: 0.00028, aliases: ['vn', 'vnd', 'vietnam', '越南'] },
+    { id: 'ID', name: '印度尼西亚', nameTw: '印度尼西亞', nameEn: 'Indonesia', flag: '', currency: 'IDR', symbol: 'Rp ', monthlyPrice: 309000, rateToCNY: 0.00044, aliases: ['id', 'idr', 'indonesia', '印度尼西亚', '印度尼西亞', '印尼'] },
+    { id: 'PH', name: '菲律宾', nameTw: '菲律賓', nameEn: 'Philippines', flag: '', currency: 'PHP', symbol: '₱', monthlyPrice: 1100, rateToCNY: 0.117, aliases: ['ph', 'php', 'philippines', '菲律宾', '菲律賓'] },
+    { id: 'IN', name: '印度', nameTw: '印度', nameEn: 'India', flag: '', currency: 'INR', symbol: '₹', monthlyPrice: 1950, rateToCNY: 0.076, aliases: ['in', 'inr', 'india', '印度', '印区', '印區'] },
+    { id: 'PK', name: '巴基斯坦', nameTw: '巴基斯坦', nameEn: 'Pakistan', flag: '', currency: 'PKR', symbol: '₨ ', monthlyPrice: 5600, rateToCNY: 0.024, aliases: ['pk', 'pkr', 'pakistan', '巴基斯坦'] },
 
-    // 北美与拉美
-    { id: 'US', name: '美国', nameTw: '美國', nameEn: 'United States', flag: '🇺🇸', currency: 'USD', symbol: '$', monthlyPrice: 19.99, rateToCNY: 6.72, aliases: ['us', 'usa', 'united states', '美国', '美國', '美区', '美區'] },
-    { id: 'CA', name: '加拿大', nameTw: '加拿大', nameEn: 'Canada', flag: '🇨🇦', currency: 'CAD', symbol: 'CA$', monthlyPrice: 26.99, rateToCNY: 4.88, aliases: ['ca', 'cad', 'canada', '加拿大'] },
-    { id: 'MX', name: '墨西哥', nameTw: '墨西哥', nameEn: 'Mexico', flag: '🇲🇽', currency: 'MXN', symbol: '$', monthlyPrice: 395, rateToCNY: 0.36, aliases: ['mx', 'mxn', 'mexico', '墨西哥'] },
-    { id: 'BR', name: '巴西', nameTw: '巴西', nameEn: 'Brazil', flag: '🇧🇷', currency: 'BRL', symbol: 'R$', monthlyPrice: 96.90, rateToCNY: 1.18, aliases: ['br', 'brl', 'brazil', '巴西'] },
-    { id: 'TR', name: '土耳其', nameTw: '土耳其', nameEn: 'Turkey', flag: '🇹🇷', currency: 'TRY', symbol: '₺', monthlyPrice: 869.99, rateToCNY: 0.133, aliases: ['tr', 'try', 'turkey', '土耳其', '土区', '土區'] },
-    { id: 'AR', name: '阿根廷', nameTw: '阿根廷', nameEn: 'Argentina', flag: '🇦🇷', currency: 'ARS', symbol: '$', monthlyPrice: 19999, rateToCNY: 0.0065, aliases: ['ar', 'ars', 'argentina', '阿根廷'] },
-    { id: 'CL', name: '智利', nameTw: '智利', nameEn: 'Chile', flag: '🇨🇱', currency: 'CLP', symbol: '$', monthlyPrice: 18990, rateToCNY: 0.0072, aliases: ['cl', 'clp', 'chile', '智利'] },
-    { id: 'CO', name: '哥伦比亚', nameTw: '哥倫比亞', nameEn: 'Colombia', flag: '🇨🇴', currency: 'COP', symbol: '$', monthlyPrice: 84900, rateToCNY: 0.0016, aliases: ['co', 'cop', 'colombia', '哥伦比亚', '哥倫比亞'] },
-    { id: 'PE', name: '秘鲁', nameTw: '秘魯', nameEn: 'Peru', flag: '🇵🇪', currency: 'PEN', symbol: 'S/ ', monthlyPrice: 76.90, rateToCNY: 1.82, aliases: ['pe', 'pen', 'peru', '秘鲁', '秘魯'] },
+    { id: 'US', name: '美国', nameTw: '美國', nameEn: 'United States', flag: '', currency: 'USD', symbol: '$', monthlyPrice: 19.99, rateToCNY: 6.72, aliases: ['us', 'usa', 'united states', '美国', '美國', '美区', '美區'] },
+    { id: 'CA', name: '加拿大', nameTw: '加拿大', nameEn: 'Canada', flag: '', currency: 'CAD', symbol: 'CA$', monthlyPrice: 26.99, rateToCNY: 4.88, aliases: ['ca', 'cad', 'canada', '加拿大'] },
+    { id: 'MX', name: '墨西哥', nameTw: '墨西哥', nameEn: 'Mexico', flag: '', currency: 'MXN', symbol: '$', monthlyPrice: 395, rateToCNY: 0.36, aliases: ['mx', 'mxn', 'mexico', '墨西哥'] },
+    { id: 'BR', name: '巴西', nameTw: '巴西', nameEn: 'Brazil', flag: '', currency: 'BRL', symbol: 'R$', monthlyPrice: 96.90, rateToCNY: 1.18, aliases: ['br', 'brl', 'brazil', '巴西'] },
+    { id: 'TR', name: '土耳其', nameTw: '土耳其', nameEn: 'Turkey', flag: '', currency: 'TRY', symbol: '₺', monthlyPrice: 869.99, rateToCNY: 0.133, aliases: ['tr', 'try', 'turkey', '土耳其', '土区', '土區'] },
+    { id: 'AR', name: '阿根廷', nameTw: '阿根廷', nameEn: 'Argentina', flag: '', currency: 'ARS', symbol: '$', monthlyPrice: 19999, rateToCNY: 0.0065, aliases: ['ar', 'ars', 'argentina', '阿根廷'] },
+    { id: 'CL', name: '智利', nameTw: '智利', nameEn: 'Chile', flag: '', currency: 'CLP', symbol: '$', monthlyPrice: 18990, rateToCNY: 0.0072, aliases: ['cl', 'clp', 'chile', '智利'] },
+    { id: 'CO', name: '哥伦比亚', nameTw: '哥倫比亞', nameEn: 'Colombia', flag: '', currency: 'COP', symbol: '$', monthlyPrice: 84900, rateToCNY: 0.0016, aliases: ['co', 'cop', 'colombia', '哥伦比亚', '哥倫比亞'] },
+    { id: 'PE', name: '秘鲁', nameTw: '秘魯', nameEn: 'Peru', flag: '', currency: 'PEN', symbol: 'S/ ', monthlyPrice: 76.90, rateToCNY: 1.82, aliases: ['pe', 'pen', 'peru', '秘鲁', '秘魯'] },
 
-    // 欧洲与欧亚
-    { id: 'GB', name: '英国', nameTw: '英國', nameEn: 'United Kingdom', flag: '🇬🇧', currency: 'GBP', symbol: '£', monthlyPrice: 18.99, rateToCNY: 8.75, aliases: ['gb', 'uk', 'gbp', 'united kingdom', '英国', '英國', '英区', '英區'] },
-    { id: 'EU', name: '欧洲', nameTw: '歐洲', nameEn: 'Europe', flag: '🇪🇺', currency: 'EUR', symbol: '€', monthlyPrice: 21.99, rateToCNY: 7.52, aliases: ['eu', 'eur', 'euro', 'europe', 'europe / eu', '欧洲', '歐洲', '欧盟', '歐盟', '欧洲/欧盟', '德國', '德国', '法国', '法國', '意大利', '義大利', '西班牙', '荷兰', '荷蘭', '欧洲/欧盟 (德法意西荷等)', '歐洲/歐盟 (德法義西荷等)'] },
-    { id: 'CH', name: '瑞士', nameTw: '瑞士', nameEn: 'Switzerland', flag: '🇨🇭', currency: 'CHF', symbol: 'CHF ', monthlyPrice: 17.00, rateToCNY: 7.85, aliases: ['ch', 'chf', 'switzerland', '瑞士'] },
-    { id: 'UA', name: '乌克兰', nameTw: '烏克蘭', nameEn: 'Ukraine', flag: '🇺🇦', currency: 'UAH', symbol: '₴', monthlyPrice: 900, rateToCNY: 0.162, aliases: ['ua', 'uah', 'ukraine', '乌克兰', '烏克蘭'] },
-    { id: 'PL', name: '波兰', nameTw: '波蘭', nameEn: 'Poland', flag: '🇵🇱', currency: 'PLN', symbol: 'zł ', monthlyPrice: 97.99, rateToCNY: 1.72, aliases: ['pl', 'pln', 'poland', '波兰', '波蘭'] },
-    { id: 'SE', name: '瑞典', nameTw: '瑞典', nameEn: 'Sweden', flag: '🇸🇪', currency: 'SEK', symbol: 'kr ', monthlyPrice: 239, rateToCNY: 0.65, aliases: ['se', 'sek', 'sweden', '瑞典'] },
-    { id: 'NO', name: '挪威', nameTw: '挪威', nameEn: 'Norway', flag: '🇳🇴', currency: 'NOK', symbol: 'kr ', monthlyPrice: 239, rateToCNY: 0.63, aliases: ['no', 'nok', 'norway', '挪威'] },
-    { id: 'DK', name: '丹麦', nameTw: '丹麥', nameEn: 'Denmark', flag: '🇩🇰', currency: 'DKK', symbol: 'kr ', monthlyPrice: 169, rateToCNY: 1.01, aliases: ['dk', 'dkk', 'denmark', '丹麦', '丹麥'] },
-    { id: 'CZ', name: '捷克', nameTw: '捷克', nameEn: 'Czechia', flag: '🇨🇿', currency: 'CZK', symbol: 'Kč ', monthlyPrice: 529, rateToCNY: 0.30, aliases: ['cz', 'czk', 'czech', 'czechia', '捷克'] },
-    { id: 'HU', name: '匈牙利', nameTw: '匈牙利', nameEn: 'Hungary', flag: '🇭🇺', currency: 'HUF', symbol: 'Ft ', monthlyPrice: 8990, rateToCNY: 0.0185, aliases: ['hu', 'huf', 'hungary', '匈牙利'] },
-    { id: 'RO', name: '罗马尼亚', nameTw: '羅馬尼亞', nameEn: 'Romania', flag: '🇷🇴', currency: 'RON', symbol: 'lei ', monthlyPrice: 109.99, rateToCNY: 1.51, aliases: ['ro', 'ron', 'romania', '罗马尼亚', '羅馬尼亞'] },
+    { id: 'GB', name: '英国', nameTw: '英國', nameEn: 'United Kingdom', flag: '', currency: 'GBP', symbol: '£', monthlyPrice: 18.99, rateToCNY: 8.75, aliases: ['gb', 'uk', 'gbp', 'united kingdom', '英国', '英國', '英区', '英區'] },
+    { id: 'EU', name: '欧洲', nameTw: '歐洲', nameEn: 'Europe', flag: '', currency: 'EUR', symbol: '€', monthlyPrice: 21.99, rateToCNY: 7.52, aliases: ['eu', 'eur', 'euro', 'europe', 'europe / eu', '欧洲', '歐洲', '欧盟', '歐盟', '欧洲/欧盟', '德國', '德国', '法国', '法國', '意大利', '義大利', '西班牙', '荷兰', '荷蘭', '欧洲/欧盟 (德法意西荷等)', '歐洲/歐盟 (德法義西荷等)'] },
+    { id: 'CH', name: '瑞士', nameTw: '瑞士', nameEn: 'Switzerland', flag: '', currency: 'CHF', symbol: 'CHF ', monthlyPrice: 17.00, rateToCNY: 7.85, aliases: ['ch', 'chf', 'switzerland', '瑞士'] },
+    { id: 'UA', name: '乌克兰', nameTw: '烏克蘭', nameEn: 'Ukraine', flag: '', currency: 'UAH', symbol: '₴', monthlyPrice: 900, rateToCNY: 0.162, aliases: ['ua', 'uah', 'ukraine', '乌克兰', '烏克蘭'] },
+    { id: 'PL', name: '波兰', nameTw: '波蘭', nameEn: 'Poland', flag: '', currency: 'PLN', symbol: 'zł ', monthlyPrice: 97.99, rateToCNY: 1.72, aliases: ['pl', 'pln', 'poland', '波兰', '波蘭'] },
+    { id: 'SE', name: '瑞典', nameTw: '瑞典', nameEn: 'Sweden', flag: '', currency: 'SEK', symbol: 'kr ', monthlyPrice: 239, rateToCNY: 0.65, aliases: ['se', 'sek', 'sweden', '瑞典'] },
+    { id: 'NO', name: '挪威', nameTw: '挪威', nameEn: 'Norway', flag: '', currency: 'NOK', symbol: 'kr ', monthlyPrice: 239, rateToCNY: 0.63, aliases: ['no', 'nok', 'norway', '挪威'] },
+    { id: 'DK', name: '丹麦', nameTw: '丹麥', nameEn: 'Denmark', flag: '', currency: 'DKK', symbol: 'kr ', monthlyPrice: 169, rateToCNY: 1.01, aliases: ['dk', 'dkk', 'denmark', '丹麦', '丹麥'] },
+    { id: 'CZ', name: '捷克', nameTw: '捷克', nameEn: 'Czechia', flag: '', currency: 'CZK', symbol: 'Kč ', monthlyPrice: 529, rateToCNY: 0.30, aliases: ['cz', 'czk', 'czech', 'czechia', '捷克'] },
+    { id: 'HU', name: '匈牙利', nameTw: '匈牙利', nameEn: 'Hungary', flag: '', currency: 'HUF', symbol: 'Ft ', monthlyPrice: 8990, rateToCNY: 0.0185, aliases: ['hu', 'huf', 'hungary', '匈牙利'] },
+    { id: 'RO', name: '罗马尼亚', nameTw: '羅馬尼亞', nameEn: 'Romania', flag: '', currency: 'RON', symbol: 'lei ', monthlyPrice: 109.99, rateToCNY: 1.51, aliases: ['ro', 'ron', 'romania', '罗马尼亚', '羅馬尼亞'] },
 
-    // 中东与非洲
-    { id: 'NG', name: '尼日利亚', nameTw: '奈及利亞', nameEn: 'Nigeria', flag: '🇳🇬', currency: 'NGN', symbol: '₦', monthlyPrice: 28500, rateToCNY: 0.0042, aliases: ['ng', 'ngn', 'nigeria', '尼日利亚', '奈及利亞', '尼区', '尼區'] },
-    { id: 'ZA', name: '南非', nameTw: '南非', nameEn: 'South Africa', flag: '🇿🇦', currency: 'ZAR', symbol: 'R ', monthlyPrice: 429.99, rateToCNY: 0.38, aliases: ['za', 'zar', 'south africa', '南非'] },
-    { id: 'EG', name: '埃及', nameTw: '埃及', nameEn: 'Egypt', flag: '🇪🇬', currency: 'EGP', symbol: 'EGP ', monthlyPrice: 939.99, rateToCNY: 0.136, aliases: ['eg', 'egp', 'egypt', '埃及'] },
-    { id: 'KE', name: '肯尼亚', nameTw: '肯亞', nameEn: 'Kenya', flag: '🇰🇪', currency: 'KES', symbol: 'KSh ', monthlyPrice: 2800, rateToCNY: 0.052, aliases: ['ke', 'kes', 'kenya', '肯尼亚', '肯亞'] },
-    { id: 'AE', name: '阿联酋', nameTw: '阿聯酋', nameEn: 'United Arab Emirates', flag: '🇦🇪', currency: 'AED', symbol: 'AED ', monthlyPrice: 76.99, rateToCNY: 1.83, aliases: ['ae', 'aed', 'uae', 'emirates', 'united arab emirates', '阿联酋', '阿聯酋', '迪拜', '杜拜'] },
-    { id: 'SA', name: '沙特阿拉伯', nameTw: '沙烏地阿拉伯', nameEn: 'Saudi Arabia', flag: '🇸🇦', currency: 'SAR', symbol: 'SAR ', monthlyPrice: 85.99, rateToCNY: 1.79, aliases: ['sa', 'sar', 'saudi', 'saudi arabia', '沙特', '沙特阿拉伯', '沙烏地阿拉伯'] },
-    { id: 'IL', name: '以色列', nameTw: '以色列', nameEn: 'Israel', flag: '🇮🇱', currency: 'ILS', symbol: '₪ ', monthlyPrice: 79.90, rateToCNY: 1.85, aliases: ['il', 'ils', 'israel', '以色列'] },
+    { id: 'NG', name: '尼日利亚', nameTw: '奈及利亞', nameEn: 'Nigeria', flag: '', currency: 'NGN', symbol: '₦', monthlyPrice: 28500, rateToCNY: 0.0042, aliases: ['ng', 'ngn', 'nigeria', '尼日利亚', '奈及利亞', '尼区', '尼區'] },
+    { id: 'ZA', name: '南非', nameTw: '南非', nameEn: 'South Africa', flag: '', currency: 'ZAR', symbol: 'R ', monthlyPrice: 429.99, rateToCNY: 0.38, aliases: ['za', 'zar', 'south africa', '南非'] },
+    { id: 'EG', name: '埃及', nameTw: '埃及', nameEn: 'Egypt', flag: '', currency: 'EGP', symbol: 'EGP ', monthlyPrice: 939.99, rateToCNY: 0.136, aliases: ['eg', 'egp', 'egypt', '埃及'] },
+    { id: 'KE', name: '肯尼亚', nameTw: '肯亞', nameEn: 'Kenya', flag: '', currency: 'KES', symbol: 'KSh ', monthlyPrice: 2800, rateToCNY: 0.052, aliases: ['ke', 'kes', 'kenya', '肯尼亚', '肯亞'] },
+    { id: 'AE', name: '阿联酋', nameTw: '阿聯酋', nameEn: 'United Arab Emirates', flag: '', currency: 'AED', symbol: 'AED ', monthlyPrice: 76.99, rateToCNY: 1.83, aliases: ['ae', 'aed', 'uae', 'emirates', 'united arab emirates', '阿联酋', '阿聯酋', '迪拜', '杜拜'] },
+    { id: 'SA', name: '沙特阿拉伯', nameTw: '沙烏地阿拉伯', nameEn: 'Saudi Arabia', flag: '', currency: 'SAR', symbol: 'SAR ', monthlyPrice: 85.99, rateToCNY: 1.79, aliases: ['sa', 'sar', 'saudi', 'saudi arabia', '沙特', '沙特阿拉伯', '沙烏地阿拉伯'] },
+    { id: 'IL', name: '以色列', nameTw: '以色列', nameEn: 'Israel', flag: '', currency: 'ILS', symbol: '₪ ', monthlyPrice: 79.90, rateToCNY: 1.85, aliases: ['il', 'ils', 'israel', '以色列'] },
 
-    // 大中华区/人民币与自定义
-    { id: 'CN', name: '中国大陆', nameTw: '中國大陸', nameEn: 'China Mainland', flag: '🇨🇳', currency: 'CNY', symbol: '¥', monthlyPrice: 140.00, rateToCNY: 1.0, aliases: ['cn', 'cny', 'china', 'china mainland', '中国', '中國', '中国大陆', '中國大陸', '中国大陆 (CNY)', '中國大陸 (CNY)', '人民币', '人民幣', '国内', '國內'] }
+    { id: 'CN', name: '中国大陆', nameTw: '中國大陸', nameEn: 'China Mainland', flag: '', currency: 'CNY', symbol: '¥', monthlyPrice: 140.00, rateToCNY: 1.0, aliases: ['cn', 'cny', 'china', 'china mainland', '中国', '中國', '中国大陆', '中國大陸', '中国大陆 (CNY)', '中國大陸 (CNY)', '人民币', '人民幣', '国内', '國內'] }
   ];
 
   function resolvePlanSpecKey(tierKey = null, multiplier = null, override = null) {
     const ov = typeof override === 'string' ? override.trim().toLowerCase() : '';
+    if (ov === 'payg' || /pay[\s_-]*as[\s_-]*you[\s_-]*go|\bpayg\b|workspace\s+ai\s+credits/.test(ov)) return 'payg';
+    if (ov === 'team_premium' || ov === 'team-premium' || ov === 'team premium' || ov === 'teams_tier_premium') return 'team_premium';
+    if (ov === 'team_standard' || ov === 'team-standard' || ov === 'team standard' || ov === 'teams_tier_standard' || ov === 'standard-tier' || ov === 'standard_tier') return 'team_standard';
+    if (ov === 'enterprise' || ov === 'gemini enterprise' || ov === 'enterprise-tier' || ov === 'enterprise_tier' || ov === 'teams_tier_enterprise' || /\benterprise\b/.test(ov)) return 'enterprise';
     if (ov === 'free' || ov === 'teams_tier_free') return 'free';
     if (ov === 'plus' || ov === 'teams_tier_plus') return 'plus';
     if (ov === 'pro' || ov === 'teams_tier_pro') return 'pro';
@@ -5097,6 +7039,11 @@
     if (ov === 'ultra' || ov === 'google ai ultra') return 'ultra';
     const tk = typeof tierKey === 'string' ? tierKey.trim().toLowerCase() : '';
     const mult = Number(multiplier);
+    if (tk === 'payg') return 'payg';
+    if (tk === 'team_premium') return 'team_premium';
+    if (tk === 'team_standard') return 'team_standard';
+    if (tk === 'team') return mult >= 5 ? 'team_premium' : 'team_standard';
+    if (tk === 'enterprise') return 'enterprise';
     if (tk === 'free') return 'free';
     if (tk === 'plus') return 'plus';
     if (tk === 'pro') return 'pro';
@@ -5114,15 +7061,12 @@
     return SUBSCRIPTION_TIER_SPECS[specKey] || null;
   }
 
-  /**
-   * 查询指定地区 + 指定套餐的官方参考月价（2026-11 二维矩阵优先，其余地区按 USD 参考价换算）
-   */
   function getRegionPlanReferencePrice(regionOrPreset, specKey = 'pro') {
     const preset = (typeof regionOrPreset === 'string')
       ? findRegionPreset(regionOrPreset)
       : (regionOrPreset && typeof regionOrPreset === 'object' ? regionOrPreset : null);
     const sk = (specKey && SUBSCRIPTION_TIER_SPECS[specKey]) ? specKey : 'pro';
-    if (sk === 'free') {
+    if (sk === 'free' || sk === 'payg') {
       return {
         available: true,
         isRange: false,
@@ -5253,9 +7197,6 @@
     return Number((num * rate).toFixed(2));
   }
 
-  /**
-   * 跨币种通用换算（依托 CNY 基准静态汇率，支持 USD / HKD / TWD / CNY 及全部预设地区币种）。
-   */
   function convertCurrency(amount, fromCurrency, toCurrency, regionQuery = null) {
     if (amount === null || amount === undefined || Number.isNaN(Number(amount))) return null;
     const num = Number(amount);
@@ -5276,17 +7217,14 @@
     const rawCustom = customSettings && typeof customSettings === 'object' ? customSettings : null;
     const cachedLive = options.cachedLivePlan && typeof options.cachedLivePlan === 'object' ? options.cachedLivePlan : null;
 
-    // 当前账号标识
     const currentEmail = rawLive?.email || options.currentEmail || cachedLive?.email || null;
     const customAccount = rawCustom?.email || rawCustom?.account || null;
 
-    // 账号隔离验证：若自定义设置声明了具体账号（非 default），且与当前账号（非 default）不匹配，则不得套用
     const normCustomAcc = customAccount ? String(customAccount).trim().toLowerCase() : '';
     const normCurrentEmail = currentEmail ? String(currentEmail).trim().toLowerCase() : '';
     const isCustomAccountMatched = !normCustomAcc || normCustomAcc === 'default' || !normCurrentEmail || normCurrentEmail === 'default' || normCustomAcc === normCurrentEmail;
     const effectiveCustom = isCustomAccountMatched ? rawCustom : null;
 
-    // 1. 套餐名称与识别状态
     let status = 'unidentified';
     let tierKey = 'unknown';
     let tierName = '未知';
@@ -5317,6 +7255,26 @@
         tierName = 'Free';
         planName = 'Free';
         multiplier = null;
+      } else if (lowerOverride === 'payg' || /pay[\s_-]*as[\s_-]*you[\s_-]*go|\bpayg\b|workspace\s+ai\s+credits/.test(lowerOverride)) {
+        tierKey = 'payg';
+        tierName = 'Workspace Pay-As-You-Go';
+        planName = 'Workspace Pay-As-You-Go';
+        multiplier = null;
+      } else if (lowerOverride === 'team_standard' || lowerOverride === 'team-standard' || lowerOverride === 'team standard' || lowerOverride === 'teams_tier_standard' || lowerOverride === 'standard-tier') {
+        tierKey = 'team';
+        tierName = 'Team Standard';
+        planName = 'Team Standard';
+        multiplier = 1;
+      } else if (lowerOverride === 'team_premium' || lowerOverride === 'team-premium' || lowerOverride === 'team premium' || lowerOverride === 'teams_tier_premium') {
+        tierKey = 'team';
+        tierName = 'Team Premium';
+        planName = 'Team Premium';
+        multiplier = 5;
+      } else if (lowerOverride === 'enterprise' || lowerOverride === 'gemini enterprise' || lowerOverride === 'enterprise-tier' || lowerOverride === 'teams_tier_enterprise') {
+        tierKey = 'enterprise';
+        tierName = 'Gemini Enterprise';
+        planName = 'Gemini Enterprise';
+        multiplier = 5;
       } else if (lowerOverride === 'pro' || lowerOverride === 'teams_tier_pro') {
         tierKey = 'pro';
         tierName = 'Google AI Pro';
@@ -5393,16 +7351,25 @@
         ? resolvePlanSpecKey(cachedLive.tierKey, cachedLive.multiplier, cachedLive.tierName)
         : 'unknown');
 
-    // 2A. 账号所在地区 (accountRegion / country) 独立取值：仅表示本地记录，不影响订阅国家与币种
     let country = '未知';
     let countrySource = 'unknown';
     const customAccVal = effectiveCustom?.accountRegion || effectiveCustom?.country;
+    const isCustomAccValid = Boolean(customAccVal && typeof customAccVal === 'string' && customAccVal.trim() && !customAccVal.includes('未知'));
+    const hasExplicitCustomAcc = Boolean(
+      isCustomAccValid
+      && typeof effectiveCustom?.accountRegion === 'string'
+      && effectiveCustom.accountRegion.trim()
+      && !effectiveCustom.accountRegion.includes('未知')
+    );
     const isLiveCountryValid = rawLive?.country && rawLive.countrySource !== 'custom' && !String(rawLive.country).includes('未知');
     const isCachedCountryValid = cachedLive?.country && !String(cachedLive.country).includes('未知');
-    if (isLiveCountryValid) {
+    if (hasExplicitCustomAcc) {
+      country = customAccVal.trim();
+      countrySource = 'custom';
+    } else if (isLiveCountryValid) {
       country = String(rawLive.country).trim();
       countrySource = 'live';
-    } else if (customAccVal && typeof customAccVal === 'string' && customAccVal.trim() && !customAccVal.includes('未知')) {
+    } else if (isCustomAccValid) {
       country = customAccVal.trim();
       countrySource = 'custom';
     } else if (isCachedCountryValid) {
@@ -5410,19 +7377,31 @@
       countrySource = 'cached_live';
     }
 
-    // 2B. 订阅国家 (subscriptionCountry / subscriptionRegion / region) 独立取值：购买/结算所在地区，允许与账号所在地区不同
     let region = '未知';
     let regionSource = 'unknown';
     const liveRegVal = rawLive?.subscriptionCountry || rawLive?.subscriptionRegion || rawLive?.region;
     const customRegVal = effectiveCustom?.subscriptionCountry || effectiveCustom?.subscriptionRegion || effectiveCustom?.region;
     const cachedRegVal = cachedLive?.subscriptionCountry || cachedLive?.subscriptionRegion || cachedLive?.region;
+    const isCustomRegValid = Boolean(customRegVal && typeof customRegVal === 'string' && customRegVal.trim() && !customRegVal.includes('未知'));
+    const hasExplicitCustomReg = Boolean(
+      isCustomRegValid
+      && (
+        (typeof effectiveCustom?.subscriptionCountry === 'string' && effectiveCustom.subscriptionCountry.trim() && !effectiveCustom.subscriptionCountry.includes('未知'))
+        || (typeof effectiveCustom?.subscriptionRegion === 'string' && effectiveCustom.subscriptionRegion.trim() && !effectiveCustom.subscriptionRegion.includes('未知'))
+        || effectiveCustom?.priceMode === 'preset'
+        || effectiveCustom?.priceMode === 'custom'
+      )
+    );
     const isLiveRegionValid = liveRegVal && rawLive?.regionSource !== 'custom' && rawLive?.regionSource !== 'preset_region' && !String(liveRegVal).includes('未知');
     const isCachedRegionValid = cachedRegVal && !String(cachedRegVal).includes('未知');
 
-    if (isLiveRegionValid) {
+    if (hasExplicitCustomReg) {
+      region = customRegVal.trim();
+      regionSource = 'custom';
+    } else if (isLiveRegionValid) {
       region = String(liveRegVal).trim();
       regionSource = 'live';
-    } else if (customRegVal && typeof customRegVal === 'string' && customRegVal.trim() && !customRegVal.includes('未知')) {
+    } else if (isCustomRegValid) {
       region = customRegVal.trim();
       regionSource = 'custom';
     } else if (isCachedRegionValid) {
@@ -5432,7 +7411,6 @@
     const subscriptionRegion = region;
     const subscriptionCountry = region;
 
-    // 3. 订阅获取方式与活动有效期
     const customAcqId = effectiveCustom?.acquisitionSource || 'normal_paid';
     const presetAcq = SUBSCRIPTION_ACQUISITION_PRESETS.find(p => p.id === customAcqId) || null;
     const acquisitionSource = customAcqId;
@@ -5443,16 +7421,19 @@
 
     let isExpired = false;
     if (validEndDate && /^\d{4}-\d{2}-\d{2}$/.test(String(validEndDate))) {
-      const today = new Date().toISOString().slice(0, 10);
-      if (String(validEndDate) < today) {
+      const rawNowOpt = options?.nowMs;
+      const nowNum = (rawNowOpt !== null && rawNowOpt !== undefined && typeof rawNowOpt !== 'boolean' && !(typeof rawNowOpt === 'string' && !rawNowOpt.trim()))
+        ? Number(rawNowOpt)
+        : NaN;
+      const refNow = (Number.isFinite(nowNum) && nowNum > 0)
+        ? new Date(nowNum < 1e11 ? Math.round(nowNum * 1000) : Math.round(nowNum))
+        : new Date();
+      const today = formatLocalDateStr(refNow, options?.tzOffsetMinutes);
+      if (today && String(validEndDate) < today) {
         isExpired = true;
       }
     }
 
-    // 4. 订阅币种 (subscriptionCurrency / currency)、价格模式与实付价格解析
-    // 明确区分两种价格模式：
-    // 'preset': 跟随订阅国家参考价 (按所选国家实时派生参考定价与币种，不固定用户实付)
-    // 'custom': 自定义实付金额 (尊重用户手动填写的金额，含 0 元，切换国家不覆盖)
     let priceMode = effectiveCustom?.priceMode;
     if (priceMode !== 'preset' && priceMode !== 'custom') {
       const hasCustomPaid = Boolean(effectiveCustom && (effectiveCustom.isZeroExtraCost || (effectiveCustom.actualPricePaid !== null && effectiveCustom.actualPricePaid !== undefined && effectiveCustom.actualPricePaid !== '')));
@@ -5466,12 +7447,14 @@
     }
 
     let actualPricePaid = null;
-    let officialPriceMonthly = tierSpec?.officialPriceUSD ?? rawLive?.officialPriceMonthly ?? cachedLive?.officialPriceMonthly ?? null;
+
+    const liveTierMatchesEffective = tierSpecKey === 'unknown' || liveTierSpecKey === 'unknown' || liveTierSpecKey === tierSpecKey;
+    let officialPriceMonthly = tierSpec?.officialPriceUSD
+      ?? (liveTierMatchesEffective ? (rawLive?.officialPriceMonthly ?? cachedLive?.officialPriceMonthly ?? null) : null);
     const matchedRegionPreset = findRegionPreset(region);
     let rawCur = (effectiveCustom?.subscriptionCurrency || effectiveCustom?.currency) ? String(effectiveCustom.subscriptionCurrency || effectiveCustom.currency).trim().toUpperCase() : '';
     if (rawCur === 'NTD') rawCur = 'TWD';
     const isValidCustomCurrency = Boolean(rawCur && (CURRENCY_SYMBOLS[rawCur] || SUBSCRIPTION_REGIONS_PRESET.some(p => p.currency === rawCur)));
-    // 显式锁定币种：明确声明为 custom 来源，或自定义模式下指定了币种，或币种与当前地区预设不一致且明确传入
     const isManualCurrency = isValidCustomCurrency && (
       effectiveCustom?.currencySource === 'custom' ||
       priceMode === 'custom' ||
@@ -5546,7 +7529,6 @@
         priceRangeNote = `${acquisitionSourceName} · 待设置实付金额`;
       }
     } else {
-      // priceMode === 'preset' 跟随订阅国家参考价，严格按二维矩阵派生；未指定子档的 Ultra 保持范围而不回退 Pro $19.99
       priceMode = 'preset';
       const effLookupSpecKey = (tierSpecKey === 'unknown' || tierSpecKey === 'custom') ? 'pro' : tierSpecKey;
       const isUnsplitUltra = effLookupSpecKey === 'ultra';
@@ -5557,6 +7539,13 @@
         priceSource = matchedRegionPreset ? 'preset_region' : 'official_reference';
         billingCycle = effectiveCustom?.billingCycle || '免费版';
         priceRangeNote = `${acquisitionSourceName} · ${curSymbol}0 · ${billingCycle}`;
+      } else if (effLookupSpecKey === 'payg') {
+        actualPricePaid = 0;
+        officialPriceMonthly = 0;
+        isPriceEstimated = false;
+        priceSource = 'official_reference';
+        billingCycle = effectiveCustom?.billingCycle || '按量计费 · API 费率';
+        priceRangeNote = `${acquisitionSourceName} · ${curSymbol}0 席位费 · 按 Token API 费率计费`;
       } else if (isUnsplitUltra) {
         actualPricePaid = null;
         officialPriceMonthly = null;
@@ -5567,11 +7556,24 @@
       } else if (matchedRegionPreset && effLookupSpecKey !== 'unknown') {
         const refObj = getRegionPlanReferencePrice(matchedRegionPreset, effLookupSpecKey);
         if (refObj.available && refObj.monthlyPrice !== null) {
-          actualPricePaid = Number(refObj.monthlyPrice);
-          isPriceEstimated = true;
-          priceSource = 'preset_region';
-          billingCycle = effectiveCustom?.billingCycle || '月付';
-          priceRangeNote = `${acquisitionSourceName} · 地区参考价 ${curSymbol}${actualPricePaid} · ${billingCycle}`;
+          const refBaseCurrency = String(refObj.currency || matchedRegionPreset.currency || 'USD').toUpperCase();
+          if (isManualCurrency && currency && refBaseCurrency && currency !== refBaseCurrency) {
+            const convertedAmt = convertCurrency(Number(refObj.monthlyPrice), refBaseCurrency, currency, matchedRegionPreset.id);
+            const zeroDec = /^(JPY|KRW|VND|IDR|CLP|COP|HUF|TWD|INR|NGN|PKR|ARS|KES)$/.test(currency);
+            actualPricePaid = (convertedAmt !== null && Number.isFinite(Number(convertedAmt)))
+              ? (zeroDec ? (Number(convertedAmt) >= 1000 ? Math.round(Number(convertedAmt) / 10) * 10 : Math.round(Number(convertedAmt))) : Number(Number(convertedAmt).toFixed(2)))
+              : Number(refObj.monthlyPrice);
+            isPriceEstimated = true;
+            priceSource = 'preset_converted';
+            billingCycle = effectiveCustom?.billingCycle || '月付';
+            priceRangeNote = `${acquisitionSourceName} · 独立币种折算 ${curSymbol}${actualPricePaid} · ${billingCycle}`;
+          } else {
+            actualPricePaid = Number(refObj.monthlyPrice);
+            isPriceEstimated = true;
+            priceSource = 'preset_region';
+            billingCycle = effectiveCustom?.billingCycle || '月付';
+            priceRangeNote = `${acquisitionSourceName} · 地区参考价 ${curSymbol}${actualPricePaid} · ${billingCycle}`;
+          }
         } else {
           actualPricePaid = null;
           isPriceEstimated = false;
@@ -5594,10 +7596,8 @@
       }
     }
 
-    // 5. 用户自定义备注（仅展示，不参与计算）
     const customNote = effectiveCustom?.customNote ? String(effectiveCustom.customNote).trim() : null;
 
-    // 6. 额度池（自动识别/同档展示宿主实报；手动切换为其他套餐时切换至估算/基准并保留宿主实报副注）
     const promptCredits = rawLive?.promptCredits || cachedLive?.promptCredits || null;
     const flowCredits = rawLive?.flowCredits || cachedLive?.flowCredits || null;
     const hasHostLiveCredits = Boolean(
@@ -5640,7 +7640,6 @@
         hostLive: hasHostLiveCredits ? flowCredits : null
       };
 
-    // 根据地区与币种自动折合人民币 CNY
     const rateRegion = (matchedRegionPreset && matchedRegionPreset.currency === currency) ? region : null;
     const effectiveRate = (matchedRegionPreset && matchedRegionPreset.currency === currency)
       ? matchedRegionPreset.rateToCNY
@@ -5710,6 +7709,12 @@
         acquisition: effectiveCustom?.acquisitionSource ? 'custom' : 'default'
       },
       hasCustomSettings: Boolean(effectiveCustom && (normTierOverride || effectiveCustom.country || effectiveCustom.region || effectiveCustom.subscriptionRegion || effectiveCustom.currency || effectiveCustom.actualPricePaid !== undefined || effectiveCustom.customNote || effectiveCustom.acquisitionSource)),
+      planUiPrefs: {
+        priceAnim: ['slot', 'focus', 'count'].includes(effectiveCustom?.priceAnim) ? effectiveCustom.priceAnim : 'slot',
+        platinumPreset: ['warm18k', 'pt950', 'champagnePt'].includes(effectiveCustom?.platinumPreset) ? effectiveCustom.platinumPreset : 'warm18k',
+        goldPreset: ['rose', 'champagne', 'neon'].includes(effectiveCustom?.goldPreset) ? effectiveCustom.goldPreset : 'rose',
+        showDelta: effectiveCustom?.showDelta !== false
+      },
       pricingTableVerifiedDate: '2026-11',
       updatedAt: effectiveCustom?.updatedAt || rawLive?.updatedAt || new Date().toISOString()
     };
@@ -5738,7 +7743,10 @@
       };
     }
 
-    const todayStr = options.todayStr || (new Date()).toISOString().slice(0, 10);
+    const nowDate = options.nowMs !== undefined && Number.isFinite(Number(options.nowMs))
+      ? new Date(Number(options.nowMs))
+      : new Date();
+    const todayStr = options.todayStr || formatLocalDateStr(nowDate, options.tzOffsetMinutes ?? null);
     const currentMonthPrefix = todayStr.slice(0, 7);
     const currentYearPrefix = todayStr.slice(0, 4);
 
@@ -5747,6 +7755,10 @@
     let totalOutputTokens = 0;
     let totalCacheTokens = 0;
     let todayTokens = 0;
+    let todayInputTokens = 0;
+    let todayCacheTokens = 0;
+    let yearInputTokens = 0;
+    let yearCacheTokens = 0;
     let monthTokens = 0;
     let yearTokens = 0;
     let currentMonthInput = 0;
@@ -5761,7 +7773,11 @@
       totalOutputTokens += rec.output;
       totalCacheTokens += rec.cache;
 
-      if (k === todayStr) todayTokens += rec.total;
+      if (k === todayStr) {
+        todayTokens += rec.total;
+        todayInputTokens += rec.input;
+        todayCacheTokens += rec.cache;
+      }
       if (k.startsWith(currentMonthPrefix)) {
         monthTokens += rec.total;
         currentMonthInput += rec.input;
@@ -5770,6 +7786,8 @@
       }
       if (k.startsWith(currentYearPrefix)) {
         yearTokens += rec.total;
+        yearInputTokens += rec.input;
+        yearCacheTokens += rec.cache;
       }
     }
 
@@ -5780,6 +7798,10 @@
       if (Number(rawSum.totalOutputTokens) > totalOutputTokens) totalOutputTokens = Number(rawSum.totalOutputTokens);
       if (Number(rawSum.totalCacheTokens) > totalCacheTokens) totalCacheTokens = Number(rawSum.totalCacheTokens);
       if (Number(rawSum.grandTotalTokens) > grandTotalTokens) grandTotalTokens = Number(rawSum.grandTotalTokens);
+      if (Number(rawSum.todayInputTokens) > todayInputTokens) todayInputTokens = Number(rawSum.todayInputTokens);
+      if (Number(rawSum.todayCacheTokens) > todayCacheTokens) todayCacheTokens = Number(rawSum.todayCacheTokens);
+      if (Number(rawSum.yearInputTokens) > yearInputTokens) yearInputTokens = Number(rawSum.yearInputTokens);
+      if (Number(rawSum.yearCacheTokens) > yearCacheTokens) yearCacheTokens = Number(rawSum.yearCacheTokens);
       if (Number(rawSum.currentMonthInput) > currentMonthInput) currentMonthInput = Number(rawSum.currentMonthInput);
       if (Number(rawSum.currentMonthOutput) > currentMonthOutput) currentMonthOutput = Number(rawSum.currentMonthOutput);
       if (Number(rawSum.currentMonthCache) > currentMonthCache) currentMonthCache = Number(rawSum.currentMonthCache);
@@ -5827,7 +7849,6 @@
     const declaredFirstUseDate = Object.prototype.hasOwnProperty.call(payload, 'firstUseDate')
       ? (payload.firstUseDate || null)
       : (rawSum.firstUseDate || null);
-    // 切换账号或切换数据来源时，首次记录日期必须严格收敛到当前筛选范围的真实有效日期
     const effectiveFirstUseDate = (isScopedAccountView || source !== 'all')
       ? computedFirstUseDate
       : (declaredFirstUseDate && computedFirstUseDate
@@ -5842,6 +7863,10 @@
       totalOutputTokens,
       totalCacheTokens,
       todayTokens,
+      todayInputTokens,
+      todayCacheTokens,
+      yearInputTokens,
+      yearCacheTokens,
       monthTokens,
       yearTokens,
       currentMonthInput,
@@ -5913,18 +7938,6 @@
     };
   }
 
-  /**
-   * 按周期统计级别映射热力图 5 档色阶 (0..4)
-   * @param {number} value - 当前 Token 用量
-   * @param {'day'|'week'|'month'} [kind='day'] - 统计周期
-   * @param {number} [maxInWindow=0] - 本窗口最大值 (week/month 模式下用于相对分位计算)
-   * @returns {number} 0..4 对应的档位索引
-   *
-   * 分位策略说明：
-   * - day: 采用每日绝对阈值 (0, <3M, <15M, <60M, >=60M)，保障单日细粒度用量感知。
-   * - week / month: 采用相对本窗口最大值分位 (0: 0, <=25%: 1, <=50%: 2, <=75%: 3, >75%: 4)，
-   *   自适应对比不同周期用量，避免月/周用量套用日阈值造成全部打满峰值色阶。
-   */
   function getLvlForRange(value, kind = 'day', maxInWindow = 0) {
     const v = Number(value) || 0;
     if (v <= 0) return 0;
@@ -5943,11 +7956,6 @@
     return 4;
   }
 
-  /**
-   * 计算 PDF v0.8.8 最终推荐的混合非线性响应 f(V, V_anchor) ∈ [0, 1]
-   * 公式: f(V) = 0.35 * ((log10(max(c, 10)) - 1) / (log10(Va) - 1)) + 0.65 * (c / Va)^0.42
-   * 其中 c = min(V, Va)
-   */
   function computeMixedScaleResponse(value, anchor = 100e6) {
     const v = Number(value);
     const va = Number(anchor);
@@ -5986,11 +7994,6 @@
     { anchor: 2e9, ratio: 1.0 }
   ];
 
-  /**
-   * 跨档单调分锚点连续插值核心：
-   * 保留 35% 对数 + 65% 幂律 (0.42 指数) 混合形态；每段均从上一个锚点尺寸平滑接起，
-   * 不因窗口跨入更高包络而缩小自身或其它同值数据点，达到物理上限后封顶并标记 overflow。
-   */
   function computePiecewiseAnchorScale(value, anchors, minPx, zeroPx = 0) {
     const v = Number(value);
     if (!Number.isFinite(v) || v <= 0) {
@@ -6037,9 +8040,6 @@
     };
   }
 
-  /**
-   * 固定色彩插值响应 f ∈ [0, 1]（不随当前窗口最大包络变化而褪色或降档）
-   */
   function computeColorScaleResponse(value, mode = 'heat') {
     const v = Number(value) || 0;
     if (v <= 0) return 0;
@@ -6054,11 +8054,6 @@
     return computeMixedScaleResponse(v, 100e6);
   }
 
-  /**
-   * 按当前窗口最大值返回量级包络参数：
-   * 包络决定参考圆、右侧刻度线与超量标识；图形尺寸与刻度线坐标均调用同一套连续分锚点映射。
-   * mode: 'yearly' | 'dailyBar' | 'weekly' | 'heat'
-   */
   function resolveScaleEnvelope(windowMax, mode = 'yearly') {
     const maxVal = Math.max(0, Number(windowMax) || 0);
     if (mode === 'heat') {
@@ -6113,7 +8108,6 @@
       return { mode: 'dailyBar', tier: '500M+', label: '500M+', anchor: 500e6, hCap: 1.0, overflow: true, overflowThreshold: 500e6, refTicks: [1e6, 10e6, 100e6, 500e6] };
     }
 
-    // 默认 'yearly'
     if (maxVal <= 100e3) {
       return { mode: 'yearly', tier: '100K', label: '100K', anchor: 100e3, dCap: 24, hCap: 0.38, overflow: false, overflowThreshold: 1e9, refRings: [100e3] };
     }
@@ -6132,10 +8126,6 @@
     return { mode: 'yearly', tier: '1B+', label: '1B+', anchor: 1e9, dCap: 58, hCap: 1.0, overflow: true, overflowThreshold: 1e9, refRings: [1e6, 10e6, 100e6, 1e9] };
   }
 
-  /**
-   * 映射今年月度气泡直径 (保留浮点精度，共用连续分锚点映射，跨包络不缩小)
-   * V <= 0 返回 D = 5.0px (R = 2.5px)；V > 1B 封顶 D = 58.0px 并标记 overflow
-   */
   function mapBubbleDiameter(value, _envelope) {
     const v = Number(value) || 0;
     if (v <= 0) {
@@ -6151,10 +8141,6 @@
     };
   }
 
-  /**
-   * 映射每日/每周柱状图总像素高度 (保留浮点精度，共用连续分锚点映射，跨包络不缩小)
-   * linear 模式: V > 0 -> minPx + (chartHeightPx - minPx) * clamp(V / linearMax, 0, 1)
-   */
   function mapBarHeightPx(value, envelope, chartHeightPx = 140, options = {}) {
     const v = Number(value) || 0;
     const heightPx = Math.max(1, Number(chartHeightPx) || 140);
@@ -6188,11 +8174,6 @@
     };
   }
 
-  /**
-   * 计算堆叠柱内部各非零分段高度：
-   * 非零最小保底 minSegPx (默认 1.5px)，且严格保证 sum(heightPx) === totalHeightPx，
-   * 原始占比 rawRatio 始终按真实数值 value / sum 计算。
-   */
   function allocateStackedSegmentHeights(segments, totalHeightPx, minSegPx = 1.5) {
     const list = Array.isArray(segments) ? segments : [];
     const targetH = Math.max(0, Number(totalHeightPx) || 0);
@@ -6250,7 +8231,6 @@
         }
       }
 
-      // 将浮点舍入误差微调回最高柱段，确保 sum === targetH
       const sumH = heights.reduce((a, b) => a + b, 0);
       const diff = targetH - sumH;
       if (Math.abs(diff) > 1e-12) {
@@ -6316,9 +8296,6 @@
     return `#${toByte(r1)}${toByte(g1)}${toByte(b1)}`;
   }
 
-  /**
-   * HSL 色彩空间两点短弧插值
-   */
   function interpolateHslHex(hexA, hexB, t) {
     const rgbA = _hexToRgbNorm(hexA);
     const rgbB = _hexToRgbNorm(hexB);
@@ -6341,9 +8318,6 @@
     });
   }
 
-  /**
-   * 依据归一化响应 f ∈ [0, 1] 与连续色停靠点列表做连续 HSL 颜色映射
-   */
   function interpolateScaleColorHsl(response, nonZeroStops) {
     const stops = Array.isArray(nonZeroStops) ? nonZeroStops.filter(Boolean) : [];
     if (stops.length === 0) return '#9333ea';
@@ -6356,10 +8330,6 @@
     return interpolateHslHex(stops[idx], stops[idx + 1], localT);
   }
 
-  /**
-   * 年图「峰值」高亮圈双门槛判定 (PDF 第 14、29 页):
-   * 仅当当年至少有 2 个非零非未来月份，且最大非未来月用量 >= 10M 时才显示 Peak 圈
-   */
   function shouldShowYearlyPeakBadge(nonFutureMonthTokens) {
     const arr = Array.isArray(nonFutureMonthTokens) ? nonFutureMonthTokens : [];
     let nonZeroCount = 0;
@@ -6374,10 +8344,6 @@
     return nonZeroCount >= 2 && maxVal >= 10e6;
   }
 
-  /**
-   * 跨账号对数量级尺位置计算 ([10M, 100B])
-   * status: 'zero' | 'below_min' | 'in_range' | 'above_max'
-   */
   function computeLogRulerPosition(totalTokens) {
     const v = Math.max(0, Number(totalTokens) || 0);
     const ticks = [
@@ -6414,13 +8380,6 @@
     return `${y}-${m}-${day}`;
   }
 
-  /**
-   * 计算「累计总量」A+C 视图完整汇总：
-   * - 精确区间天数、活跃天数、0 用量天数、每日占比与截止累计
-   * - 超过 90 天按起点每 7 天分周组，详情含展开的日列表
-   * - 前 3 名峰值与相邻高峰合并
-   * - 至少 50% 用量的最短连续日期区间（并列取最早，不足 7 天或总量为 0 省略）
-   */
   function computeCumulativeStripSummary(dailyMap, startYmd, endYmd) {
     const map = dailyMap || {};
     const startMs = _parseYmdUtcMs(startYmd);
@@ -6542,7 +8501,6 @@
       });
     }
 
-    // 分配比例横带起止百分比 & 等距轴位置百分比
     const itemCount = rawItems.length;
     let accPct = 0;
     const segments = rawItems.map((item, idx) => {
@@ -6564,7 +8522,6 @@
       };
     });
 
-    // 选出前 3 名峰值并标记，按时间序合并相邻高峰
     const activeSorted = segments
       .filter((s) => s.tokens > 0)
       .slice()
@@ -6602,7 +8559,6 @@
     }
     mergedPeakSpans.forEach((sp) => delete sp._lastIdx);
 
-    // 计算达到 >= 50% 区间总量的最短连续日期区间（并列取最早，不足 7 天省略）
     let concentration = null;
     let concentrationOmittedReason = null;
     if (intervalTotal <= 0) {
@@ -6677,24 +8633,34 @@
   }
 
   const _dailyCostCache = new Map();
+  const MAX_DAILY_COST_CACHE_ENTRIES = 2000;
 
   function clearDailyCostCache() {
     _dailyCostCache.clear();
   }
 
+  function getDailyCostCacheSizeForTest() {
+    return _dailyCostCache.size;
+  }
+
   function getDailyModelCost(dayRecord, dateKey, modelKey = 'gemini-3.8-flash', options = {}) {
-    if (!dayRecord || (!dayRecord.total && !dayRecord.input && !dayRecord.output && !dayRecord.cache)) {
-      return { costUSD: 0, inputCost: 0, cacheCost: 0, outputCost: 0 };
+    const cw = Math.max(0, Number(dayRecord?.cacheWrite ?? dayRecord?.cacheCreation ?? dayRecord?.cacheCreationTokens ?? 0) || 0);
+    if (!dayRecord || (!dayRecord.total && !dayRecord.input && !cw && !dayRecord.output && !dayRecord.cache)) {
+      return { costUSD: 0, inputCost: 0, cacheWriteCost: 0, cacheCost: 0, outputCost: 0 };
     }
     const mode = options.mode || 'ref';
     const pricingDate = options.pricingDate ? String(options.pricingDate).slice(0, 10) : '2026-11-08';
-    const cacheKey = `${dateKey}:${modelKey}:${mode}:${pricingDate}:${dayRecord.input || 0}:${dayRecord.cache || 0}:${dayRecord.output || 0}:${dayRecord.total || 0}`;
+    const cacheKey = `${dateKey}:${modelKey}:${mode}:${pricingDate}:${dayRecord.input || 0}:${cw}:${dayRecord.cache || 0}:${dayRecord.output || 0}:${dayRecord.total || 0}`;
     if (_dailyCostCache.has(cacheKey)) {
-      return _dailyCostCache.get(cacheKey);
+      const hit = _dailyCostCache.get(cacheKey);
+      _dailyCostCache.delete(cacheKey);
+      _dailyCostCache.set(cacheKey, hit);
+      return hit;
     }
 
     const calc = calculateReferenceModelCost({
       inputTokens: dayRecord.input || 0,
+      cacheCreationTokens: cw,
       cacheTokens: dayRecord.cache || 0,
       outputTokens: dayRecord.output || 0,
       totalTokens: dayRecord.total || 0
@@ -6706,29 +8672,44 @@
     const res = {
       costUSD: calc.totalCostUSD || 0,
       inputCost: calc.inputCostUSD ?? calc.breakdownCostUSD?.input ?? 0,
+      cacheWriteCost: calc.cacheWriteCostUSD ?? 0,
       cacheCost: calc.cacheCostUSD ?? calc.breakdownCostUSD?.cache ?? 0,
       outputCost: calc.outputCostUSD ?? calc.breakdownCostUSD?.output ?? 0
     };
+    if (_dailyCostCache.has(cacheKey)) _dailyCostCache.delete(cacheKey);
     _dailyCostCache.set(cacheKey, res);
+    while (_dailyCostCache.size > MAX_DAILY_COST_CACHE_ENTRIES) {
+      const oldestKey = _dailyCostCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      _dailyCostCache.delete(oldestKey);
+    }
     return res;
   }
 
-  /**
-   * 计算指定日期集合的聚合费用与指标
-   * @param {Object} dailyMap - 每日记录映射
-   * @param {string[]} dateKeys - 参与统计的日期键列表 (YYYY-MM-DD)
-   * @param {string} [modelKey='gemini-3.8-flash'] - 参考模型标识
-   * @param {Object} [options={}] - 配置参数 (mode, pricingDate, todayStr)
-   */
-  function calculateIntervalCost(dailyMap = {}, dateKeys = [], modelKey = 'gemini-3.8-flash', options = {}) {
-    const todayStr = options.todayStr || (new Date().toISOString().slice(0, 10));
+  function calculateIntervalCost(dailyMap = {}, dateKeys = [], modelKey = 'gemini-3.8-flash', options = {}, dailyInsightsArg = null) {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const rawNowOpt = opts.nowMs;
+    const nowNum = (rawNowOpt !== null && rawNowOpt !== undefined && typeof rawNowOpt !== 'boolean' && !(typeof rawNowOpt === 'string' && !rawNowOpt.trim()))
+      ? Number(rawNowOpt)
+      : NaN;
+    const refNow = (Number.isFinite(nowNum) && nowNum > 0)
+      ? new Date(nowNum < 1e11 ? Math.round(nowNum * 1000) : Math.round(nowNum))
+      : new Date();
+    const todayStr = opts.todayStr || formatLocalDateStr(refNow, opts.tzOffsetMinutes);
+    const dailyInsights = (opts.dailyInsights && typeof opts.dailyInsights === 'object')
+      ? opts.dailyInsights
+      : ((dailyInsightsArg && typeof dailyInsightsArg === 'object') ? dailyInsightsArg : null);
+    const forceReferenceModel = opts.forceReferenceModel === true;
     let totalTokens = 0;
     let inputTokens = 0;
+    let cacheWriteTokens = 0;
     let cacheTokens = 0;
     let outputTokens = 0;
     let totalCostUSD = 0;
     let pastDays = 0;
     let activeDays = 0;
+    let exactCostDays = 0;
+    let fallbackCostDays = 0;
 
     for (const key of dateKeys) {
       const isFuture = key > todayStr;
@@ -6736,51 +8717,101 @@
         pastDays++;
       }
       const rec = dailyMap[key];
-      if (rec && rec.total > 0) {
+      const insightRec = dailyInsights ? dailyInsights[key] : null;
+      const dayTotal = Number(rec?.total ?? insightRec?.tokens ?? 0);
+      if ((rec && rec.total > 0) || dayTotal > 0) {
         activeDays++;
-        totalTokens += rec.total;
-        inputTokens += (rec.input || 0);
-        cacheTokens += (rec.cache || 0);
-        outputTokens += (rec.output || 0);
+        const dayCw = Math.max(0, Number(rec?.cacheWrite ?? rec?.cacheCreation ?? insightRec?.cacheWrite ?? insightRec?.cacheCreation ?? 0) || 0);
+        totalTokens += dayTotal;
+        inputTokens += Number(rec?.input ?? insightRec?.input ?? 0);
+        cacheWriteTokens += dayCw;
+        cacheTokens += Number(rec?.cache ?? insightRec?.cache ?? 0);
+        outputTokens += Number(rec?.output ?? insightRec?.output ?? 0);
 
-        const cost = getDailyModelCost(rec, key, modelKey, options);
-        totalCostUSD += cost.costUSD;
+        const parsePositiveCost = (v) => {
+          if (v === null || v === undefined || typeof v === 'boolean') return null;
+          if (typeof v === 'string' && !v.trim()) return null;
+          const n = Number(v);
+          return Number.isFinite(n) && n > 0 ? n : null;
+        };
+        const insightCostRaw = insightRec ? parsePositiveCost(insightRec.costUSD) : null;
+        const recCostRaw = rec ? parsePositiveCost(rec.costUSD) : null;
+        const exactDayCost = !forceReferenceModel ? (insightCostRaw ?? recCostRaw) : null;
+
+        if (exactDayCost !== null) {
+          totalCostUSD += exactDayCost;
+          exactCostDays++;
+        } else {
+          const fallbackRec = rec
+            ? (dayCw > 0 && !(Number(rec.cacheWrite) > 0) ? { ...rec, cacheWrite: dayCw } : rec)
+            : {
+              input: Number(insightRec?.input || 0),
+              ...(dayCw > 0 ? { cacheWrite: dayCw } : {}),
+              cache: Number(insightRec?.cache || 0),
+              output: Number(insightRec?.output || 0),
+              total: dayTotal
+            };
+          const cost = getDailyModelCost(fallbackRec, key, modelKey, opts);
+          totalCostUSD += cost.costUSD;
+          fallbackCostDays++;
+        }
       }
     }
 
     const safePastDays = Math.max(1, pastDays);
     const dailyAverageUSD = Number((totalCostUSD / safePastDays).toFixed(4));
     const activeDailyAverageUSD = activeDays > 0 ? Number((totalCostUSD / activeDays).toFixed(4)) : 0;
+    const costSource = exactCostDays > 0
+      ? (fallbackCostDays > 0 ? 'hybrid_exact' : 'per_request_exact')
+      : 'reference_fallback';
 
     return {
       totalTokens,
       inputTokens,
+      cacheWriteTokens,
       cacheTokens,
       outputTokens,
       totalCostUSD: Number(totalCostUSD.toFixed(4)),
       pastDays,
       activeDays,
       dailyAverageUSD,
-      activeDailyAverageUSD
+      activeDailyAverageUSD,
+      exactCostDays,
+      fallbackCostDays,
+      costSource
     };
   }
 
-  /**
-   * 解析严格 v0.x.x(-prerelease) 格式的语义化版本
-   * 防御性要求：只接受 ^v?0\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$，任何 v2.x 或其他前缀均返回 null
-   */
+  function calculateUnifiedIntervalCost(dailyMap = {}, dateKeys = [], options = {}) {
+    const keys = Array.isArray(dateKeys) && dateKeys.length
+      ? dateKeys
+      : Object.keys(dailyMap || {}).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
+    const modelKey = options.modelKey || 'gemini-3.8-flash';
+    return calculateIntervalCost(dailyMap, keys, modelKey, options);
+  }
+
   function parseSemver(tag) {
     if (!tag || typeof tag !== 'string') return null;
-    const m = tag.trim().match(/^v?0\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/);
+    const m = tag.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/);
     if (!m) return null;
-    const parsed = { major: 0, minor: parseInt(m[1], 10), patch: parseInt(m[2], 10) };
-    if (m[3]) parsed.prerelease = m[3];
+    const parsed = {
+      major: parseInt(m[1], 10),
+      minor: parseInt(m[2], 10),
+      patch: parseInt(m[3], 10)
+    };
+    if (m[4]) parsed.prerelease = m[4];
     return parsed;
   }
 
-  /**
-   * 对比 SemVer 预发布标识符序列
-   */
+  function getNextReleaseVersion(currentVersion) {
+    const parsed = parseSemver(currentVersion);
+    if (!parsed) return null;
+    if (parsed.patch >= 99) {
+      return `${parsed.major}.${parsed.minor + 1}.0`;
+    }
+    return `${parsed.major}.${parsed.minor}.${parsed.patch + 1}`;
+  }
+
   function comparePrereleaseIdentifiers(preA, preB) {
     if (!preA && !preB) return 0;
     if (!preA && preB) return 1;
@@ -6808,29 +8839,22 @@
     return 0;
   }
 
-  /**
-   * 语义化版本对比（支持预发布后缀：0.8.8 < 0.8.9-beta.1 < 0.8.9-beta.2 < 0.8.9）
-   * @returns {number} 1 (vA > vB), -1 (vA < vB), 0 (相等或无法对比)
-   */
   function compareVersions(vA, vB) {
     const a = parseSemver(vA);
     const b = parseSemver(vB);
     if (!a && !b) return 0;
     if (!a) return -1;
     if (!b) return 1;
+    if (a.major !== b.major) return a.major > b.major ? 1 : -1;
     if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
     if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
     return comparePrereleaseIdentifiers(a.prerelease, b.prerelease);
   }
 
-  /**
-   * 过滤并筛选可用更新 Release
-   * - 正式版用户默认（allowBetaUpdates !== true）不推送预发布版本
-   * - 预发布用户（如 0.8.9-beta.1）可识别并升级到后续 beta 或正式版（如 0.8.9）
-   */
   function filterReleases(releasesList, currentVersion = '0.8.8', options = {}) {
     if (!Array.isArray(releasesList)) return [];
     const allowBetaUpdates = options?.allowBetaUpdates === true;
+    const includeCurrentVersion = options?.includeCurrentVersion === true;
     const currentParsed = parseSemver(currentVersion);
     const isCurrentBeta = Boolean(currentParsed && currentParsed.prerelease);
     const acceptPrerelease = allowBetaUpdates || isCurrentBeta;
@@ -6838,13 +8862,14 @@
     for (const rel of releasesList) {
       if (!rel || rel.draft) continue;
       const parsed = parseSemver(rel.tag_name);
-      if (!parsed) continue; // 忽略非 v0.x 编号
+      if (!parsed) continue;
       const isRelPrerelease = Boolean(rel.prerelease || parsed.prerelease);
       if (isRelPrerelease && !acceptPrerelease) continue;
       const verStr = parsed.prerelease
-        ? `0.${parsed.minor}.${parsed.patch}-${parsed.prerelease}`
-        : `0.${parsed.minor}.${parsed.patch}`;
-      if (compareVersions(verStr, currentVersion) > 0) {
+        ? `${parsed.major}.${parsed.minor}.${parsed.patch}-${parsed.prerelease}`
+        : `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+      const cmp = compareVersions(verStr, currentVersion);
+      if (includeCurrentVersion ? cmp >= 0 : cmp > 0) {
         valid.push({
           tagName: rel.tag_name,
           version: verStr,
@@ -6860,9 +8885,6 @@
     return valid;
   }
 
-  /**
-   * 在 Release 资产中按当前平台与架构寻找对应 ZIP 及校验文件
-   */
   function findReleaseAsset(assets, platform, arch) {
     if (!Array.isArray(assets)) return { packageAsset: null, checksumAsset: null, targetOs: 'windows', targetArch: 'amd64' };
     const p = String(platform || '').toLowerCase();
@@ -6956,12 +8978,6 @@
     };
   }
 
-  /**
-   * 统一选择主限额窗口（被 buildModelQuotaSnapshot 与顶栏徽章渲染共用）：
-   * 1) 支持 preferredMode: 'auto' (最紧缩优先) | '5h' | 'weekly' | 'both'；
-   * 2) 相同剩余量按 5h -> 24h/daily -> 7d/weekly -> 其他 确定性排序；
-   * 3) 返回 { primaryBucket, selectionReason } 供悬浮详情解释选择依据。
-   */
   function selectPrimaryQuotaBucket(buckets = [], preferredMode = 'auto') {
     const list = Array.isArray(buckets) ? buckets.filter(Boolean) : [];
     if (!list.length) return { primaryBucket: null, selectionReason: 'none' };
@@ -6997,78 +9013,367 @@
     };
   }
 
-  /**
-   * 聚合账号下各共享额度池、产品档位与当前会话模型额度状态（纯函数）
-   * 严格区分：available / low / exhausted / no_permission / stale / error / unknown
-   * 绝不把网络错误判为耗尽，绝不把 Notice 标记判为权限不足，绝不伪造重置倒计时或强行推算剩余 Token。
-   */
+  
+
+  function createEnterpriseSharedBucket(quotaModel = 'enterprise_shared') {
+    const isPayg = quotaModel === 'payg_usage';
+    const qModel = isPayg ? 'payg_usage' : 'enterprise_shared';
+    return {
+      bucketId: isPayg ? 'enterprise-payg' : 'enterprise-shared',
+      windowKey: isPayg ? 'payg' : 'shared',
+      windowShort: isPayg ? 'PAYG' : 'TEAM',
+      windowLabel: isPayg ? '按量计费（API 费率）' : '企业席位共享配额池',
+      isIncompleteSource: false,
+      isEnterpriseShared: true,
+      quotaModel: qModel,
+      remainingFraction: null,
+      percentText: isPayg ? 'PAYG' : '共享池',
+      isExhausted: false,
+      fractionSource: isPayg ? 'enterprise_payg' : 'enterprise_shared',
+      hasResetTime: false,
+      resetTime: null,
+      resetTimeIso: null,
+      resetAtMs: null,
+      resetTimeText: null,
+      countdownText: null,
+      isResetPassed: false
+    };
+  }
+
+  function normalizeEnterprisePool(pool, enterprise, nowMs) {
+    if (!pool || typeof pool !== 'object') return pool;
+    const isEnterpriseCtx = Boolean(enterprise || pool.isEnterpriseShared);
+    if (!isEnterpriseCtx || pool.noPermission || pool.isEnterpriseCredits) return pool;
+    const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const rawBuckets = Array.isArray(pool.buckets) ? pool.buckets.filter(Boolean) : [];
+    const poolQModel = pool.quotaModel || rawBuckets.find(b => b?.quotaModel)?.quotaModel || 'enterprise_shared';
+    const isAlreadyCleanShared = Boolean(
+      pool.isEnterpriseShared
+      && pool.remainingFraction == null
+      && rawBuckets.length > 0
+      && rawBuckets.every(b =>
+        b.isEnterpriseShared
+        && b.remainingFraction == null
+        && String(b.windowKey || '').toLowerCase() !== 'weekly'
+        && String(b.windowShort || '').toLowerCase() !== '7d'
+      )
+    );
+    if (isAlreadyCleanShared) return pool;
+
+    if (!rawBuckets.length) {
+      const poolFrac = pool.remainingFraction === null || pool.remainingFraction === undefined || pool.remainingFraction === '' || typeof pool.remainingFraction === 'boolean'
+        ? null
+        : Number(pool.remainingFraction);
+      const poolReset = Number(pool.resetAtMs) || Date.parse(pool.resetTimeIso || pool.resetTime || '');
+      const hasValidPoolPersonal = Number.isFinite(poolReset) && poolReset > safeNowMs && poolFrac !== null && Number.isFinite(poolFrac) && (poolFrac === 0 || poolFrac >= 0.015);
+      if (hasValidPoolPersonal) return pool;
+      if (!pool.isEnterpriseShared && poolFrac === null) return pool;
+      const bucket = createEnterpriseSharedBucket(poolQModel);
+      const isPayg = bucket.quotaModel === 'payg_usage';
+      return {
+        ...pool,
+        buckets: [bucket],
+        primaryBucket: bucket,
+        status: 'available',
+        statusLabel: isPayg ? '按量计费' : '企业共享池',
+        percentText: isPayg ? 'PAYG' : '共享池',
+        isEnterpriseShared: true,
+        quotaModel: bucket.quotaModel,
+        remainingFraction: null,
+        isExhausted: false,
+        resetTime: null,
+        resetTimeIso: null,
+        resetAtMs: null,
+        resetTimeText: null,
+        hasResetTime: false,
+        countdownText: null,
+        isResetPassed: false
+      };
+    }
+
+    const personal = rawBuckets.filter(b => {
+      if (b.isEnterpriseCredits) return true;
+      const rawFrac = b.remainingFraction;
+      if (rawFrac === null || rawFrac === undefined || rawFrac === '' || typeof rawFrac === 'boolean') return false;
+      const frac = Number(rawFrac);
+      if (!Number.isFinite(frac)) return false;
+      const reset = Number(b.resetAtMs) || Date.parse(b.resetTimeIso || b.resetTime || '');
+      if (!(Number.isFinite(reset) && reset > safeNowMs)) return false;
+      const wk = String(b.windowKey || '').toLowerCase();
+      const ws = String(b.windowShort || '').toLowerCase();
+      const is5h = wk === '5h' || ws === '5h';
+      const hasPersonalUsage = Boolean(
+        b.hasPersonalUsage
+        || Number(b.usedAmount) > 0
+        || Number(b.consumedTokens) > 0
+        || (Number(b.limit) > 0 && b.remaining != null)
+      );
+      const isSyntheticLowSentinel = !is5h && !hasPersonalUsage && frac > 0 && frac < 0.015;
+      if (isSyntheticLowSentinel) return false;
+      return is5h || frac === 0 || frac >= 0.015 || hasPersonalUsage;
+    });
+
+    if (personal.length === rawBuckets.length) return pool;
+    if (personal.length) {
+      const sel = selectPrimaryQuotaBucket(personal);
+      const pb = sel.primaryBucket || personal[0];
+      return {
+        ...pool,
+        buckets: personal,
+        primaryBucket: pb,
+        remainingFraction: pb.remainingFraction,
+        percentText: pb.percentText ?? formatQuotaPercentText(pb.remainingFraction),
+        isExhausted: Boolean(pb.isExhausted || pb.remainingFraction === 0),
+        isEnterpriseShared: false,
+        hasResetTime: Boolean(pb.hasResetTime),
+        resetTime: pb.resetTimeIso || pb.resetTime || null,
+        resetTimeIso: pb.resetTimeIso || null,
+        resetAtMs: pb.resetAtMs ?? null,
+        resetTimeText: pb.resetTimeText ?? null,
+        countdownText: pb.countdownText ?? null,
+        isResetPassed: Boolean(pb.isResetPassed)
+      };
+    }
+    const bucket = createEnterpriseSharedBucket(poolQModel);
+    const isPayg = bucket.quotaModel === 'payg_usage';
+    return {
+      ...pool,
+      buckets: [bucket],
+      primaryBucket: bucket,
+      status: 'available',
+      statusLabel: isPayg ? '按量计费' : '企业共享池',
+      percentText: isPayg ? 'PAYG' : '共享池',
+      isEnterpriseShared: true,
+      quotaModel: bucket.quotaModel,
+      remainingFraction: null,
+      isExhausted: false,
+      resetTime: null,
+      resetTimeIso: null,
+      resetAtMs: null,
+      resetTimeText: null,
+      hasResetTime: false,
+      countdownText: null,
+      isResetPassed: false
+    };
+  }
+
+  function normalizeEnterpriseQuotaSnapshot(snapshot, planStatus = null, nowMs = Date.now()) {
+    if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.pools) || !snapshot.pools.length) {
+      return snapshot;
+    }
+    const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const ps = (planStatus && typeof planStatus === 'object') ? planStatus : {};
+    const mergedPlan = {
+      ...ps,
+      planTierName: ps.planTierName || snapshot.planTierName || snapshot.planStatus?.tierName || null,
+      planTierKey: ps.planTierKey || snapshot.planTierKey || snapshot.planStatus?.tierKey || null,
+      planTierId: ps.planTierId || snapshot.planTierId || snapshot.planStatus?.tierId || null,
+      planTeamsTier: ps.planTeamsTier || snapshot.planTeamsTier || snapshot.planStatus?.teamsTier || null
+    };
+    const entMeta = classifyEnterpriseOrTeamPlan(mergedPlan);
+    const hasSharedPoolSignal = snapshot.pools.some(p => Boolean(p && p.isEnterpriseShared && !p.noPermission));
+    const isEnterprise = Boolean(entMeta.isEnterpriseOrTeam || hasSharedPoolSignal);
+    if (!isEnterprise) return snapshot;
+
+    let changed = false;
+    const nextPools = snapshot.pools.map(p => {
+      if (!p || typeof p !== 'object') return p;
+      const norm = normalizeEnterprisePool(p, true, safeNowMs);
+      if (norm !== p) changed = true;
+      if (norm && norm.isEnterpriseShared) {
+        const shouldBePayg = Boolean(
+          entMeta.isPayg
+          || norm.quotaModel === 'payg_usage'
+          || (norm.poolKey === 'shared_3p_pool' && (entMeta.kind === 'team_standard' || entMeta.kind === 'team_premium'))
+        );
+        if (shouldBePayg && norm.quotaModel !== 'payg_usage') {
+          changed = true;
+          const paygBucket = createEnterpriseSharedBucket('payg_usage');
+          return {
+            ...norm,
+            quotaModel: 'payg_usage',
+            statusLabel: '按量计费',
+            percentText: 'PAYG',
+            buckets: [paygBucket],
+            primaryBucket: paygBucket
+          };
+        }
+      }
+      return norm;
+    });
+    if (!changed) return snapshot;
+
+    const activePools = nextPools.filter(p => p && !p.noPermission);
+    const allEntShared = activePools.length > 0 && activePools.every(p => p.isEnterpriseShared || p.isEnterpriseCredits);
+    const curPoolKey = snapshot.currentModel?.poolKey || snapshot.activePool?.poolKey || null;
+    const matchedCurPool = (curPoolKey ? nextPools.find(p => p && p.poolKey === curPoolKey) : null) || nextPools[0] || null;
+    let nextBadge = snapshot.badge;
+    let nextActiveStatus = snapshot.activeStatus;
+    let nextActiveStatusLabel = snapshot.activeStatusLabel;
+    if (matchedCurPool && matchedCurPool.isEnterpriseShared && !matchedCurPool.noPermission && matchedCurPool.remainingFraction == null) {
+      const isPayg = matchedCurPool.quotaModel === 'payg_usage';
+      const isStale = snapshot.syncState === 'stale';
+      nextActiveStatus = isStale ? 'stale' : 'available';
+      nextActiveStatusLabel = isStale ? '数据过期' : (isPayg ? '按量计费' : '企业共享池');
+      nextBadge = {
+        ...(snapshot.badge || {}),
+        text: isStale ? '过期' : (isPayg ? 'PAYG' : '共享池'),
+        tag: isStale ? '过期' : (matchedCurPool.primaryBucket?.windowShort || ''),
+        fraction: null,
+        status: nextActiveStatus,
+        statusLabel: nextActiveStatusLabel
+      };
+    }
+    return {
+      ...snapshot,
+      syncState: (snapshot.syncState === 'incomplete' && allEntShared) ? 'fresh' : snapshot.syncState,
+      activeStatus: nextActiveStatus,
+      activeStatusLabel: nextActiveStatusLabel,
+      badge: nextBadge,
+      activePool: matchedCurPool || snapshot.activePool || null,
+      pools: nextPools
+    };
+  }
+
+  function consistentQuotaBucket(group, bucket, fraction) {
+    if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) return false;
+    if ([bucket.remainingFraction, bucket.remaining_fraction, bucket.fraction]
+      .some(value => value != null && value !== fraction)) return false;
+    if (fraction > 0 && (group.isExhausted || group.is_exhausted || bucket.isExhausted || bucket.is_exhausted)) return false;
+    const reset = bucket.resetTime ?? bucket.reset_time;
+    if (bucket.reset_time != null && bucket.reset_time !== reset) return false;
+    const present = reset != null && reset !== '';
+    if ([bucket.hasResetTime, bucket.has_reset_time].some(flag => flag != null && flag !== present)) return false;
+    const stamps = [bucket.resetAtMs, bucket.reset_at_ms].filter(value => value != null);
+    if (!present) return !stamps.length;
+
+    if (typeof reset !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(reset)) return false;
+    const day = reset.slice(0, 10);
+    const ts = Date.parse(reset);
+    return Number.isFinite(ts) && ts > 0 && new Date(day).toISOString().startsWith(day)
+      && stamps.every(value => value === ts);
+  }
+
   function buildModelQuotaSnapshot(input = {}) {
     const nowMs = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now();
-    const userStatusRoot = input.userStatusRes?.userStatus || input.userStatusRes || null;
+    const userStatusRoot = input.userStatusRes?.userStatus || input.userStatusRes?.user_status || input.userStatusRes || null;
+    const cascadeCfgData = userStatusRoot?.cascadeModelConfigData || userStatusRoot?.cascade_model_config_data || null;
+    const rawClientConfigs = cascadeCfgData?.clientModelConfigs || cascadeCfgData?.client_model_configs;
     const rawConfigs = (Array.isArray(input.cascadeModelConfigs) && input.cascadeModelConfigs.length > 0)
       ? input.cascadeModelConfigs
-      : (Array.isArray(userStatusRoot?.cascadeModelConfigData?.clientModelConfigs)
-        ? userStatusRoot.cascadeModelConfigData.clientModelConfigs
-        : []);
+      : (Array.isArray(rawClientConfigs) ? rawClientConfigs : []);
     const planStatus = input.planStatus || (userStatusRoot ? parseUserPlanStatus(input.userStatusRes) : null);
 
     const quotaSummaryRoot = input.quotaSummaryRes?.response || input.quotaSummaryRes || null;
     const rawGroups = Array.isArray(quotaSummaryRoot?.groups) ? quotaSummaryRoot.groups : [];
 
     const fetchMeta = input.fetchMeta && typeof input.fetchMeta === 'object' ? input.fetchMeta : {};
-    const fetchedAtMs = Number.isFinite(Number(fetchMeta.fetchedAtMs)) ? Number(fetchMeta.fetchedAtMs) : null;
-    const nextRefreshAtMs = Number.isFinite(Number(fetchMeta.nextRefreshAtMs)) ? Number(fetchMeta.nextRefreshAtMs) : null;
-    const staleThresholdMs = Number.isFinite(Number(fetchMeta.staleThresholdMs)) ? Number(fetchMeta.staleThresholdMs) : 180000;
+    const toPositiveFiniteOrNull = (val) => {
+      if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+      const n = Number(val);
+      return (Number.isFinite(n) && n > 0) ? n : null;
+    };
+    const fetchedAtMs = toPositiveFiniteOrNull(fetchMeta.fetchedAtMs);
+    const nextRefreshAtMs = toPositiveFiniteOrNull(fetchMeta.nextRefreshAtMs);
+    const staleThresholdMs = toPositiveFiniteOrNull(fetchMeta.staleThresholdMs) ?? 180000;
     const lastError = fetchMeta.error ? String(fetchMeta.error) : null;
     const errorKind = fetchMeta.errorKind || (lastError ? 'network' : null);
 
-    // 1. 解析 RetrieveUserQuotaSummary 中的权威共享池组
+    const disabledMirrors = new WeakSet();
     const parsedGroups = rawGroups.map((g, idx) => {
       const desc = typeof g.description === 'string' ? g.description.trim() : '';
-      const explicitModelNames = Array.isArray(g.modelIds) && g.modelIds.length
-        ? g.modelIds.map(String)
+      const rawGroupModelIds = Array.isArray(g.modelIds) ? g.modelIds : (Array.isArray(g.model_ids) ? g.model_ids : []);
+      const explicitModelNames = rawGroupModelIds.length
+        ? rawGroupModelIds.map(String)
         : extractModelsFromGroupDescription(desc);
       const bucketList = Array.isArray(g.buckets) ? g.buckets : [];
       const buckets = bucketList.map((b, bIdx) => {
         const parsedFrac = parseQuotaFraction(b, { unavailable: Boolean(b && b.disabled), schemaKind: 'quota_summary_bucket' });
         const resetMeta = formatQuotaResetMeta(b.resetTime || b.reset_time || null, nowMs);
-        const wMeta = inferGroupBucketLabel(b.window || '', b.bucketId || b.id || `bucket-${bIdx}`);
-        return {
-          bucketId: b.bucketId || b.id || `bucket-${bIdx}`,
+        const bid = b.bucketId || b.bucket_id || b.id || `bucket-${bIdx}`;
+        const wMeta = inferGroupBucketLabel(b.window || '', bid);
+
+        const rawFraction = b.remainingFraction ?? b.remaining_fraction ?? b.fraction;
+        const window = String(b.window || bid).trim().toLowerCase().replace(/[_ -]+/g, '-');
+        const knownWindow = wMeta.key === 'weekly'
+          ? /(?:^|-)(?:weekly|week|7-?d(?:ays?)?)$/.test(window)
+          : wMeta.key === '5h' && /(?:^|-)(?:5-?h(?:ours?)?|five-hours?)$/.test(window);
+        const disabled = g.disabled || g.noPermission || g.no_permission || b.disabled || b.noPermission || b.no_permission;
+        const trusted = !disabled && knownWindow && consistentQuotaBucket(g, b, rawFraction);
+        const bucket = {
+          bucketId: bid,
           windowKey: wMeta.key,
           windowShort: wMeta.short,
           windowLabel: wMeta.label,
+          ...(b.usedAmount > 0 || b.consumedTokens > 0 || (b.limit > 0 && b.remaining != null) ? { hasPersonalUsage: true } : {}),
           remainingFraction: parsedFrac.fraction,
           percentText: formatQuotaPercentText(parsedFrac.fraction),
           isExhausted: parsedFrac.isExhausted,
           fractionSource: parsedFrac.source,
+          ...(trusted ? {} : { unavailableForAccounting: true }),
           hasResetTime: resetMeta.hasResetTime,
+          resetTime: resetMeta.resetTimeIso,
           resetTimeIso: resetMeta.resetTimeIso,
           resetAtMs: resetMeta.resetAtMs,
           resetTimeText: resetMeta.resetTimeText,
           countdownText: resetMeta.countdownText,
           isResetPassed: resetMeta.isResetPassed
         };
+        if (disabled === true) disabledMirrors.add(bucket);
+        return bucket;
       });
 
-      const title = String(g.displayName || g.name || g.groupId || `配额组 ${idx + 1}`).trim();
+      const groupIdVal = g.groupId || g.group_id || `group-${idx}`;
+      const title = String(g.displayName || g.display_name || g.name || groupIdVal || `配额组 ${idx + 1}`).trim();
       let sharedKey = null;
-      const joinedHints = [g.groupId, title, desc, ...explicitModelNames].filter(Boolean).join(' ').toLowerCase();
-      if (joinedHints.includes('3p') || joinedHints.includes('claude') || joinedHints.includes('gpt-oss')) {
+      const titleLower = title.toLowerCase();
+      const bucketHints = buckets.map(b => `${b.bucketId || ''} ${b.windowLabel || ''}`).join(' ').toLowerCase();
+      const joinedHints = [groupIdVal, title, desc, bucketHints, ...explicitModelNames].filter(Boolean).join(' ').toLowerCase();
+      const isDedicatedArgonTitle = (titleLower.includes('argon') || bucketHints.includes('argon'))
+        && !titleLower.includes('hydrogen')
+        && !titleLower.includes('neon')
+        && !titleLower.includes('helium')
+        && !titleLower.includes('flash')
+        && !explicitModelNames.some(n => /hydrogen|neon|helium|flash/i.test(n));
+      const isDedicatedCarbonTitle = (titleLower.includes('carbon') || bucketHints.includes('carbon'))
+        && !titleLower.includes('hydrogen')
+        && !titleLower.includes('neon')
+        && !titleLower.includes('helium')
+        && !titleLower.includes('flash')
+        && !explicitModelNames.some(n => /hydrogen|neon|helium|flash/i.test(n));
+      const isDedicatedHeliumTitle = (titleLower.includes('helium') || bucketHints.includes('helium'))
+        && !titleLower.includes('hydrogen')
+        && !titleLower.includes('neon')
+        && !titleLower.includes('flash')
+        && !titleLower.includes('argon')
+        && !titleLower.includes('carbon')
+        && !titleLower.includes('claude')
+        && !titleLower.includes('gpt')
+        && !titleLower.includes('3p')
+        && !explicitModelNames.some(n => /hydrogen|neon|flash|argon|carbon|claude|gpt|3p/i.test(n));
+      if (isDedicatedArgonTitle) {
+        sharedKey = 'shared_gemini_argon';
+      } else if (isDedicatedCarbonTitle) {
+        sharedKey = 'shared_gemini_carbon';
+      } else if (isDedicatedHeliumTitle) {
+        sharedKey = 'shared_gemini_helium';
+      } else if (joinedHints.includes('3p') || joinedHints.includes('claude') || joinedHints.includes('gpt-oss') || joinedHints.includes('gpt')) {
         sharedKey = 'shared_3p_pool';
-      } else if (joinedHints.includes('hydrogen') || joinedHints.includes('neon') || joinedHints.includes('flash')) {
+      } else if (joinedHints.includes('hydrogen') || joinedHints.includes('neon') || joinedHints.includes('helium') || joinedHints.includes('flash') || titleLower.includes('gemini') || bucketHints.includes('gemini')) {
         sharedKey = 'shared_gemini_main';
       } else if (joinedHints.includes('argon')) {
         sharedKey = 'shared_gemini_argon';
       } else if (joinedHints.includes('carbon')) {
         sharedKey = 'shared_gemini_carbon';
       } else {
-        sharedKey = `group_${g.groupId || normalizeModelLookupName(title) || idx}`;
+        sharedKey = `group_${groupIdVal || normalizeModelLookupName(title) || idx}`;
       }
 
       return {
-        groupId: g.groupId || `group-${idx}`,
+        groupId: groupIdVal,
         sharedKey,
+        unavailableForAccounting: !!(g.disabled || g.noPermission || g.no_permission || g.isExhausted || g.is_exhausted),
         title,
         description: desc,
         explicitModelNames,
@@ -7077,22 +9382,44 @@
       };
     });
 
-    // 2. 将 clientModelConfigs 按产品折叠多挡位（如 Low/Medium/High/XHigh）
+    const uniqueWindows = new Map();
+    for (const group of parsedGroups) {
+      for (const bucket of group.buckets) {
+
+        if (input.ignoreDisabledQuotaMirrors === true && disabledMirrors.has(bucket)) continue;
+        const key = group.sharedKey + '/' + bucket.windowKey;
+        const prior = uniqueWindows.get(key);
+        if (prior) {
+          prior.unavailableForAccounting = true;
+          bucket.unavailableForAccounting = true;
+        } else uniqueWindows.set(key, bucket);
+      }
+    }
+
     const productMap = new Map();
     const fallbackGroupNames = {
       shared_gemini_main: 'Gemini 4 Neon / Hydrogen / Gemini 3.8 Flash',
+      shared_gemini_helium: 'Gemini Helium',
       shared_3p_pool: 'Claude Opus/Sonnet 5.5 / GPT-OSS 120B (第三方共享池)',
       shared_gemini_argon: 'Gemini 4 Argon / Orchestrator',
       shared_gemini_carbon: 'Gemini 4 Carbon'
     };
     const CORE_SHARED_POOLS = new Set(Object.keys(fallbackGroupNames));
+    const CORE_SHARED_POOL_ORDER = Object.freeze({
+      shared_gemini_main: 0,
+      shared_gemini_helium: 1,
+      shared_3p_pool: 2,
+      shared_gemini_argon: 3,
+      shared_gemini_carbon: 4
+    });
+    const hasDedicatedHeliumGroup = parsedGroups.some(pg => pg.sharedKey === 'shared_gemini_helium');
 
     for (const cfg of rawConfigs) {
       if (!cfg || typeof cfg !== 'object') continue;
-      if (cfg.isHistorical === true) continue;
-      if (cfg.isInternal === true) continue;
-      const rawMId = String(cfg.modelId || cfg.model || '').trim().toLowerCase();
-      const rawMAlias = String(cfg.modelOrAlias?.model || '').trim().toLowerCase();
+      if (cfg.isHistorical === true || cfg.is_historical === true) continue;
+      if (cfg.isInternal === true || cfg.is_internal === true) continue;
+      const rawMId = String(cfg.modelId || cfg.model_id || cfg.model || '').trim().toLowerCase();
+      const rawMAlias = String(cfg.modelOrAlias?.model || cfg.model_or_alias?.model || '').trim().toLowerCase();
       if ((rawMId.startsWith('chat_') && /^chat_\d+$/.test(rawMId)) || (rawMAlias.startsWith('chat_') && /^chat_\d+$/.test(rawMAlias))) continue;
       if (rawMId.startsWith('tab_') || rawMAlias.startsWith('tab_')) continue;
       const isLegacyRetiredCfg = /^gemini-2\.5-/i.test(rawMId)
@@ -7101,22 +9428,24 @@
       if (isLegacyRetiredCfg) continue;
       const gInfo = groupModelProduct(cfg);
       const avail = classifyModelQuotaAvailability(cfg, planStatus);
-      const qi = cfg.quotaInfo || {};
+      const qi = cfg.quotaInfo || cfg.quota_info || {};
       const parsedFrac = parseQuotaFraction(qi, { unavailable: avail.noPermission, schemaKind: 'codeium_quota_info' });
-      const resetMeta = formatQuotaResetMeta(qi.resetTime || null, nowMs);
+      const resetMeta = formatQuotaResetMeta(qi.resetTime || qi.reset_time || null, nowMs);
       const poolKey = getModelPoolKey(cfg);
-      const defaultSharedKey = getSharedQuotaGroupKey(cfg);
+      const effectiveDefaultSharedKey = resolveEffectiveSharedQuotaGroupKey(cfg, {
+        hasDedicatedHeliumPool: hasDedicatedHeliumGroup
+      });
 
-      // 查找匹配的 quotaSummary group
-      const cfgNorm = normalizeModelLookupName(gInfo.productLabel || cfg.label || cfg.modelId);
-      const matchedSummaryGroup = parsedGroups.find(pg => {
-        if (pg.normalizedExplicitNames.some(en => en && (cfgNorm === en || cfgNorm.includes(en) || en.includes(cfgNorm)))) {
-          return true;
-        }
-        return pg.sharedKey === defaultSharedKey;
-      }) || null;
+      const cfgNorm = normalizeModelLookupName(gInfo.productLabel || cfg.label || cfg.modelId || cfg.model_id);
+      const matchedSummaryGroup = (poolKey === 'gemini-helium' && hasDedicatedHeliumGroup)
+        ? (parsedGroups.find(pg => pg.sharedKey === 'shared_gemini_helium') || null)
+        : (
+          parsedGroups.find(pg => pg.normalizedExplicitNames.some(en => en && (cfgNorm === en || cfgNorm.includes(en) || en.includes(cfgNorm))))
+          || parsedGroups.find(pg => pg.sharedKey === effectiveDefaultSharedKey)
+          || null
+        );
 
-      const resolvedSharedKey = matchedSummaryGroup ? matchedSummaryGroup.sharedKey : defaultSharedKey;
+      const resolvedSharedKey = matchedSummaryGroup ? matchedSummaryGroup.sharedKey : effectiveDefaultSharedKey;
       const allowDynamicCfg = !isLegacyRetiredCfg && resolvedSharedKey !== 'unknown' && (parsedFrac.hasValue || resetMeta.hasResetTime);
       if (!CORE_SHARED_POOLS.has(resolvedSharedKey) && !matchedSummaryGroup && !allowDynamicCfg) continue;
 
@@ -7140,7 +9469,9 @@
           unavailabilityReason: null,
           noticeTitle: null,
           noticeText: null,
+          decorativeBadgeTag: null,
           hasResetTime: false,
+          resetTime: null,
           resetTimeIso: null,
           resetAtMs: null,
           resetTimeText: null,
@@ -7151,13 +9482,12 @@
       }
 
       if (gInfo.effort && !prod.efforts.includes(gInfo.effort)) prod.efforts.push(gInfo.effort);
-      const mId = String(cfg.modelId || cfg.model || '').trim();
-      const aliasId = String(cfg.modelOrAlias?.model || '').trim();
+      const mId = String(cfg.modelId || cfg.model_id || cfg.model || '').trim();
+      const aliasId = String(cfg.modelOrAlias?.model || cfg.model_or_alias?.model || '').trim();
       if (mId && !prod.modelIds.includes(mId)) prod.modelIds.push(mId);
       if (aliasId && !prod.aliases.includes(aliasId)) prod.aliases.push(aliasId);
       prod.rawConfigs.push(cfg);
 
-      // 产品级权限状态：如果任意非推荐挡位没权限且全组都无可用挡位才算无权限；若新增可用挡位则解锁
       if (!avail.noPermission) {
         prod._hasAvailableMember = true;
       } else if (!prod.unavailabilityReason && avail.reason) {
@@ -7167,8 +9497,10 @@
         prod.noticeTitle = avail.noticeTitle;
         prod.noticeText = avail.noticeText;
       }
+      if (avail.decorativeBadgeTag && !prod.decorativeBadgeTag) {
+        prod.decorativeBadgeTag = avail.decorativeBadgeTag;
+      }
 
-      // 合并 config.quotaInfo
       if (parsedFrac.hasValue) {
         if (prod.remainingFraction === null || parsedFrac.fraction < prod.remainingFraction) {
           prod.remainingFraction = parsedFrac.fraction;
@@ -7191,14 +9523,12 @@
       prod.noPermission = !prod._hasAvailableMember;
       delete prod._hasAvailableMember;
       if (prod.noPermission) {
-        // 无权限模型不将其缺失的 quota 标为耗尽
         prod.remainingFraction = null;
         prod.isExhausted = false;
       }
       prod.percentText = prod.noPermission ? '无权限' : formatQuotaPercentText(prod.remainingFraction);
     }
 
-    // 3. 构建最终共享池卡片列表
     const poolMap = new Map();
     const ensurePool = (sKey, titleHint, summaryGroup = null) => {
       let pool = poolMap.get(sKey);
@@ -7219,6 +9549,7 @@
           noPermission: false,
           unavailabilityReason: null,
           hasResetTime: false,
+          resetTime: null,
           resetTimeIso: null,
           resetAtMs: null,
           resetTimeText: null,
@@ -7232,7 +9563,13 @@
 
     for (const pg of parsedGroups) {
       if (CORE_SHARED_POOLS.has(pg.sharedKey) || (Array.isArray(pg.buckets) && pg.buckets.length > 0)) {
-        ensurePool(pg.sharedKey, pg.title, pg);
+        const prior = poolMap.get(pg.sharedKey);
+        const pool = ensurePool(pg.sharedKey, pg.title, pg);
+
+        if (input.includeAllQuotaWindows === true) {
+          if (pg.unavailableForAccounting) pool.unavailableForAccounting = true;
+          if (prior) for (const bucket of pg.buckets) pool.buckets.push({ ...bucket });
+        }
       }
     }
 
@@ -7252,13 +9589,13 @@
         unavailabilityReason: prod.unavailabilityReason,
         noticeTitle: prod.noticeTitle,
         noticeText: prod.noticeText,
+        decorativeBadgeTag: prod.decorativeBadgeTag || null,
         remainingFraction: prod.remainingFraction,
         percentText: prod.percentText,
         isExhausted: prod.isExhausted
       });
     }
 
-    // 若 summary group 有 explicitModelNames 但还没对应 config 落入，补充可读模型名占位以便展示
     for (const pg of parsedGroups) {
       const pool = poolMap.get(pg.sharedKey);
       if (pool && pool.models.length === 0 && pg.explicitModelNames.length > 0) {
@@ -7282,7 +9619,15 @@
       }
     }
 
-    // 为无 buckets 的 pool 从组内可用模型 config.quotaInfo 合成主窗口；并为有 buckets 的计算主限制
+    const entPlanMeta = classifyEnterpriseOrTeamPlan(planStatus, quotaSummaryRoot);
+    const availPromptNum = Number(planStatus?.promptCredits?.available);
+    const monthlyPromptNum = Number(planStatus?.promptCredits?.monthly);
+    const hasEnterpriseCreditRatio = entPlanMeta.isEnterpriseOrTeam
+      && Number.isFinite(availPromptNum)
+      && availPromptNum >= 0
+      && Number.isFinite(monthlyPromptNum)
+      && monthlyPromptNum > 0;
+
     for (const pool of poolMap.values()) {
       const allNoPerm = pool.models.length > 0 && pool.models.every(m => m.noPermission);
       if (allNoPerm) {
@@ -7295,7 +9640,6 @@
       }
 
       if (pool.buckets.length === 0) {
-        // 仅由 clientModelConfigs 合成主导窗口
         const validFracs = [];
         let earliestReset = null;
         for (const prod of productMap.values()) {
@@ -7306,27 +9650,113 @@
           }
         }
         if (validFracs.length > 0 || earliestReset) {
-          const minFrac = validFracs.length > 0 ? Math.min(...validFracs) : null;
+          let minFrac = null;
+          for (let i = 0; i < validFracs.length; i++) {
+            if (minFrac === null || validFracs[i] < minFrac) minFrac = validFracs[i];
+          }
+          const isDedicatedWeeklyFallback = pool.poolKey === 'shared_gemini_argon' || pool.poolKey === 'shared_gemini_carbon';
           pool.buckets.push({
             bucketId: 'config-primary',
-            windowKey: pool.poolKey === 'shared_gemini_argon' ? 'weekly' : 'quota',
-            windowShort: pool.poolKey === 'shared_gemini_argon' ? '7d' : '',
-            windowLabel: pool.poolKey === 'shared_gemini_argon' ? '每周限额' : '当前主限额',
+            windowKey: isDedicatedWeeklyFallback ? 'weekly' : 'quota',
+            windowShort: isDedicatedWeeklyFallback ? '7d' : '',
+            windowLabel: isDedicatedWeeklyFallback ? '每周限额' : '额度（来源不完整）',
+            isIncompleteSource: !isDedicatedWeeklyFallback,
             remainingFraction: minFrac,
             percentText: formatQuotaPercentText(minFrac),
             isExhausted: minFrac === 0,
             fractionSource: validFracs.length > 0 ? 'client_config' : 'missing',
             hasResetTime: Boolean(earliestReset?.hasResetTime),
+            resetTime: earliestReset?.resetTimeIso || null,
             resetTimeIso: earliestReset?.resetTimeIso || null,
             resetAtMs: earliestReset?.resetAtMs || null,
             resetTimeText: earliestReset?.resetTimeText || null,
             countdownText: earliestReset?.countdownText || null,
             isResetPassed: Boolean(earliestReset?.isResetPassed)
           });
+        } else if (entPlanMeta.isEnterpriseOrTeam && pool.models.length > 0) {
+          if (hasEnterpriseCreditRatio && pool.poolKey === 'shared_gemini_main') {
+            const creditFrac = Math.max(0, Math.min(1, availPromptNum / monthlyPromptNum));
+            pool.isEnterpriseCredits = true;
+            pool.buckets.push({
+              bucketId: 'enterprise-credits',
+              windowKey: 'weekly',
+              windowShort: '7d',
+              windowLabel: '组织积分池限额',
+              isIncompleteSource: false,
+              isEnterpriseCredits: true,
+              remainingAmount: availPromptNum,
+              totalAmount: monthlyPromptNum,
+              remainingFraction: creditFrac,
+              percentText: formatQuotaPercentText(creditFrac),
+              isExhausted: creditFrac === 0,
+              fractionSource: 'enterprise_credits',
+              hasResetTime: false,
+              resetTime: null,
+              resetTimeIso: null,
+              resetAtMs: null,
+              resetTimeText: null,
+              countdownText: null,
+              isResetPassed: false
+            });
+          } else {
+            const isPaygPool = entPlanMeta.isPayg || pool.poolKey === 'shared_3p_pool' && (entPlanMeta.kind === 'team_standard' || entPlanMeta.kind === 'team_premium');
+            const qModel = isPaygPool ? 'payg_usage' : 'enterprise_shared';
+            pool.isEnterpriseShared = true;
+            pool.quotaModel = qModel;
+            pool.buckets.push({
+              bucketId: isPaygPool ? 'enterprise-payg' : 'enterprise-shared',
+              windowKey: isPaygPool ? 'payg' : 'shared',
+              windowShort: isPaygPool ? 'PAYG' : 'TEAM',
+              windowLabel: isPaygPool ? '按量计费（API 费率）' : '企业席位共享配额池',
+              isIncompleteSource: false,
+              isEnterpriseShared: true,
+              quotaModel: qModel,
+              remainingFraction: null,
+              percentText: isPaygPool ? 'PAYG' : '共享池',
+              isExhausted: false,
+              fractionSource: isPaygPool ? 'enterprise_payg' : 'enterprise_shared',
+              hasResetTime: false,
+              resetTime: null,
+              resetTimeIso: null,
+              resetAtMs: null,
+              resetTimeText: null,
+              countdownText: null,
+              isResetPassed: false
+            });
+          }
+        }
+      } else if (
+        entPlanMeta.isEnterpriseOrTeam
+        && pool.buckets.every(b => b.remainingFraction === null || b.remainingFraction === undefined)
+      ) {
+        const isPaygPool = entPlanMeta.isPayg || (pool.poolKey === 'shared_3p_pool' && (entPlanMeta.kind === 'team_standard' || entPlanMeta.kind === 'team_premium'));
+        const qModel = isPaygPool ? 'payg_usage' : 'enterprise_shared';
+        pool.isEnterpriseShared = true;
+        pool.quotaModel = qModel;
+        for (const b of pool.buckets) {
+          b.isEnterpriseShared = true;
+          b.quotaModel = qModel;
+          if (!b.windowShort) b.windowShort = isPaygPool ? 'PAYG' : 'TEAM';
+          b.percentText = isPaygPool ? 'PAYG' : '共享池';
         }
       }
 
-      // 从 buckets 中统一选出主窗口（更紧缩优先 + 5h/7d 确定性平局规则）
+      const normalizedPool = normalizeEnterprisePool(pool, entPlanMeta.isEnterpriseOrTeam, nowMs);
+      if (normalizedPool !== pool) {
+        Object.assign(pool, normalizedPool);
+        const shouldBePaygPool = Boolean(
+          entPlanMeta.isPayg
+          || (pool.poolKey === 'shared_3p_pool' && (entPlanMeta.kind === 'team_standard' || entPlanMeta.kind === 'team_premium'))
+        );
+        if (pool.isEnterpriseShared && shouldBePaygPool) {
+          const paygBucket = createEnterpriseSharedBucket('payg_usage');
+          pool.quotaModel = 'payg_usage';
+          pool.buckets = [paygBucket];
+          pool.primaryBucket = paygBucket;
+          pool.percentText = 'PAYG';
+          pool.statusLabel = '按量计费';
+        }
+      }
       const { primaryBucket: pb, selectionReason } = selectPrimaryQuotaBucket(pool.buckets);
       pool.selectionReason = selectionReason;
       if (pb && pb.remainingFraction !== null && pb.remainingFraction !== undefined) {
@@ -7335,6 +9765,7 @@
         pool.percentText = pb.percentText;
         pool.isExhausted = pb.isExhausted;
         pool.hasResetTime = pb.hasResetTime;
+        pool.resetTime = pb.resetTimeIso || pb.resetTime || null;
         pool.resetTimeIso = pb.resetTimeIso;
         pool.resetAtMs = pb.resetAtMs;
         pool.resetTimeText = pb.resetTimeText;
@@ -7350,9 +9781,25 @@
           pool.status = 'available';
           pool.statusLabel = '正常可用';
         }
+      } else if (pb && (pb.isEnterpriseShared || pool.isEnterpriseShared)) {
+        const isPaygMode = (pb.quotaModel || pool.quotaModel) === 'payg_usage';
+        pool.primaryBucket = pb;
+        pool.isEnterpriseShared = true;
+        pool.quotaModel = pb.quotaModel || pool.quotaModel || 'enterprise_shared';
+        pool.hasResetTime = false;
+        pool.resetTime = null;
+        pool.resetTimeIso = null;
+        pool.resetAtMs = null;
+        pool.resetTimeText = null;
+        pool.countdownText = null;
+        pool.isResetPassed = false;
+        pool.status = 'available';
+        pool.statusLabel = isPaygMode ? '按量计费' : '企业共享池';
+        pool.percentText = isPaygMode ? 'PAYG' : '共享池';
       } else if (pb) {
         pool.primaryBucket = pb;
         pool.hasResetTime = pb.hasResetTime;
+        pool.resetTime = pb.resetTimeIso || pb.resetTime || null;
         pool.resetTimeIso = pb.resetTimeIso;
         pool.resetAtMs = pb.resetAtMs;
         pool.resetTimeText = pb.resetTimeText;
@@ -7363,7 +9810,6 @@
         pool.percentText = '未知';
       }
 
-      // 优化池标题：若池内模型名比 group description 更清晰则补充
       if (!summaryTitleLooksDescriptive(pool.title) && pool.models.length > 0) {
         pool.title = pool.models.map(m => m.productLabel).slice(0, 3).join(' / ');
       }
@@ -7373,9 +9819,19 @@
       return typeof titleStr === 'string' && titleStr.trim().length > 0 && !titleStr.startsWith('group_') && !titleStr.startsWith('shared_');
     }
 
-    const pools = Array.from(poolMap.values());
+    const pools = Array.from(poolMap.values())
+      .map((pool, origIdx) => ({ pool, origIdx }))
+      .sort((a, b) => {
+        const ra = Object.prototype.hasOwnProperty.call(CORE_SHARED_POOL_ORDER, a.pool.poolKey)
+          ? CORE_SHARED_POOL_ORDER[a.pool.poolKey]
+          : (1000 + a.origIdx);
+        const rb = Object.prototype.hasOwnProperty.call(CORE_SHARED_POOL_ORDER, b.pool.poolKey)
+          ? CORE_SHARED_POOL_ORDER[b.pool.poolKey]
+          : (1000 + b.origIdx);
+        return ra !== rb ? ra - rb : a.origIdx - b.origIdx;
+      })
+      .map(entry => entry.pool);
 
-    // 4. 匹配当前会话模型与浏览查看池（浏览不修改 currentModel）
     const findMatchedForTarget = (targetInput) => {
       if (!targetInput || targetInput.isUnknownModel) return { pool: null, model: null };
       const targetCandidates = typeof targetInput === 'object'
@@ -7390,7 +9846,6 @@
       const targetStripped = targetLowers.map(v => v.replace(/^model_/, ''));
       const targetNorms = [...new Set(targetCandidates.map(normalizeModelLookupName).filter(Boolean))];
 
-      // 1. 最高优先级：精确 modelId / aliases（避免跨池名称模糊匹配抢占 M667/M668/M537 等独立实体）
       for (const pool of pools) {
         for (const m of pool.models) {
           const allIds = [...m.modelIds, ...m.aliases].map(x => x.toLowerCase());
@@ -7399,7 +9854,6 @@
           }
         }
       }
-      // 2. 次优先级：精确 productKey
       if (targetProductKey) {
         for (const pool of pools) {
           for (const m of pool.models) {
@@ -7409,7 +9863,6 @@
           }
         }
       }
-      // 3. 展示名与归一化产品名匹配
       for (const pool of pools) {
         for (const m of pool.models) {
           if (m.productLabel && targetLowers.includes(m.productLabel.toLowerCase())) {
@@ -7421,7 +9874,9 @@
           }
         }
       }
-      const fallbackGroup = getSharedQuotaGroupKey(targetInput);
+      const fallbackGroup = resolveEffectiveSharedQuotaGroupKey(targetInput, {
+        hasDedicatedHeliumPool: pools.some(p => p.poolKey === 'shared_gemini_helium')
+      });
       const byGroup = pools.find(p => p.poolKey === fallbackGroup);
       if (byGroup) {
         return { pool: byGroup, model: byGroup.models[0] || null };
@@ -7434,17 +9889,46 @@
       ? (pools.find(p => p.poolKey === input.browsePoolKey) || currentMatch.pool || pools[0] || null)
       : (currentMatch.pool || pools[0] || null);
 
-    // 5. 数据新鲜度与刷新状态机
-    const hasAnyPoolData = pools.length > 0 && pools.some(p => p.remainingFraction !== null || p.noPermission);
+    const hasAnyPoolData = pools.length > 0 && pools.some(p => p.remainingFraction !== null || p.noPermission || p.isEnterpriseShared);
     const anyResetPassed = pools.some(p => p.isResetPassed && p.remainingFraction === 0);
     const ageMs = fetchedAtMs !== null ? Math.max(0, nowMs - fetchedAtMs) : null;
     const isAgeExpired = ageMs !== null && ageMs > staleThresholdMs;
+    const isPoolIncompleteSource = (p) => Boolean(p && !p.noPermission && !p.isEnterpriseShared && !p.isEnterpriseCredits && (
+      p.sourceType === 'model_configs_only'
+      || (Array.isArray(p.buckets) && p.buckets.length > 0 && p.buckets.every(b =>
+        String(b?.windowKey || '').toLowerCase() === 'quota'
+        || b?.fractionSource === 'client_config'
+        || Boolean(b?.isIncompleteSource)
+      ))
+    ));
+    const activeDataPools = pools.filter(p => p && !p.noPermission && (p.remainingFraction !== null || p.isEnterpriseShared || (Array.isArray(p.buckets) && p.buckets.length > 0)));
+    const geminiMainPool = activeDataPools.find(p => p.poolKey === 'shared_gemini_main') || null;
+    const allActiveEnterpriseShared = activeDataPools.length > 0 && activeDataPools.every(p => p.isEnterpriseShared || p.isEnterpriseCredits);
+    const hasIncompleteQuotaPool = hasAnyPoolData && !allActiveEnterpriseShared && (
+      Boolean(fetchMeta.summaryMissing)
+      || (geminiMainPool ? isPoolIncompleteSource(geminiMainPool) : (activeDataPools.length > 0 && activeDataPools.every(isPoolIncompleteSource)))
+    );
+    const reqPoolKey = typeof fetchMeta.requiredPoolKey === 'string' ? fetchMeta.requiredPoolKey.trim() : '';
+    const reqWindowKey = typeof fetchMeta.requiredWindowKey === 'string' ? fetchMeta.requiredWindowKey.trim().toLowerCase() : '';
+    const missingRequiredWindow = Boolean(reqPoolKey && reqWindowKey && (() => {
+      const tp = pools.find(p => p && p.poolKey === reqPoolKey && !p.noPermission);
+      if (!tp) return true;
+      if (tp.isEnterpriseShared) return false;
+      const bkts = Array.isArray(tp.buckets) ? tp.buckets.filter(Boolean) : [];
+      return !bkts.some(b =>
+        String(b?.windowShort || '').toLowerCase() === reqWindowKey
+        || String(b?.windowKey || '').toLowerCase() === reqWindowKey
+        || (reqWindowKey === '7d' && b?.windowKey === 'weekly')
+      );
+    })());
 
     let syncState = 'unknown';
     if (!hasAnyPoolData && lastError) {
       syncState = 'error';
     } else if (hasAnyPoolData && (lastError || isAgeExpired || anyResetPassed)) {
       syncState = 'stale';
+    } else if (hasAnyPoolData && (fetchedAtMs === null || hasIncompleteQuotaPool || missingRequiredWindow)) {
+      syncState = 'incomplete';
     } else if (hasAnyPoolData) {
       syncState = 'fresh';
     } else {
@@ -7463,7 +9947,6 @@
       }
     }
 
-    // 6. 顶栏与概览裁决（严禁仅凭网络错误显示耗尽；不只是颜色表达）
     let activeStatus = 'unknown';
     let activeStatusLabel = '未知';
     let badgeText = '未知';
@@ -7492,7 +9975,13 @@
         countdownText: p.countdownText,
         isResetPassed: p.isResetPassed
       };
-      if (p.remainingFraction === null) {
+      if (p.remainingFraction === null && p.isEnterpriseShared) {
+        const isPaygMode = p.quotaModel === 'payg_usage';
+        activeStatus = syncState === 'stale' ? 'stale' : 'available';
+        activeStatusLabel = syncState === 'stale' ? '数据过期' : (isPaygMode ? '按量计费' : '企业共享池');
+        badgeText = syncState === 'stale' ? '过期' : (isPaygMode ? 'PAYG' : '共享池');
+        badgeTag = syncState === 'stale' ? '过期' : (p.primaryBucket?.windowShort || '');
+      } else if (p.remainingFraction === null) {
         activeStatus = syncState === 'stale' ? 'stale' : 'unknown';
         activeStatusLabel = syncState === 'stale' ? '数据过期' : '未知';
         badgeText = syncState === 'stale' ? '过期' : '未知';
@@ -7512,7 +10001,6 @@
       activeStatusLabel = '数据过期';
       badgeText = '过期';
     } else if (hasAnyPoolData && !input.currentModel) {
-      // 未确定当前模型但已获取池数据：取所有可用池中最紧缩的一个或明确标注未识别当前模型
       activeStatus = 'unknown';
       activeStatusLabel = '未匹配当前模型';
       badgeText = '未知';
@@ -7529,6 +10017,7 @@
       defaultOverrideModelConfig,
       planStatus,
       pools,
+      hasDedicatedHeliumPool: hasDedicatedHeliumGroup,
       nowMs
     });
 
@@ -7597,9 +10086,6 @@
     return uniq;
   }
 
-  /**
-   * 规范化宿主下发的 clientModelSorts 结构
-   */
   function sanitizeClientModelSorts(rawSorts) {
     if (!Array.isArray(rawSorts)) return [];
     const out = [];
@@ -7619,9 +10105,6 @@
     return out;
   }
 
-  /**
-   * 判断配置项是否属于 Orchestrator 路由预设或角色配置
-   */
   function isOrchestratorConfig(cfg) {
     if (!cfg || typeof cfg !== 'object') return false;
     const label = String(cfg.label || cfg.modelDisplayName || '').trim();
@@ -7631,16 +10114,14 @@
     return false;
   }
 
-  /**
-   * 将宿主 clientModelConfigs 与 clientModelSorts 去重聚合为「模型 × 独立思考档位 + 单一 Orchestrator 入口」菜单模型
-   */
   function buildGroupedModelMenu(input = {}) {
     const rawConfigs = Array.isArray(input.cascadeModelConfigs) ? input.cascadeModelConfigs : [];
     const cleanSorts = sanitizeClientModelSorts(input.clientModelSorts);
     const planStatus = input.planStatus || null;
     const pools = Array.isArray(input.pools) ? input.pools : [];
+    const hasDedicatedHeliumPool = input.hasDedicatedHeliumPool === true
+      || hasDedicatedHeliumQuotaGroup(pools);
 
-    // 根据 clientModelSorts 建立宿主原始顺序权重映射（同一模型取最早出现的索引）
     const sortRankByIdOrLabel = new Map();
     let rankCounter = 0;
     for (const s of cleanSorts) {
@@ -7682,12 +10163,14 @@
       if (isOrchestratorConfig(cfg)) {
         const subMatch = label.match(/^orchestrator\s*[（(]([^()（）]+)[)）]/i);
         const targetName = subMatch ? subMatch[1].trim() : label;
-        const poolHit = pools.find(p => p.poolKey === getSharedQuotaGroupKey(cfg)) || null;
+        const effectivePoolKey = resolveEffectiveSharedQuotaGroupKey(cfg, { hasDedicatedHeliumPool });
+        const poolHit = pools.find(p => p.poolKey === effectivePoolKey) || null;
         const variantObj = {
           modelId,
           alias: rawAlias || null,
           label: label || modelId,
           targetLabel: targetName || label,
+          poolKey: effectivePoolKey,
           unavailable: avail.unavailable,
           unavailabilityReason: avail.reason || null,
           noticeText: avail.noticeText || null,
@@ -7718,13 +10201,14 @@
         sortRankByIdOrLabel.get(gInfo.productLabel.toLowerCase()) ?? Infinity
       );
 
+      const effectivePoolKey = resolveEffectiveSharedQuotaGroupKey(cfg, { hasDedicatedHeliumPool });
       let entry = baseProductMap.get(pKey);
       if (!entry) {
         entry = {
           productKey: pKey,
           productLabel: gInfo.productLabel,
           vendor: gInfo.vendor,
-          poolKey: getSharedQuotaGroupKey(cfg),
+          poolKey: effectivePoolKey,
           variants: [],
           _seqIdx: seqIdx++,
           _sortRank: sortRank
@@ -7792,7 +10276,6 @@
         };
       });
 
-    // 判断宿主是否支持独立 Planner / Executor 选择；默认只列出真实预设组合，不虚构支持独立调整档位
     const hasExplicitRoleSplit = (
       plannerItems.length > 0 && executorItems.length > 0
     ) || Boolean(input.orchestratorRolesSupported === true);
@@ -7824,14 +10307,12 @@
     if (normDesired) {
       const exact = avail.find(v => v.effort && v.effort.toLowerCase() === normDesired.toLowerCase());
       if (exact) return exact;
-      // 兼容 XHigh 与 Extra High 在跨系列间的平滑沿用
       if (normDesired === 'XHigh' || normDesired === 'Extra High') {
         const alt = avail.find(v => v.effort === 'Extra High' || v.effort === 'XHigh');
         if (alt) return alt;
       }
     }
 
-    // 未能精确沿用：按宿主推荐/默认规则选取目标模型可用档位
     const overrideId = String(defaultOverrideModelConfig?.modelOrAlias?.model || defaultOverrideModelConfig?.modelId || '').trim().toLowerCase();
     if (overrideId) {
       const byOverride = avail.find(v =>
@@ -7851,9 +10332,6 @@
     return avail[0];
   }
 
-  /**
-   * 依据宿主规则为目标基础模型解析最佳思考档位与真实变体，返回是否沿用/回退以及是否落入高耗能档位
-   */
   function resolveTargetModelAndEffort(groupedMenu, targetProductKey, desiredEffort = null, opts = {}) {
     if (!groupedMenu || typeof groupedMenu !== 'object') {
       return { ok: false, reason: 'missing_menu' };
@@ -7861,7 +10339,6 @@
     const baseModels = Array.isArray(groupedMenu.baseModels) ? groupedMenu.baseModels : [];
     const targetModel = baseModels.find(m => m.productKey === targetProductKey || m.productLabel === targetProductKey) || null;
     if (!targetModel) {
-      // 检查是否匹配 Orchestrator 预设
       const orchPresets = groupedMenu.orchestrator?.presets || [];
       const orchHit = orchPresets.find(p => p.modelId === targetProductKey || p.label === targetProductKey || p.targetLabel === targetProductKey);
       if (orchHit) {
@@ -7932,9 +10409,6 @@
     };
   }
 
-  /**
-   * 将简化选择器目标变体与宿主原生下拉行文本精确对齐，防止基础模型与 Orchestrator 混串
-   */
   function matchHostMenuOptionText(candidateText, targetVariant, targetProductLabel = '') {
     const cleanCand = String(candidateText || '').replace(/\s+/g, ' ').trim();
     if (!cleanCand || !targetVariant) return false;
@@ -7966,9 +10440,6 @@
     return false;
   }
 
-  /**
-   * 严格校验外部链接是否属于官方白名单（官方仓库或作者署名主页）
-   */
   function formatApproxTokensShort(n) {
     const num = Number(n);
     if (!Number.isFinite(num) || num < 0) return null;
@@ -7981,9 +10452,9 @@
   function inferQuotaWindowDurationMs(windowKey, bucketId = '') {
     const k = String(windowKey || bucketId || '').toLowerCase();
     if (!k) return null;
-    if (k === '5h' || k.includes('5hour') || k.includes('5_hour')) return 5 * 3600000;
+    if (k === '5h' || k.includes('5hour') || k.includes('5_hour') || k.includes('five_hour') || k.includes('five-hour') || k.includes('fivehour')) return 5 * 3600000;
     if (k === 'weekly' || k === '7d' || k.includes('week')) return 7 * 86400000;
-    if (k === 'daily' || k === '24h' || k.includes('day')) return 24 * 3600000;
+    if (k === 'daily' || k === '24h' || k === '1d' || k.includes('daily') || k.includes('24h') || k.includes('day')) return 24 * 3600000;
     return null;
   }
 
@@ -7994,9 +10465,6 @@
     4: { tier: 4, tierKey: 'overburn', colorGroup: 'red', colorDark: '#EF4444', colorLight: '#DC2626' }
   };
 
-  /**
-   * 评估单个限额窗口（5h / weekly）的消耗节奏与 20 格分段显示参数
-   */
   function evaluateQuotaPace(bucket, nowMs = Date.now(), options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     if (!bucket || typeof bucket !== 'object') {
@@ -8014,10 +10482,26 @@
 
     const windowKey = String(bucket.windowKey || '').trim().toLowerCase();
     const windowShort = String(bucket.windowShort || '').trim().toLowerCase();
+    const bucketId = String(bucket.bucketId || '').trim().toLowerCase();
+    const paceKey = windowKey || windowShort || bucketId;
     let windowDurationMs = null;
-    if (windowKey === '5h' || windowShort === '5h') {
+    if (
+      paceKey === '5h'
+      || paceKey.includes('5hour')
+      || paceKey.includes('5_hour')
+      || paceKey.includes('five_hour')
+      || paceKey.includes('five-hour')
+      || paceKey.includes('fivehour')
+      || windowShort === '5h'
+    ) {
       windowDurationMs = 5 * 3600 * 1000;
-    } else if (windowKey === 'weekly' || windowShort === '7d') {
+    } else if (
+      paceKey === 'weekly'
+      || paceKey === '7d'
+      || paceKey === '7day'
+      || paceKey.includes('week')
+      || windowShort === '7d'
+    ) {
       windowDurationMs = 7 * 24 * 3600 * 1000;
     }
     if (!windowDurationMs) {
@@ -8027,7 +10511,8 @@
     const curNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
     let resetAtMs = null;
     if (bucket.resetAtMs !== null && bucket.resetAtMs !== undefined && Number.isFinite(Number(bucket.resetAtMs))) {
-      resetAtMs = Number(bucket.resetAtMs);
+      const rawReset = Number(bucket.resetAtMs);
+      resetAtMs = (rawReset > 1e9 && rawReset < 1e11) ? (rawReset * 1000) : rawReset;
     } else if (typeof (bucket.resetTimeIso || bucket.resetTime || bucket.reset_time) === 'string') {
       const parsed = Date.parse(String(bucket.resetTimeIso || bucket.resetTime || bucket.reset_time));
       if (Number.isFinite(parsed)) resetAtMs = parsed;
@@ -8078,7 +10563,8 @@
     const elapsedFrac = 1 - timeRemaining;
     const usedFrac = 1 - quotaRemaining;
     let estRunoutMs = null;
-    if (!isExhausted && elapsedFrac >= 0.05 && usedFrac > 0 && quotaRemaining > 0) {
+    const hasEnoughObservation = elapsedFrac >= 0.05 || (usedFrac >= 0.15 && elapsedFrac >= 0.005);
+    if (!isExhausted && hasEnoughObservation && usedFrac > 0 && quotaRemaining > 0) {
       const projected = Math.round((quotaRemaining / usedFrac) * elapsedFrac * windowDurationMs);
       if (Number.isFinite(projected) && projected > 0 && projected < remainingTimeMs) {
         estRunoutMs = projected;
@@ -8121,7 +10607,12 @@
   };
 
   function computeBucketTokenEstimate(pool, bucket, options = {}) {
-    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    const rawNowMs = (options.nowMs !== null && options.nowMs !== undefined && typeof options.nowMs !== 'boolean' && !(typeof options.nowMs === 'string' && !options.nowMs.trim()))
+      ? Number(options.nowMs)
+      : NaN;
+    const nowMs = (Number.isFinite(rawNowMs) && rawNowMs > 0)
+      ? (rawNowMs < 1e11 ? Math.round(rawNowMs * 1000) : Math.round(rawNowMs))
+      : Date.now();
     const prev = options.calibrationEntry && typeof options.calibrationEntry === 'object'
       ? { ...options.calibrationEntry }
       : null;
@@ -8150,6 +10641,7 @@
         poolModelsUsed: [],
         tokenAccountingBasis: 'raw_input_cache_output',
         cycleInputTokens: 0,
+        cycleCacheWriteTokens: 0,
         cycleCacheTokens: 0,
         cycleOutputTokens: 0,
         sampleCount: Number(prev?.sampleCount) || 0,
@@ -8172,9 +10664,11 @@
             poolExactIds.add(clean.replace(/^model_/, ''));
           }
         }
-        // Orchestrator (Argon) 在新版服务端中划入 Gemini Models 共享池，仅用精确 modelIds/aliases 匹配，避免反吞 Gemini 4 Argon (M417) 独立池用量
-        const isCrossPoolArgon = m.productKey === 'product:google:orchestrator-argon' && pool.poolKey !== 'shared_gemini_argon';
-        if (!isCrossPoolArgon) {
+        const isCrossPoolDedicated = (
+          (m.productKey === 'product:google:orchestrator-argon' && pool.poolKey !== 'shared_gemini_argon')
+          || (m.productKey === 'product:google:orchestrator-carbon' && pool.poolKey !== 'shared_gemini_carbon')
+        );
+        if (!isCrossPoolDedicated) {
           for (const rawId of [...rawIds, m.productLabel]) {
             const pk = getModelPoolKey(rawId);
             if (pk && pk !== 'unknown') poolModelKeys.add(pk);
@@ -8183,9 +10677,23 @@
       }
     }
     const poolSharedKey = pool?.poolKey || null;
-    const windowMs = inferQuotaWindowDurationMs(bucket?.windowKey, bucket?.bucketId);
-    const maxCalAgeMs = QUOTA_CAL_TTL_MS[bucket?.windowKey] || QUOTA_CAL_TTL_MS.default;
-    const resetAtMs = (bucket?.hasResetTime && Number.isFinite(Number(bucket.resetAtMs))) ? Number(bucket.resetAtMs) : null;
+    const isEnterpriseSharedBucket = Boolean(bucket?.isEnterpriseShared || pool?.isEnterpriseShared);
+    const normCalWinKey = normalizeQuotaCalibrationWindowKey(bucket?.windowKey, bucket?.bucketId);
+    const rawWindowMs = inferQuotaWindowDurationMs(bucket?.windowKey, bucket?.bucketId);
+    const windowMs = (rawWindowMs === null && isEnterpriseSharedBucket) ? (7 * 86400000) : rawWindowMs;
+    const maxCalAgeMs = QUOTA_CAL_TTL_MS[normCalWinKey] || QUOTA_CAL_TTL_MS.default;
+    let resetAtMs = null;
+    if (bucket?.hasResetTime !== false) {
+      if (bucket?.resetAtMs !== null && bucket?.resetAtMs !== undefined && Number.isFinite(Number(bucket.resetAtMs))) {
+        const rawReset = Number(bucket.resetAtMs);
+        resetAtMs = (rawReset > 1e9 && rawReset < 1e11) ? (rawReset * 1000) : rawReset;
+      } else if (typeof (bucket?.resetTimeIso || bucket?.resetTime || bucket?.reset_time) === 'string') {
+        const parsed = Date.parse(String(bucket.resetTimeIso || bucket.resetTime || bucket.reset_time));
+        if (Number.isFinite(parsed) && parsed > 0) resetAtMs = parsed;
+      }
+    }
+    const RESET_JITTER_TOLERANCE_MS = 60000;
+    const isSameCycleReset = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= RESET_JITTER_TOLERANCE_MS;
     const prevResetMs = prev?.lastResetAtMs != null && Number.isFinite(Number(prev.lastResetAtMs))
       ? Number(prev.lastResetAtMs)
       : (prev?.lastResetTimeIso ? new Date(prev.lastResetTimeIso).getTime() : NaN);
@@ -8198,17 +10706,15 @@
       resetObservedAt = nowMs;
     }
 
-    // 仅在存在重置时间且处于当前合理窗口内时推算理论周期起点；注意它本身不能证明本地覆盖全周期
     let cycleStartMs = null;
     if (resetAtMs !== null && windowMs !== null && !bucket?.isResetPassed && (resetAtMs - nowMs) <= windowMs + 300000) {
       cycleStartMs = resetAtMs - windowMs;
     }
 
-    // 周期起点覆盖证明：要么本周期在本机监控期间发生过重置/满额基线观察，要么采集器明确给出了不晚于周期起点的历史记录时间
     const prevObservedFullSameCycle = Boolean(
       !isNewCycle &&
       prev?.observedCycleFromStart === true &&
-      (resetAtMs === null || prev?.fullStartCycleResetMs === resetAtMs)
+      (resetAtMs === null || isSameCycleReset(Number(prev?.fullStartCycleResetMs), resetAtMs))
     );
     const currentObservedFull = Boolean(
       cycleStartMs !== null &&
@@ -8232,30 +10738,55 @@
 
     let cycleTokensUsed = 0;
     let cycleInputTokens = 0;
+    let cycleCacheWriteTokens = 0;
     let cycleCacheTokens = 0;
     let cycleOutputTokens = 0;
     const poolModelsSet = new Set();
+    const normAccountScopeKey = accountScopeKey ? accountScopeKey.toLowerCase() : null;
     if (effectiveStartMs !== null) {
       for (const ev of events) {
         if (!ev || typeof ev !== 'object') continue;
-        if (ev.accountScopeKey && accountScopeKey && accountScopeKey !== 'anonymous' && String(ev.accountScopeKey).trim() !== accountScopeKey) {
+        if (ev.accountScopeKey && normAccountScopeKey && normAccountScopeKey !== 'anonymous' && String(ev.accountScopeKey).trim().toLowerCase() !== normAccountScopeKey) {
           continue;
         }
         const evExactId = String(ev.modelExactId || ev.modelId || '').trim().toLowerCase();
         const evExactStripped = evExactId.replace(/^model_/, '');
         const matchesExact = Boolean(evExactId && (poolExactIds.has(evExactId) || poolExactIds.has(evExactStripped)));
         const evShared = ev.sharedGroupKey || (ev.poolKey ? getSharedQuotaGroupKey(ev.poolKey) : null);
-        const matchesPool = matchesExact || (poolSharedKey && evShared === poolSharedKey) || (ev.poolKey && poolModelKeys.has(ev.poolKey));
+        const matchesPool = matchesExact || (poolSharedKey && (evShared === poolSharedKey || ev.poolKey === poolSharedKey)) || (ev.poolKey && poolModelKeys.has(ev.poolKey));
         if (!matchesPool) continue;
-        const ts = Number(ev.ts ?? ev.timestamp);
-        const inp = Math.max(0, Number(ev.inputTokens || 0));
-        const cache = Math.max(0, Number(ev.cacheTokens ?? ev.cacheReadTokens ?? 0));
-        const outp = Math.max(0, Number(ev.outputTokens || 0));
-        const tok = Number(ev.totalTokens ?? ev.tok ?? (inp + cache + outp));
+        const rawTsNum = Number(ev.ts ?? ev.timestampMs ?? ev.tsMs ?? ev.recordedAtMs ?? ev.timestamp);
+        let ts = (Number.isFinite(rawTsNum) && rawTsNum > 0) ? (rawTsNum > 1e11 ? rawTsNum : rawTsNum * 1000) : NaN;
+        if (!Number.isFinite(ts)) {
+          const rawTsStr = ev.created_at || ev.createdAt || ev.recordedAt || '';
+          if (rawTsStr) {
+            const parsedTs = Date.parse(rawTsStr);
+            if (Number.isFinite(parsedTs) && parsedTs > 0) ts = parsedTs;
+          }
+        }
+        const inp = Math.max(0, Number(ev.inputTokens ?? ev.input_tokens ?? 0) || 0);
+        const cacheWrite = Math.max(
+          0,
+          Number(
+            ev.cacheCreationInputTokens
+            ?? ev.cache_creation_input_tokens
+            ?? ev.cache_creation_tokens
+            ?? ev.cacheWriteTokens
+            ?? ev.cacheCreationTokens
+            ?? ev.cacheWrite
+            ?? 0
+          ) || 0
+        );
+        const cache = Math.max(0, Number(ev.cacheTokens ?? ev.cacheReadTokens ?? ev.cache_read_tokens ?? 0) || 0);
+        const outp = Math.max(0, Number(ev.outputTokens ?? ev.output_tokens ?? 0) || 0);
+        const sumParts = inp + cacheWrite + cache + outp;
+        const rawTok = Number(ev.totalTokens ?? ev.tok);
+        const tok = (Number.isFinite(rawTok) && rawTok > 0) ? Math.max(rawTok, sumParts) : sumParts;
         if (!Number.isFinite(ts) || !Number.isFinite(tok) || tok <= 0) continue;
         if (ts >= effectiveStartMs && ts <= nowMs + 60000) {
           cycleTokensUsed += tok;
           cycleInputTokens += inp;
+          cycleCacheWriteTokens += cacheWrite;
           cycleCacheTokens += cache;
           cycleOutputTokens += outp;
           if (ev.poolKey && ev.poolKey !== 'unknown') poolModelsSet.add(String(ev.poolKey));
@@ -8265,7 +10796,6 @@
     const mixedPoolModels = poolModelsSet.size > 1;
     const poolModelsUsed = Array.from(poolModelsSet);
 
-    // 校验历史校准合法性与有效期（缺失 calibratedAt 视作旧版未知时效缓存并过期失效）
     const rawPriorTotal = (prev && Number.isFinite(Number(prev.calibratedTotalTokens)) && Number(prev.calibratedTotalTokens) >= 15000 && Number(prev.calibratedTotalTokens) <= 1e11)
       ? Number(prev.calibratedTotalTokens)
       : null;
@@ -8280,7 +10810,6 @@
     let sampleCount = calibratedTotal !== null ? (Number(prev?.sampleCount) || 0) : 0;
     let calSource = calibratedTotal !== null ? (prev?.source || null) : null;
 
-    // 独立的先验历史基线：仅当先验校准是在另一个周期或通过增量/完整历史建立且未过期、未被污染时，才可用于异常降级参考
     const priorIndependentTotal = (calibratedTotal !== null && !prev?.externalDivergenceInCycle && calSource !== 'cycle')
       ? calibratedTotal
       : null;
@@ -8291,6 +10820,47 @@
     let calibratedThisStep = false;
 
     if (frac === null) {
+      if (isEnterpriseSharedBucket) {
+        const isPaygMode = (bucket?.quotaModel || pool?.quotaModel) === 'payg_usage';
+        const refModel = poolSharedKey === 'shared_3p_pool'
+          ? 'claude-sonnet-5-5'
+          : (poolSharedKey === 'shared_gemini_carbon'
+            ? 'gemini-4-carbon'
+            : (poolSharedKey === 'shared_gemini_helium' ? 'gemini-helium' : 'gemini-4-hydrogen'));
+        const costEst = cycleTokensUsed > 0
+          ? calculateReferenceModelCost({
+            inputTokens: cycleInputTokens,
+            cacheWriteTokens: cycleCacheWriteTokens,
+            cacheTokens: cycleCacheTokens,
+            outputTokens: cycleOutputTokens,
+            totalTokens: cycleTokensUsed
+          }, refModel)
+          : null;
+        return {
+          estRemainingTokens: null,
+          estRemainingShort: null,
+          estTotalTokens: null,
+          estTotalShort: null,
+          estSource: isPaygMode ? 'enterprise_payg' : 'enterprise_shared',
+          estBasis: 'enterprise_ledger',
+          isReliable: true,
+          isStaleCalibration: false,
+          invalidationReason: null,
+          hasFullCycleCoverage: true,
+          mixedPoolModels,
+          poolModelsUsed,
+          tokenAccountingBasis: 'raw_input_cache_output',
+          cycleInputTokens: Math.round(cycleInputTokens),
+          cycleCacheWriteTokens: Math.round(cycleCacheWriteTokens),
+          cycleCacheTokens: Math.round(cycleCacheTokens),
+          cycleOutputTokens: Math.round(cycleOutputTokens),
+          cycleCostUsd: costEst ? costEst.totalCostUSD : 0,
+          sampleCount: cycleTokensUsed > 0 ? 1 : 0,
+          cycleTokensUsed: Math.round(cycleTokensUsed),
+          externalDivergence: false,
+          nextCalibrationEntry: prev
+        };
+      }
       return {
         estRemainingTokens: null,
         estRemainingShort: null,
@@ -8306,6 +10876,7 @@
         poolModelsUsed,
         tokenAccountingBasis: 'raw_input_cache_output',
         cycleInputTokens: Math.round(cycleInputTokens),
+        cycleCacheWriteTokens: Math.round(cycleCacheWriteTokens),
         cycleCacheTokens: Math.round(cycleCacheTokens),
         cycleOutputTokens: Math.round(cycleOutputTokens),
         sampleCount,
@@ -8343,14 +10914,11 @@
       ? prev.anchorCycleTokens
       : cycleTokensUsed;
 
-    // 同一周期内若余量微幅上浮（小于重置阈值），刷新高水位锚点
     if (frac > anchorFraction && (frac - anchorFraction) < 0.04 && !resetShiftedForward) {
       anchorFraction = frac;
       anchorCycleTokens = cycleTokensUsed;
     }
 
-    // 当先前因轮询竞态（配额先降、本地历史滞后未到）误判 external_divergence 时，
-    // 若未发生新一轮额外降幅且随后本地增量追平并吻合，自动自愈解除本周期锁定
     if (
       !isNewCycle &&
       historyLoaded &&
@@ -8373,7 +10941,6 @@
     const deltaTok = cycleTokensUsed - anchorCycleTokens;
 
     if (!divergenceInCycle) {
-      // 方法 A（优先）：同周期相邻有效采样差值校准。要求余量降幅 >= 2% 且本机增耗 >= 2,000 Tokens
       if (deltaF >= 0.02 && deltaTok >= 2000) {
         const sampleTotal = deltaTok / deltaF;
         const outOfBounds = !Number.isFinite(sampleTotal) || sampleTotal < 15000 || sampleTotal > 1e11;
@@ -8395,7 +10962,6 @@
           anchorFraction = frac;
           anchorCycleTokens = cycleTokensUsed;
         } else if (extremeHighNoise) {
-          // 缓存命中率或轻权重模型导致的单次高倍率波动，仅跳过本次样本更新并推进锚点，不误判为他端漏采
           anchorFraction = frac;
           anchorCycleTokens = cycleTokensUsed;
         } else {
@@ -8404,13 +10970,11 @@
           invalidationReason = tooLowVsPrior ? 'external_divergence' : 'delta_out_of_bounds';
         }
       } else if ((deltaF >= 0.03 && deltaTok < 500) || (deltaF >= 0.15 && deltaTok < 2000)) {
-        // 同周期可观测窗口内额度明显下降 (>=3% 且几乎零本地消耗，或 >=15% 且增量不足 2,000) -> 外部/他端消耗或漏采
         externalDivergence = true;
         divergenceInCycle = true;
         invalidationReason = 'external_divergence';
       }
 
-      // 方法 B（次选）：必须同时具备周期起点覆盖证明 + 本机足量消耗 (>=3,000) + 无异常偏移，绝不单凭 resetAt - windowMs 强行反推
       const usedFrac = 1 - frac;
       if (usedFrac >= 0.03 && !externalDivergence && !divergenceInCycle) {
         if (hasFullCycleCoverage) {
@@ -8439,8 +11003,7 @@
             invalidationReason = 'external_divergence';
           }
         } else if (usedFrac >= 0.15 && cycleTokensUsed < 500) {
-          // 首次或缺失周期起点覆盖时若周期已消耗 >= 15% 但本地几乎零消耗：本轮标识为缺样本/他端消耗拦截，
-          // 但仅在已存在前置对比且确认同区段发生外耗时才锁死后续增量法 A（防止首次半周期接入后永久阻塞增量校准）
+
           externalDivergence = true;
           invalidationReason = 'external_divergence';
         }
@@ -8449,11 +11012,10 @@
       externalDivergence = true;
     }
 
-    // 状态判定严格互斥：耗尽 -> 外部消耗/异常降级 -> 校准过期 -> 正常本周期/历史参考 -> 等待或覆盖不足
     const isCurrentCycleCalibrated = Boolean(
       calibratedTotal !== null &&
       !divergenceInCycle &&
-      (calibratedThisStep || (calibratedResetAtMs !== null && resetAtMs !== null && calibratedResetAtMs === resetAtMs))
+      (calibratedThisStep || (calibratedResetAtMs !== null && resetAtMs !== null && isSameCycleReset(Number(calibratedResetAtMs), resetAtMs)))
     );
     const hasAnyInvalidation = Boolean(externalDivergence || divergenceInCycle);
 
@@ -8472,7 +11034,6 @@
       isReliable = true;
       finalReason = null;
     } else if (hasAnyInvalidation) {
-      // 检测到外部消耗或异常失真：绝不按正常有效校准展示；无独立有效历史基线时强制置空，存在时降级标为不可靠参考
       if (priorIndependentTotal !== null && !isCalibrationExpired) {
         estRemainingTokens = Math.max(0, Math.round(priorIndependentTotal * frac));
         estTotalTokensOut = Math.round(priorIndependentTotal);
@@ -8513,7 +11074,6 @@
         finalReason = null;
         invalidationReason = null;
       } else {
-        // 跨周期沿用未过期的历史校准且当期暂无新样本：保留数值但标记为非实时可靠的历史参考
         estSource = 'cached';
         estBasis = 'cached_calibration';
         isReliable = false;
@@ -8563,6 +11123,7 @@
       poolModelsUsed,
       tokenAccountingBasis: 'raw_input_cache_output',
       cycleInputTokens: Math.round(cycleInputTokens),
+      cycleCacheWriteTokens: Math.round(cycleCacheWriteTokens),
       cycleCacheTokens: Math.round(cycleCacheTokens),
       cycleOutputTokens: Math.round(cycleOutputTokens),
       sampleCount,
@@ -8570,6 +11131,20 @@
       externalDivergence: hasAnyInvalidation,
       nextCalibrationEntry
     };
+  }
+
+  function normalizeQuotaCalibrationWindowKey(windowKey, bucketId = '') {
+    const raw = String(windowKey || bucketId || 'primary').trim().toLowerCase();
+    if (raw === '5h' || raw === 'five_hour' || raw === 'five-hour' || raw === '5hour' || raw === '5_hour' || raw.includes('5h') || raw.includes('five')) {
+      return '5h';
+    }
+    if (raw === 'weekly' || raw === '7d' || raw.includes('week') || raw.includes('7d')) {
+      return 'weekly';
+    }
+    if (raw === 'daily' || raw === '24h' || raw.includes('day')) {
+      return 'daily';
+    }
+    return raw || 'primary';
   }
 
   function applyQuotaTokenEstimates(snapshot, options = {}) {
@@ -8586,14 +11161,30 @@
     const nextPools = snapshot.pools.map(pool => {
       if (!pool || !Array.isArray(pool.buckets)) return pool;
       const nextBuckets = pool.buckets.map(bucket => {
-        const entryKey = `${scopeKey}::${pool.poolKey}::${bucket.windowKey || bucket.bucketId || 'primary'}`;
+        const rawWinKey = bucket.windowKey || bucket.bucketId || 'primary';
+        const normWinKey = normalizeQuotaCalibrationWindowKey(bucket.windowKey, bucket.bucketId);
+        const entryKey = `${scopeKey}::${pool.poolKey}::${normWinKey}`;
+        let priorEntry = prevMap[entryKey] || null;
+        if (!priorEntry) {
+          const aliasList = normWinKey === '5h'
+            ? [rawWinKey, 'five_hour', 'five-hour', '5hour', '5_hour']
+            : (normWinKey === 'weekly' ? [rawWinKey, '7d', 'weekly'] : [rawWinKey]);
+          for (const ak of aliasList) {
+            if (!ak || ak === normWinKey) continue;
+            const cand = prevMap[`${scopeKey}::${pool.poolKey}::${ak}`];
+            if (cand && typeof cand === 'object') {
+              priorEntry = cand;
+              break;
+            }
+          }
+        }
         const est = computeBucketTokenEstimate(pool, bucket, {
           nowMs,
           accountScopeKey: scopeKey,
           usageEvents,
           historyCoverageStartMs,
           historyLoaded: options.historyLoaded,
-          calibrationEntry: prevMap[entryKey] || null
+          calibrationEntry: priorEntry
         });
         if (est.nextCalibrationEntry) {
           nextCalibrationMap[entryKey] = est.nextCalibrationEntry;
@@ -8615,8 +11206,10 @@
             poolModelsUsed: est.poolModelsUsed,
             tokenAccountingBasis: est.tokenAccountingBasis,
             cycleInputTokens: est.cycleInputTokens,
+            cycleCacheWriteTokens: est.cycleCacheWriteTokens || 0,
             cycleCacheTokens: est.cycleCacheTokens,
             cycleOutputTokens: est.cycleOutputTokens,
+            cycleCostUsd: est.cycleCostUsd ?? null,
             sampleCount: est.sampleCount,
             cycleTokensUsed: est.cycleTokensUsed,
             externalDivergence: est.externalDivergence
@@ -8643,6 +11236,209 @@
     };
   }
 
+  function estimateQuotaCapacityFromLedgerSamples(options = {}) {
+    const scopeKey = String(options.accountScopeKey || '').trim().toLowerCase();
+    const poolKey = String(options.poolKey || '').trim();
+    const normalizeSampleWindowKey = (rawVal) => {
+      const k = String(rawVal || 'primary').trim().toLowerCase();
+      if (k === '5h' || k === 'five_hour' || k === 'five-hour' || k === '5hour' || k === '5_hour' || k.endsWith(':5h')) return '5h';
+      if (k === 'weekly' || k === '7d' || k.endsWith(':7d') || k.endsWith(':weekly')) return 'weekly';
+      return 'primary';
+    };
+    const normWin = normalizeSampleWindowKey(options.windowKey || 'primary');
+
+    const rawFrac = options.remainingFraction;
+    const rawPct = options.remainingPct;
+    let frac = null;
+    if (rawFrac !== null && rawFrac !== undefined && Number.isFinite(Number(rawFrac))) {
+      frac = Math.max(0, Math.min(1, Number(rawFrac)));
+    } else if (rawPct !== null && rawPct !== undefined && Number.isFinite(Number(rawPct))) {
+      frac = Math.max(0, Math.min(1, Number(rawPct) / 100));
+    }
+
+    const avgUsdPerM = Number(options.avgUsdPerMillionTokens);
+    const hasAvgPrice = Number.isFinite(avgUsdPerM) && avgUsdPerM > 0;
+    const assumedReset = Boolean(options.assumedReset);
+
+    const makeEmpty = (source, reason = null) => ({
+      estTotalTokens: null,
+      estRemainingTokens: source === 'exhausted' ? 0 : null,
+      estTotalApiUsd: null,
+      estRemainingApiUsd: source === 'exhausted' ? 0 : null,
+      slopeTokensPerPct: null,
+      sampleCount: 0,
+      outlierCount: 0,
+      confidence: source === 'exhausted' ? 'high' : 'none',
+      source,
+      reason
+    });
+
+    if (frac === null) {
+      const entCheck = classifyEnterpriseOrTeamPlan({
+        tierSpecKey: options.tierSpecKey,
+        tierKey: options.tierKey,
+        tierName: options.tierName
+      });
+      const isEntMode = Boolean(options.isEnterpriseShared || options.quotaModel === 'enterprise_shared' || options.quotaModel === 'payg_usage' || entCheck.isEnterpriseOrTeam);
+      if (isEntMode) {
+        const isPaygMode = options.quotaModel === 'payg_usage' || entCheck.isPayg;
+        const poolWin = (options.poolWindowUsage && typeof options.poolWindowUsage === 'object') ? options.poolWindowUsage : null;
+        const usedTok = Number.isFinite(Number(poolWin?.windowLedgerTokens)) ? Math.max(0, Math.round(Number(poolWin.windowLedgerTokens))) : 0;
+        const usedUsd = Number.isFinite(Number(poolWin?.windowCostUsd))
+          ? Math.max(0, Number(Number(poolWin.windowCostUsd).toFixed(2)))
+          : (hasAvgPrice && usedTok > 0 ? Number(((usedTok / 1e6) * avgUsdPerM).toFixed(2)) : 0);
+        return {
+          estTotalTokens: null,
+          estRemainingTokens: null,
+          estTotalApiUsd: null,
+          estRemainingApiUsd: null,
+          usedWindowTokens: usedTok,
+          usedWindowApiUsd: usedUsd,
+          slopeTokensPerPct: null,
+          sampleCount: usedTok > 0 ? 1 : 0,
+          outlierCount: 0,
+          confidence: usedTok > 0 ? 'high' : 'none',
+          source: isPaygMode ? 'enterprise_payg' : 'enterprise_shared',
+          quotaModel: isPaygMode ? 'payg_usage' : 'enterprise_shared',
+          reason: isPaygMode ? 'enterprise_payg_ledger' : 'enterprise_shared_pool'
+        };
+      }
+      return makeEmpty('unavailable', 'missing_fraction');
+    }
+    const isExhaustedFrac = frac <= 0 && !assumedReset;
+
+    const finalize = (totalTokens, source, sampleCount, outlierCount, explicitTotUsd = null) => {
+      const safeTot = Math.round(totalTokens);
+      const safeRem = isExhaustedFrac ? 0 : Math.max(0, Math.round(safeTot * frac));
+      const totUsd = (explicitTotUsd !== null && Number.isFinite(Number(explicitTotUsd)) && Number(explicitTotUsd) > 0)
+        ? Number(explicitTotUsd)
+        : (hasAvgPrice ? (safeTot / 1e6) * avgUsdPerM : null);
+      const remUsd = isExhaustedFrac ? 0 : (totUsd !== null ? totUsd * frac : null);
+      const confidence = isExhaustedFrac
+        ? 'high'
+        : (sampleCount >= 3 ? 'high' : (sampleCount >= 2 ? 'medium' : 'low'));
+      return {
+        estTotalTokens: safeTot,
+        estRemainingTokens: safeRem,
+        estTotalApiUsd: totUsd !== null ? Number(totUsd.toFixed(2)) : null,
+        estRemainingApiUsd: remUsd !== null ? Number(remUsd.toFixed(2)) : null,
+        slopeTokensPerPct: Number((safeTot / 100).toFixed(1)),
+        sampleCount,
+        outlierCount,
+        confidence,
+        source: isExhaustedFrac ? 'exhausted' : source,
+        ...(isExhaustedFrac ? { capacitySource: source } : {}),
+        reason: isExhaustedFrac ? 'quota_exhausted' : null
+      };
+    };
+
+    const bEst = options.bucketTokenEstimate;
+    if (!assumedReset && bEst && typeof bEst === 'object'
+      && Number.isFinite(Number(bEst.estTotalTokens))
+      && Number(bEst.estTotalTokens) >= 15000 && Number(bEst.estTotalTokens) <= 1e11
+      && bEst.estSource !== 'unreliable_cached' && bEst.estSource !== 'tier_ref') {
+      return finalize(Number(bEst.estTotalTokens), bEst.estSource || 'calibrated', Number(bEst.sampleCount) || 1, 0, null);
+    }
+
+    const rawIntervals = Array.isArray(options.quotaIntervals) ? options.quotaIntervals : [];
+    const slopeSamples = [];
+    for (const iv of rawIntervals) {
+      if (!iv || typeof iv !== 'object') continue;
+      if (iv.isReliableContinuous === false || iv.hasSamplingGap === true || iv.splitReason) continue;
+      const ivScope = String(iv.accountScopeKey || iv.email || '').trim().toLowerCase();
+      if (scopeKey && ivScope && ivScope !== scopeKey) continue;
+      if (poolKey && iv.poolKey && String(iv.poolKey).trim() !== poolKey) continue;
+      const ivTokens = Number(iv.totalTokens);
+      if (!Number.isFinite(ivTokens) || ivTokens < 2000) continue;
+
+      let dropFrac = null;
+      let matchedBd = null;
+      if (iv.bucketDeltas && typeof iv.bucketDeltas === 'object') {
+        if (iv.bucketDeltas[normWin] && typeof iv.bucketDeltas[normWin] === 'object') {
+          matchedBd = iv.bucketDeltas[normWin];
+        } else if (normWin === '5h' || normWin === 'weekly') {
+          for (const [bkKey, bdVal] of Object.entries(iv.bucketDeltas)) {
+            if (bdVal && typeof bdVal === 'object' && normalizeSampleWindowKey(bkKey) === normWin) {
+              matchedBd = bdVal;
+              break;
+            }
+          }
+        }
+      }
+      if (matchedBd) {
+        if (matchedBd.resetDetected) continue;
+        const isValidFrac = (v) => v !== null && v !== undefined && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v));
+        if (isValidFrac(matchedBd.startRemainingFraction) && isValidFrac(matchedBd.endRemainingFraction)) {
+          dropFrac = Number(matchedBd.startRemainingFraction) - Number(matchedBd.endRemainingFraction);
+        } else if (isValidFrac(matchedBd.deltaPp)) {
+          dropFrac = -Number(matchedBd.deltaPp) / 100;
+        }
+      } else {
+        const ivWin = normalizeSampleWindowKey(iv.windowKey || iv.windowShort || 'primary');
+        if (ivWin !== normWin && !(normWin === 'primary' && (ivWin === '5h' || ivWin === 'weekly'))) continue;
+        const dropPp = -Number(iv.deltaPp);
+        if (Number.isFinite(dropPp)) dropFrac = dropPp / 100;
+      }
+
+      if (!Number.isFinite(dropFrac) || dropFrac < 0.02 || dropFrac > 1.0) continue;
+      const impliedTotal = ivTokens / dropFrac;
+      if (!Number.isFinite(impliedTotal) || impliedTotal < 15000 || impliedTotal > 1e11) continue;
+      const safeCostUsd = Number.isFinite(Number(iv.costUsd)) && Number(iv.costUsd) > 0 ? Number(iv.costUsd) : 0;
+      slopeSamples.push({ tokens: ivTokens, dropFrac, impliedTotal, costUsd: safeCostUsd });
+    }
+
+    if (slopeSamples.length > 0) {
+      let inliers = slopeSamples;
+      let outlierCount = 0;
+      if (slopeSamples.length >= 3) {
+        const sortedImplied = slopeSamples.map(s => s.impliedTotal).sort((a, b) => a - b);
+        const mid = Math.floor(sortedImplied.length / 2);
+        const med = sortedImplied.length % 2 === 1
+          ? sortedImplied[mid]
+          : (sortedImplied[mid - 1] + sortedImplied[mid]) / 2;
+        const filtered = slopeSamples.filter(s => s.impliedTotal >= med / 3.5 && s.impliedTotal <= med * 3.5);
+        if (filtered.length > 0) {
+          outlierCount = slopeSamples.length - filtered.length;
+          inliers = filtered;
+        }
+      }
+      let sumTok = 0;
+      let sumDrop = 0;
+      let sumCost = 0;
+      let sumCostDrop = 0;
+      for (const s of inliers) {
+        sumTok += s.tokens;
+        sumDrop += s.dropFrac;
+        if (s.costUsd > 0) {
+          sumCost += s.costUsd;
+          sumCostDrop += s.dropFrac;
+        }
+      }
+      if (sumDrop >= 0.02 && sumTok >= 2000) {
+        const estTotal = sumTok / sumDrop;
+        const estTotUsd = (sumCost > 0 && sumCostDrop >= 0.02) ? (sumCost / sumCostDrop) : null;
+        return finalize(estTotal, 'history_interval', inliers.length, outlierCount, estTotUsd);
+      }
+    }
+
+    const usedFrac = 1 - frac;
+    const poolWin = options.poolWindowUsage && typeof options.poolWindowUsage === 'object' ? options.poolWindowUsage : null;
+    if (!assumedReset && frac >= 0 && usedFrac >= 0.02 && poolWin) {
+      const winTok = Number(poolWin.windowLedgerTokens);
+      const winUsd = Number(poolWin.windowCostUsd);
+      if (Number.isFinite(winTok) && winTok >= 5000) {
+        const estTotWin = winTok / usedFrac;
+        if (Number.isFinite(estTotWin) && estTotWin >= 15000 && estTotWin <= 1e11) {
+          const estTotUsdWin = (Number.isFinite(winUsd) && winUsd > 0) ? (winUsd / usedFrac) : null;
+          return finalize(estTotWin, 'window_ledger', 1, 0, estTotUsdWin);
+        }
+      }
+    }
+
+    if (isExhaustedFrac) return makeEmpty('exhausted', 'quota_exhausted');
+    return makeEmpty('uncalibrated', 'awaiting_local_usage');
+  }
+
   function isValidExternalUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return false;
     try {
@@ -8650,8 +11446,25 @@
       if (u.protocol !== 'https:') return false;
       if (u.hostname === 'github.com') {
         const pathname = u.pathname.replace(/\/+$/, '');
-        const repoPrefix = '/elviscjn-cjn/antigravity-context-viewer';
-        return pathname === repoPrefix || pathname.startsWith(repoPrefix + '/');
+        const allowedRepoPrefixes = [
+          '/elvisc06/antigravity-context-viewer',
+          '/elviscjn-cjn/antigravity-context-viewer'
+        ];
+        return (
+          allowedRepoPrefixes.some(repoPrefix => pathname === repoPrefix || pathname.startsWith(repoPrefix + '/'))
+          || pathname === '/login/device'
+        );
+      }
+      if (u.hostname === 'x.com') {
+        const pathname = u.pathname.replace(/\/+$/, '');
+        if (pathname === '/nan_elvis' || pathname.startsWith('/nan_elvis/')) {
+          return true;
+        }
+        if (pathname === '/intent/tweet') {
+          const textParam = String(u.searchParams.get('text') || '');
+          return /@nan_elvis\b/i.test(textParam);
+        }
+        return false;
       }
       if (u.hostname === 'linux.do') {
         const pathname = u.pathname.replace(/\/+$/, '');
@@ -8663,9 +11476,13 @@
           pathname === '/u/23375'
         );
       }
-      if (u.hostname === 'agy-rehydrate.pages.dev') {
+      if (u.hostname === 'agy-harness-hook-tricks.pages.dev' || u.hostname === 'agy-rehydrate.pages.dev') {
         const pathname = u.pathname.replace(/\/+$/, '');
         return pathname === '';
+      }
+      if (u.hostname === 'antigravity.google') {
+        const pathname = u.pathname.replace(/\/+$/, '');
+        return pathname === '/support' || pathname.startsWith('/support/');
       }
       return false;
     } catch {
@@ -8675,6 +11492,8 @@
 
   const UNATTRIBUTED_MODEL_KEY = '__unattributed__';
   const MODEL_PRODUCT_DISPLAY_NAMES = {
+    'gemini-4-neon': 'Gemini 4 Neon',
+    'gemini-helium': 'Gemini Helium',
     'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
     'gemini-4-argon': 'Gemini 4 Argon',
     'gemini-4-carbon': 'Gemini 4 Carbon',
@@ -8688,6 +11507,8 @@
     'gpt-oss-120b': 'GPT-OSS 120B'
   };
   const MODEL_FIXED_COLORS_DARK = {
+    'gemini-4-neon': '#38bdf8',
+    'gemini-helium': '#60a5fa',
     'gemini-4-hydrogen': '#a78bfa',
     'gemini-4-argon': '#6366f1',
     'gemini-3.8-flash': '#38bdf8',
@@ -8702,6 +11523,8 @@
     [UNATTRIBUTED_MODEL_KEY]: 'rgba(161, 161, 170, 0.28)'
   };
   const MODEL_FIXED_COLORS_LIGHT = {
+    'gemini-4-neon': '#0284c7',
+    'gemini-helium': '#2563eb',
     'gemini-4-hydrogen': '#7c3aed',
     'gemini-4-argon': '#4f46e5',
     'gemini-3.8-flash': '#0284c7',
@@ -8780,12 +11603,26 @@
   }
 
   const UNKNOWN_MODEL_SENTINEL_RE = /^(?:unknown|未知|未知模型|none|null|undefined|unattributed|__unattributed__)$/i;
+  const RAW_MODEL_BUCKET_PREFIX = 'raw_id__';
+  const RAW_PLACEHOLDER_ID_RE = /^(?:model_placeholder_|placeholder[-_])[a-z0-9_.-]+$/i;
+
+  function extractRawUnknownModelId(key, meta = null) {
+    const fromMeta = String(meta?.rawPlaceholderId || '').trim();
+    if (fromMeta) return fromMeta;
+    const k = String(key || '').trim();
+    if (k.startsWith(RAW_MODEL_BUCKET_PREFIX)) return k.slice(RAW_MODEL_BUCKET_PREFIX.length);
+    return '';
+  }
 
   function resolveModelUsageBucket(call, cascadeModelConfigs = [], availableModelDetails = null) {
     if (!call || typeof call !== 'object') {
       return { modelKey: UNATTRIBUTED_MODEL_KEY, modelLabel: null, variantKey: UNATTRIBUTED_MODEL_KEY, variantLabel: null, isAttributed: false };
     }
-    const rawStr = String(call.model || call.modelLabel || call.modelExactId || call.modelId || '').trim();
+    const rawPlaceholderField = String(call.rawPlaceholderId || '').trim();
+    let rawStr = String(call.model || call.modelLabel || call.modelExactId || call.modelId || '').trim();
+    if ((!rawStr || UNKNOWN_MODEL_SENTINEL_RE.test(rawStr)) && rawPlaceholderField && !UNKNOWN_MODEL_SENTINEL_RE.test(rawPlaceholderField)) {
+      rawStr = rawPlaceholderField;
+    }
     if (!rawStr || UNKNOWN_MODEL_SENTINEL_RE.test(rawStr)) {
       return { modelKey: UNATTRIBUTED_MODEL_KEY, modelLabel: null, variantKey: UNATTRIBUTED_MODEL_KEY, variantLabel: null, isAttributed: false };
     }
@@ -8804,9 +11641,6 @@
     const probeText = `${effectiveLabel} ${rawStr} ${resolvedStable || ''}`.trim();
     const probeLower = probeText.toLowerCase();
 
-    // Orchestrator 与 Worker 子模型专用归属：
-    // - gemini-flash-worker-agy / M669 / Gemini 4 Hydrogen (Orchestrator) 归入 Gemini 4 Hydrogen，档位标为 (Orchestrator)
-    // - Orchestrator (Carbon / Argon / Neon) 归入独立 Orchestrator 模型家族，按档位展开 Carbon / Argon / Neon
     if (
       probeLower.includes('worker-agy') ||
       /\bm669\b/.test(probeLower) ||
@@ -8851,15 +11685,21 @@
     if (!modelKey && probeLower.includes('gpt-oss')) {
       modelKey = 'gpt-oss-120b';
     }
-    const isUnmappedPlaceholderRaw = /^(?:model_placeholder_|placeholder[-_])/i.test(rawStr) && !effectiveLabel && !modelKey;
+    const rawPlaceholderCandidate = [rawPlaceholderField, rawStr, call.modelExactId, call.modelId, resolvedStable]
+      .map(v => String(v || '').trim())
+      .find(v => RAW_PLACEHOLDER_ID_RE.test(v)) || '';
+    const isUnmappedPlaceholderRaw = Boolean(rawPlaceholderCandidate) && !effectiveLabel && !modelKey;
     if (isUnmappedPlaceholderRaw) {
+      const bucketKey = `${RAW_MODEL_BUCKET_PREFIX}${rawPlaceholderCandidate.toUpperCase()}`;
+      const displayLabel = `未知模型 (${rawPlaceholderCandidate})`;
       return {
-        modelKey: UNATTRIBUTED_MODEL_KEY,
-        modelLabel: null,
-        variantKey: UNATTRIBUTED_MODEL_KEY,
-        variantLabel: null,
-        isAttributed: false,
-        rawPlaceholderId: rawStr
+        modelKey: bucketKey,
+        modelLabel: displayLabel,
+        variantKey: bucketKey,
+        variantLabel: displayLabel,
+        isAttributed: true,
+        isUnknownRawId: true,
+        rawPlaceholderId: rawPlaceholderCandidate
       };
     }
     const prod = groupModelProduct({
@@ -8941,6 +11781,8 @@
     if (baseKey.includes('flash')) return fixedTable['gemini-3.8-flash'];
     if (baseKey.includes('argon')) return fixedTable['gemini-4-argon'];
     if (baseKey.includes('carbon')) return fixedTable['gemini-4-carbon'];
+    if (baseKey.includes('helium')) return fixedTable['gemini-helium'];
+    if (baseKey.includes('neon')) return fixedTable['gemini-4-neon'];
     if (baseKey.includes('orchestrator')) return fixedTable['orchestrator'];
     if (baseKey.includes('hydrogen')) return accentHex || fixedTable['gemini-4-hydrogen'];
     let hash = 0;
@@ -8961,7 +11803,6 @@
     const baseColor = resolveBaseModelColor(baseKey, rankIdx, options);
 
     if (!effortPart) return baseColor;
-    // 同模型家族内按档位或特殊角色（如 Orchestrator）做同色系明度阶梯区分
     const shadeOffsetByEffort = isLight
       ? { xhigh: -0.24, extrahigh: -0.24, max: -0.24, orchestrator: -0.14, carbon: -0.14, high: -0.05, medium: 0.16, argon: 0.16, low: 0.34, minimal: 0.42 }
       : { xhigh: -0.22, extrahigh: -0.22, max: -0.22, orchestrator: -0.12, carbon: -0.14, high: -0.04, medium: 0.18, argon: 0.16, low: 0.34, minimal: 0.42 };
@@ -8969,9 +11810,6 @@
     return offset !== undefined ? shiftHexShade(baseColor, offset) : baseColor;
   }
 
-  /**
-   * 按指定天窗 (7d/30d) 与分组粒度汇总按日按模型 Token 分布与图例占比
-   */
   function summarizeModelUsageWindow(dailyModelMap = {}, options = {}) {
     const periodDays = Number(options.periodDays) === 30 ? 30 : 7;
     const endDate = /^\d{4}-\d{2}-\d{2}$/.test(String(options.endDate || ''))
@@ -9018,11 +11856,17 @@
         if (isUnattr && hideUnattributed) continue;
 
         const meta = metaMap[rawKey] || null;
+        const rawUnknownId = extractRawUnknownModelId(rawKey, meta);
         let gKey = rawKey;
         let gLabel = rawKey;
         if (isUnattr) {
           gKey = UNATTRIBUTED_MODEL_KEY;
           gLabel = options.unattributedLabel || '未标明模型';
+        } else if (rawUnknownId) {
+          gKey = rawKey.startsWith(RAW_MODEL_BUCKET_PREFIX) ? rawKey : `${RAW_MODEL_BUCKET_PREFIX}${rawUnknownId.toUpperCase()}`;
+          gLabel = typeof options.formatUnknownModelLabel === 'function'
+            ? options.formatUnknownModelLabel(rawUnknownId)
+            : (meta?.modelLabel || `未知模型 (${rawUnknownId})`);
         } else if (groupBy === 'model') {
           gKey = meta?.modelKey || rawKey.split(':')[0] || rawKey;
           gLabel = meta?.modelLabel || MODEL_PRODUCT_DISPLAY_NAMES[gKey] || gKey;
@@ -9031,7 +11875,7 @@
           gLabel = meta?.variantLabel || meta?.modelLabel || rawKey;
         }
 
-        const prevDay = dayGrouped.get(gKey) || { key: gKey, label: gLabel, tokens: 0, input: 0, output: 0, cache: 0, steps: 0 };
+        const prevDay = dayGrouped.get(gKey) || { key: gKey, label: gLabel, tokens: 0, input: 0, output: 0, cache: 0, steps: 0, ...(rawUnknownId ? { isUnknownRawId: true, rawPlaceholderId: rawUnknownId } : {}) };
         prevDay.tokens += val;
         prevDay.input += inp;
         prevDay.output += out;
@@ -9040,7 +11884,7 @@
         dayGrouped.set(gKey, prevDay);
         dayTotal += val;
 
-        const prevWin = windowTotalsByGroup.get(gKey) || { key: gKey, label: gLabel, tokens: 0, input: 0, output: 0, cache: 0, steps: 0 };
+        const prevWin = windowTotalsByGroup.get(gKey) || { key: gKey, label: gLabel, tokens: 0, input: 0, output: 0, cache: 0, steps: 0, ...(rawUnknownId ? { isUnknownRawId: true, rawPlaceholderId: rawUnknownId } : {}) };
         prevWin.tokens += val;
         prevWin.input += inp;
         prevWin.output += out;
@@ -9054,7 +11898,6 @@
       dayBucketsList.push({ date: dStr, total: dayTotal, grouped: dayGrouped });
     }
 
-    // 排序：已标明模型按窗口总用量降序，未标明模型固定置底
     const sortedWin = Array.from(windowTotalsByGroup.values()).sort((a, b) => {
       if (a.key === UNATTRIBUTED_MODEL_KEY && b.key !== UNATTRIBUTED_MODEL_KEY) return 1;
       if (b.key === UNATTRIBUTED_MODEL_KEY && a.key !== UNATTRIBUTED_MODEL_KEY) return -1;
@@ -9158,13 +12001,6 @@
     return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
   }
 
-  /**
-   * 规范化单次调用或汇总对象的输入、缓存读取与输出 Token。
-   * 已通过本地 transcript.jsonl、chatModel.usage 与 pricing_ledger 实测验证：
-   * Antigravity 默认将 inputTokens/input_tokens 记为非缓存新增输入，cacheReadTokens/cache_read_tokens 记为缓存读取，
-   * 二者为互斥分项，规范总输入 = uncachedInput + cacheRead。
-   * 仅当显式标记 inputIncludesCache === true 时才从中扣除 cacheRead，避免重复计数。
-   */
   function normalizeCallInputCacheTokens(rec) {
     if (!rec || typeof rec !== 'object') {
       return {
@@ -9178,7 +12014,14 @@
     }
 
     const rawInp = rec.inputTokens ?? rec.input_tokens ?? rec.input;
-    const rawCacheWrite = rec.cacheWrite ?? rec.cacheWriteTokens ?? rec.cacheCreationInputTokens ?? rec.cacheWriteInputTokens;
+    const rawCacheWrite = rec.cacheWrite
+      ?? rec.cacheWriteTokens
+      ?? rec.cacheCreationInputTokens
+      ?? rec.cache_creation_input_tokens
+      ?? rec.cache_creation_tokens
+      ?? rec.cacheWriteInputTokens
+      ?? rec.cacheCreationTokens
+      ?? rec.cacheCreation;
     const rawCap = rec.cacheReadTokens ?? rec.cacheTokens ?? rec.cache_read_tokens ?? rec.cached ?? rec.cache;
     const rawOut = rec.outputTokens ?? rec.output_tokens ?? rec.output;
     const explicitMissing = rec.hasInputCacheFields === false;
@@ -9188,7 +12031,6 @@
     const hasCap = !explicitMissing && rawCap !== undefined && rawCap !== null && Number.isFinite(Number(rawCap));
     const hasOut = rawOut !== undefined && rawOut !== null && Number.isFinite(Number(rawOut));
 
-    // 当记录完全没有任何输入或缓存字段时，绝不将缺失伪造为 0
     if (!hasInp && !hasCap) {
       const rawTot = rec.totalTokens ?? rec.total;
       const totVal = rawTot !== undefined && rawTot !== null && Number.isFinite(Number(rawTot)) ? Math.max(0, Number(rawTot)) : null;
@@ -9202,7 +12044,6 @@
       };
     }
 
-    // Proto3 JSON 序列化会省略 0 值字段：当至少一个输入/缓存字段存在时，另一被省略字段按 0 处理
     const rawInpNum = (rawInp !== undefined && rawInp !== null && Number.isFinite(Number(rawInp))) ? Math.max(0, Number(rawInp)) : 0;
     const cacheWriteVal = hasCacheWrite ? Math.max(0, Number(rawCacheWrite)) : 0;
     const inpVal = rawInpNum + cacheWriteVal;
@@ -9235,10 +12076,6 @@
     };
   }
 
-  /**
-   * 计算单条调用或桶记录的缓存读取占比。
-   * 缺失字段与分母为 0 时 cacheReadRatio / cacheReadPct 均返回 null，不伪造 0%。
-   */
   function computeCacheReadStats(rec) {
     const norm = normalizeCallInputCacheTokens(rec);
     if (!norm.hasInputCacheFields || norm.totalInput === null || norm.cacheRead === null) {
@@ -9267,11 +12104,6 @@
     };
   }
 
-  /**
-   * 按可靠分母总量加权汇总缓存读取占比与请求缓存命中占比。
-   * - cacheReadPct：sum(cacheRead) / sum(totalInput)，绝不直接平均每条百分比。
-   * - requestHitPct：命中缓存请求数 / 可评估请求数（仅当分母 > 0 时有效）。
-   */
   function summarizeCacheReadStats(records = []) {
     const list = Array.isArray(records) ? records : [];
     let totalUncachedInput = 0;
@@ -9328,11 +12160,6 @@
     };
   }
 
-  /**
-   * 按日汇总 Map 计算缓存读取占比（复用同一加权口径，历史无细分记录不计入分母）
-   * @param {Object} dailyMap
-   * @param {string} [datePrefix=''] - 日期前缀过滤（如 '2026-11'）
-   */
   function summarizeDailyMapCacheStats(dailyMap = {}, datePrefix = '') {
     if (!dailyMap || typeof dailyMap !== 'object') {
       return summarizeCacheReadStats([]);
@@ -9342,24 +12169,19 @@
       if (datePrefix && !String(k).startsWith(datePrefix)) continue;
       if (!rec || typeof rec !== 'object') continue;
       const inp = Number(rec.input || 0);
+      const cw = Math.max(0, Number(rec.cacheWrite ?? rec.cacheCreation ?? rec.cacheCreationTokens ?? 0) || 0);
       const cap = Number(rec.cache || 0);
       const out = Number(rec.output || 0);
       const tot = Number(rec.total || 0);
-      const hasSplit = inp > 0 || cap > 0 || (tot > 0 && inp + cap + out === tot);
+      const hasSplit = inp > 0 || cw > 0 || cap > 0 || (tot > 0 && inp + cw + cap + out === tot);
       items.push(hasSplit
-        ? { inputTokens: inp, cacheReadTokens: cap, outputTokens: out, totalTokens: tot, hasInputCacheFields: true }
+        ? { inputTokens: inp, cacheCreationInputTokens: cw, cacheReadTokens: cap, outputTokens: out, totalTokens: tot, hasInputCacheFields: true }
         : { totalTokens: tot, hasInputCacheFields: false }
       );
     }
     return summarizeCacheReadStats(items);
   }
 
-  /**
-   * 统一计算单次请求、单轮汇总或整段会话的缓存命中率（分母不含输出）.
-   * 若记录为纯估算且缺少可靠输入字段，或总输入分母 <= 0，返回 hitPct: null 与 hitText: '—'.
-   * @param {Object|Array<Object>} records
-   * @param {Object} [options]
-   */
   function computeCacheHitSummary(records, options = {}) {
     const list = Array.isArray(records) ? records : (records && typeof records === 'object' ? [records] : []);
     const includeEstimated = options && options.includeEstimated === true;
@@ -9410,9 +12232,6 @@
     };
   }
 
-  /**
-   * 规范化单条会话调用记录（供最新调用卡片、轮次时间线与缓存统计统一复用）。
-   */
   function normalizeSessionCallRecord(raw, options = {}) {
     if (!raw || typeof raw !== 'object') return null;
     const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
@@ -9437,6 +12256,13 @@
     const effort = splitDisp.effort ? formatEffortLabel(splitDisp.effort) : null;
     const cacheStats = computeCacheReadStats(raw);
 
+    const streaming = hasStreamingMarker(raw);
+    const failureOutcome = readFailureOutcome(raw);
+    const contextActualTokens = raw.status === 'final' && !streaming && !failureOutcome && !raw.error
+      && (!raw.outcomeStatus || raw.outcomeStatus === 'success')
+      ? raw.contextActualTokens
+      : null;
+
     const rawError = String(raw.error || '').trim();
     const errorClassification = raw.errorClassification || (rawError
       ? classifyRequestError(rawError, {
@@ -9446,7 +12272,7 @@
       })
       : null);
 
-    let outcomeStatus = raw.outcomeStatus || (raw.status === 'streaming' ? 'streaming' : 'success');
+    let outcomeStatus = streaming ? 'streaming' : (failureOutcome || raw.outcomeStatus || 'success');
     if (rawError && (!raw.outcomeStatus || raw.outcomeStatus === 'success')) {
       const k = errorClassification?.kind || 'failed';
       outcomeStatus = k === 'context_overflow' ? 'exceeded' : (k === 'network_error' ? 'network' : (k === 'unknown' || k === 'none' ? 'failed' : k));
@@ -9478,16 +12304,30 @@
       streamingTps = Number((outNum / streamingSec).toFixed(1));
     }
 
-    let ts = Number(raw.timestamp);
+    let ts = Number(raw.timestamp ?? raw.timestampMs ?? raw.tsMs ?? raw.recordedAtMs);
+    if (Number.isFinite(ts) && ts > 0 && ts < 1e11) {
+      ts = ts * 1000;
+    }
     if (!Number.isFinite(ts) || ts <= 0) {
-      ts = raw.created_at ? Date.parse(raw.created_at) : NaN;
+      const rawDateStr = raw.created_at || raw.createdAt || raw.recordedAt;
+      ts = rawDateStr ? Date.parse(rawDateStr) : NaN;
     }
     if (!Number.isFinite(ts) || ts <= 0) ts = null;
 
-    const rawStep = raw.stepIndex ?? raw.step_index;
-    const stepIndex = rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isInteger(Number(rawStep)) && Number(rawStep) >= 0
-      ? Number(rawStep)
-      : null;
+    const rawCacheWrite = Math.max(
+      0,
+      Number(
+        raw.cacheCreationInputTokens
+        ?? raw.cache_creation_input_tokens
+        ?? raw.cache_creation_tokens
+        ?? raw.cacheWriteTokens
+        ?? raw.cacheCreationTokens
+        ?? raw.cacheCreationTokensIncluded
+        ?? 0
+      ) || 0
+    );
+
+    const stepIndex = readNonNegativeCount(raw.stepIndex ?? raw.step_index);
 
     const thinkingTokens = raw.thinkingTokens !== undefined && raw.thinkingTokens !== null && Number.isFinite(Number(raw.thinkingTokens))
       ? Math.max(0, Number(raw.thinkingTokens))
@@ -9504,7 +12344,7 @@
     );
 
     const streamingTpsRounded = streamingTps;
-    const expScore = raw.status === 'streaming'
+    const expScore = streaming
       ? { available: false, score: null, grade: null, ruleVersion: ELV91_SCORE_RULE_VERSION }
       : calculateExperienceScore({
         outputTokens: cacheStats.output,
@@ -9551,11 +12391,13 @@
       modelLabel,
       effort,
       inputTokens: cacheStats.uncachedInput,
+      ...(rawCacheWrite > 0 ? { cacheCreationTokensIncluded: rawCacheWrite } : {}),
       cacheReadTokens: cacheStats.cacheRead,
       totalInputTokens: cacheStats.totalInput,
       outputTokens: cacheStats.output,
       thinkingTokens,
       totalTokens: cacheStats.totalTokens,
+      ...(contextActualTokens !== undefined ? { contextActualTokens } : {}),
       hasInputCacheFields: cacheStats.hasInputCacheFields,
       cacheReadRatio: cacheStats.cacheReadRatio,
       cacheReadPct: cacheStats.cacheReadPct,
@@ -9574,10 +12416,11 @@
       scoreRuleVersion: expScore.ruleVersion || ELV91_SCORE_RULE_VERSION,
       eScore: raw.eScore !== undefined ? raw.eScore : expScore.score,
       eGrade: raw.eGrade !== undefined ? raw.eGrade : expScore.grade,
-      status: raw.status === 'streaming' ? 'streaming' : 'final',
+      status: streaming ? 'streaming' : 'final',
       outcomeStatus,
       ...(rawError ? { error: rawError, errorClassification } : {}),
       isEstimated: Boolean(raw.isEstimated),
+      ...(options.isQuotaAutoStartProbe === true || isQuotaAutoStartProbeCall(raw) ? { isQuotaAutoStartProbe: true } : {}),
       date: raw.date || (ts ? formatLocalDateKeyCompat(new Date(ts)) : null),
       dateIsProvisional: Boolean(raw.dateIsProvisional),
       created_at: raw.created_at || null,
@@ -9585,27 +12428,42 @@
     };
   }
 
-  /**
-   * 清洗对话轮次标题预览中的 XML/系统包装标签（如 <USER_REQUEST>、<ADDITIONAL_METADATA>），
-   * 仅作用于前端展示预览，不改动任何底层原始记录。
-   */
   function sanitizeTurnPreviewText(rawText, maxLen = 120) {
     if (rawText == null) return '';
-    let text = String(rawText);
-    // 兼容 HTML 转义形式并移除成对及截断残留的系统元信息块
+    const rawStr = String(rawText);
+    const limit = Number.isFinite(Number(maxLen)) && Number(maxLen) > 0 ? Math.floor(Number(maxLen)) : 120;
+    if (!rawStr) return '';
+    const hasTagMarker = rawStr.indexOf('<') !== -1 || rawStr.indexOf('&lt;') !== -1;
+    if (!hasTagMarker) {
+      const sliceWindow = Math.max(limit * 8, 1024);
+      const head = rawStr.length > sliceWindow ? rawStr.slice(0, sliceWindow) : rawStr;
+      return head.replace(/\s+/g, ' ').trim().slice(0, limit);
+    }
+    let text = rawStr.length > 65536 ? rawStr.slice(0, 65536) : rawStr;
     text = text.replace(/&lt;\s*(\/?)\s*(USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|SYSTEM_INSTRUCTION)\b[^&]*&gt;/gi, '<$1$2>');
     text = text.replace(/<\s*(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|SYSTEM_INSTRUCTION)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ');
     text = text.replace(/<\s*(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|SYSTEM_INSTRUCTION)\b[^>]*>[\s\S]*$/gi, ' ');
     text = text.replace(/<\s*\/?\s*(USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|SYSTEM_INSTRUCTION)\b[^>]*>/gi, ' ');
     text = text.replace(/\s+/g, ' ').trim();
-    const limit = Number.isFinite(Number(maxLen)) && Number(maxLen) > 0 ? Math.floor(Number(maxLen)) : 120;
     return text.slice(0, limit);
   }
 
-  /**
-   * 按用户轮次（Turn）将当前会话主代理调用与可验证的子代理调用分组汇总。
-   * 绝不凭时间接近猜测父子归属：未关联到父步骤的子代理调用放入独立 unlinkedSubagentCalls 列表。
-   */
+  function summarizeCliReportedUsage(calls, cascadeId) {
+    const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+    let hasUsage = false;
+    for (const call of (Array.isArray(calls) ? calls : [])) {
+      if (!call || call.cascadeId !== cascadeId || call.source !== 'cli') continue;
+      if (call.inputTokens == null && (call.totalTokens || 0) > (call.outputTokens || 0)) return null;
+      if (call.inputTokens == null && call.outputTokens == null) continue;
+      hasUsage = true;
+      usage.inputTokens += call.inputTokens || 0;
+      usage.outputTokens += call.outputTokens || 0;
+      usage.cacheReadTokens += call.cacheReadTokens || 0;
+    }
+    usage.totalTokens = usage.inputTokens + usage.outputTokens;
+    return hasUsage ? usage : null;
+  }
+
   function groupSessionCallsByTurns(turnMarkers = [], calls = [], options = {}) {
     const cascadeId = options.cascadeId || null;
     const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
@@ -9662,13 +12520,11 @@
       const modelSrc = nextModelRank > prevModelRank ? next : prev;
       const altModelSrc = modelSrc === next ? prev : next;
 
-      // 时间戳保护：非 provisional 的真实 transcript/created_at 优先，绝不被 provisional 浏览时间戳覆盖
       let timeSrc = prev;
       if (!prev.timestamp && next.timestamp) timeSrc = next;
       else if (prev.dateIsProvisional && !next.dateIsProvisional && next.timestamp) timeSrc = next;
       else if (prev.dateIsProvisional === next.dateIsProvisional && next.timestamp && !prev.timestamp) timeSrc = next;
 
-      // callId 选择：优先保留真实 RPC ID，次选非 @occ 的稳定 ID
       let chosenCallId = forceCanonicalCallId;
       if (!chosenCallId) {
         const prevFb = isFallbackOrTranscriptId(prev.callId);
@@ -9693,9 +12549,43 @@
           ? prev.attributionConfidence
           : (next.attributionConfidence !== 'unidentified' ? next.attributionConfidence : prev.attributionConfidence);
 
+      const otherSrc = usageSrc === next ? prev : next;
+      const usageCw = Math.max(0, Number(usageSrc.cacheCreationTokensIncluded || 0) || 0);
+      const otherCw = Math.max(0, Number(otherSrc.cacheCreationTokensIncluded || 0) || 0);
+      const preservedCw = Math.max(usageCw, otherCw);
+      let mergedUsageFields = null;
+      if (usageCw === 0 && otherCw > 0) {
+        const usageInp = Number(usageSrc.inputTokens || 0);
+        const otherInp = Number(otherSrc.inputTokens || 0);
+        const needAddCwToInp = usageInp + otherCw <= otherInp + 1;
+        const nextInp = needAddCwToInp ? (usageInp + otherCw) : usageInp;
+        const nextCap = Number(usageSrc.cacheReadTokens || 0);
+        const nextTotIn = nextInp + nextCap;
+        const nextOut = Number(usageSrc.outputTokens || 0);
+        const nextTot = Math.max(Number(usageSrc.totalTokens || 0), nextTotIn + nextOut);
+        mergedUsageFields = {
+          inputTokens: nextInp,
+          cacheCreationTokensIncluded: otherCw,
+          totalInputTokens: nextTotIn,
+          totalTokens: nextTot,
+          ...(nextTotIn > 0 ? { cacheReadPct: Number(((nextCap / nextTotIn) * 100).toFixed(1)) } : {})
+        };
+      }
+      const sameTripletForCtx = hasSameTokenTriplet(prev, next);
+      const mergedContextActual = usageSrc.contextActualTokens !== undefined
+        ? (usageSrc.contextActualTokens ?? (otherSrc.status === 'final' && sameTripletForCtx && otherSrc.contextActualTokens != null ? otherSrc.contextActualTokens : null))
+        : (otherSrc.status === 'final' && sameTripletForCtx && otherSrc.contextActualTokens !== undefined
+          ? otherSrc.contextActualTokens
+          : undefined);
+      const { contextActualTokens: _prevCtxActual, ...prevWithoutCtxActual } = prev;
       return {
-        ...prev,
+        ...prevWithoutCtxActual,
         ...usageSrc,
+        ...(mergedUsageFields || (preservedCw > 0 ? { cacheCreationTokensIncluded: preservedCw } : {})),
+
+        ...(mergedContextActual !== undefined
+          ? { contextActualTokens: mergedContextActual }
+          : {}),
         callId: chosenCallId,
         cascadeId: prev.cascadeId || next.cascadeId || cascadeId || null,
         stepIndex: prev.stepIndex ?? next.stepIndex ?? null,
@@ -9731,7 +12621,6 @@
       };
     };
 
-    // 1. 归一化全部调用并用两级无损去重器消除跨源重复（同时绝不吞并同 step 的不同真实重试调用）
     const dedupMap = new Map();
     const dupSeqMap = new Map();
     for (const raw of (Array.isArray(calls) ? calls : [])) {
@@ -9762,7 +12651,6 @@
       }
     }
 
-    // 第 2 级：按 (cascadeId, agentRole, stepIndex) 消除同次调用在不同 ID 格式 (RPC ID vs bot-* vs cid#step) 间的重复
     const level1Calls = Array.from(dedupMap.values());
     const byStepBucket = new Map();
     const noStepCalls = [];
@@ -9789,7 +12677,6 @@
         allCalls.push(bucketCalls[0]);
         continue;
       }
-      // 优先让真实 RPC ID 作为主宿主接收 fallback / bot-* 记录的属性
       bucketCalls.sort((a, b) => {
         const fa = isFallbackOrTranscriptId(a.callId) ? 1 : 0;
         const fb = isFallbackOrTranscriptId(b.callId) ? 1 : 0;
@@ -9799,7 +12686,6 @@
       const active = [...bucketCalls];
       const removed = new Array(active.length).fill(false);
 
-      // Pass 2A: 同 (cascadeId, role, stepIndex) + 非零 Token 三元组精确相等 + 时间不冲突 -> 同次调用 1-to-1 无损合并
       for (let i = 0; i < active.length; i++) {
         if (removed[i]) continue;
         for (let j = i + 1; j < active.length; j++) {
@@ -9819,7 +12705,6 @@
         }
       }
 
-      // Pass 2B: 单条 transcript fallback 快照 -> 单条真实 RPC 更新（如 Step 7.2 中同 step 仅有一对流式->完成升级）
       const remIndices = [];
       for (let i = 0; i < active.length; i++) {
         if (!removed[i]) remIndices.push(i);
@@ -9856,7 +12741,6 @@
       return String(a.callId || '').localeCompare(String(b.callId || ''));
     });
 
-    // 1.2 为每条去重后的请求确定权威模型归属，确保 Orchestrator、Worker 与未知模型清晰分桶且与总量 100% 恒等
     const modelAccMap = new Map();
     let totalCallsAll = 0;
     let totalMainAll = 0;
@@ -9872,10 +12756,11 @@
       const mBucket = resolveModelUsageBucket(c, cascadeConfigs, availableModels);
       const rawPidCand = String(c.rawPlaceholderId || '').trim();
       const rawModelCand = String(c.modelExactId || c.model || '').trim();
-      const isPlaceholderUnmapped = !mBucket.isAttributed && Boolean(
-        mBucket.rawPlaceholderId || rawPidCand || /^(?:model_placeholder_|placeholder[-_])/i.test(rawModelCand)
+      const isPlaceholderUnmapped = Boolean(
+        mBucket.isUnknownRawId ||
+        (!mBucket.isAttributed && (mBucket.rawPlaceholderId || rawPidCand || /^(?:model_placeholder_|placeholder[-_])/i.test(rawModelCand)))
       );
-      const isUnknown = !mBucket.isAttributed || mBucket.modelKey === UNATTRIBUTED_MODEL_KEY;
+      const isUnknown = !mBucket.isAttributed || Boolean(mBucket.isUnknownRawId) || mBucket.modelKey === UNATTRIBUTED_MODEL_KEY;
 
       let attrKey = mBucket.modelKey || UNATTRIBUTED_MODEL_KEY;
       let attrLabel = mBucket.modelLabel || null;
@@ -10016,7 +12901,6 @@
         return String(a.modelKey).localeCompare(String(b.modelKey));
       });
 
-    // 1.5. 按主会话步序计算逐步上下文增量 (deltaFromPrevStep) 与最大单步跃升
     let prevMainCtxTok = null;
     let initialContextTokens = null;
     let latestContextTokens = null;
@@ -10050,7 +12934,6 @@
     }
     if (maxJumpCall) maxJumpCall.isMaxContextJump = true;
 
-    // 2. 构建规范化用户轮次边界（按 stepIndex 升序）
     const sortedTurns = (Array.isArray(turnMarkers) ? turnMarkers : [])
       .filter(t => t && (Number.isInteger(Number(t.stepIndex)) || t.timestamp || t.created_at))
       .map((t, idx) => {
@@ -10116,7 +12999,6 @@
         continue;
       }
 
-      // 主代理调用：严格优先按 stepIndex 定位轮次
       let targetIdx = -1;
       if (c.stepIndex !== null && (!cascadeId || !c.cascadeId || String(c.cascadeId).toLowerCase() === String(cascadeId).toLowerCase())) {
         targetIdx = findTurnByStep(c.stepIndex);
@@ -10205,7 +13087,6 @@
       resultTurns.push(finalizeTurnBucket(b));
     }
 
-    // 计算逐轮上下文净变化 deltaFromPrevTurn
     let prevTurnCtxTok = null;
     for (const t of resultTurns) {
       if (t.lastContextTokens !== null && t.lastContextTokens !== undefined) {
@@ -10227,7 +13108,6 @@
       maxJumpDeltaTokens: maxJumpDeltaTokens !== null ? maxJumpDeltaTokens : null
     };
 
-    // 汇总会话耗时各阶段 (TTFT 等待 / 流式输出 / 工具执行估算)
     let totalTtftSec = 0;
     let ttftCount = 0;
     let totalStreamingSec = 0;
@@ -10259,7 +13139,6 @@
       }
     }
     if (totalToolExecSec <= 0) {
-      // 无显式工具耗时时，仅在同一轮连续主会话调用间隙估算 (0.05s ~ 180s)
       for (const t of resultTurns) {
         const turnMainCalls = (t.calls || []).filter(c => c.agentRole !== 'subagent' && c.timestamp);
         for (let ci = 1; ci < turnMainCalls.length; ci++) {
@@ -10321,8 +13200,13 @@
       return Array.isArray(list) && list.some(x => x && x.agentRole === 'subagent');
     }
 
-    // 汇总主子 Agent 家族 · 按去重后的 allCalls 计算，主代理与子代理严格分离、绝不重复计入
     const sessionBudgetHint = Number(options.budgetTokens) > 0 ? Number(options.budgetTokens) : null;
+    const fleetCascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
+    const fleetAvailableModels = options.availableModels && typeof options.availableModels === 'object' ? options.availableModels : null;
+    const lookupModelMaxTokens = (modelCandidates = []) => {
+      return resolveModelMaxContextTokens(modelCandidates, fleetCascadeConfigs, fleetAvailableModels);
+    };
+
     const initAgentStats = (meta = {}) => ({
       ...meta,
       callCount: 0,
@@ -10336,6 +13220,9 @@
       costUSD: 0,
       latestContextTokens: 0,
       latestTimestamp: 0,
+      latestCallBudgetTokens: null,
+      latestModelCandidates: [],
+      validSpeedCalls: [],
       hasError: false,
       hasRunning: false,
       modelsSet: new Set(),
@@ -10346,8 +13233,29 @@
       const cap = Number(acc.cacheReadTokens || 0);
       const outp = Number(acc.outputTokens || 0);
       const tok = Math.max(1, inp + cap + outp);
+      const totalInput = inp + cap;
+      const cacheHitPct = totalInput > 0 ? Number(((cap / totalInput) * 100).toFixed(1)) : null;
       const ctxUsed = Number(acc.latestContextTokens || 0);
-      const ctxPct = (sessionBudgetHint && ctxUsed > 0) ? Math.min(100, Number(((ctxUsed / sessionBudgetHint) * 100).toFixed(1))) : null;
+      const isMainAgent = acc.role === 'main';
+      let ownBudgetTokens = null;
+      let contextBudgetSource = 'unknown';
+      if (Number.isFinite(Number(acc.latestCallBudgetTokens)) && Number(acc.latestCallBudgetTokens) > 0) {
+        ownBudgetTokens = Number(acc.latestCallBudgetTokens);
+        contextBudgetSource = 'call_record';
+      } else {
+        const fromConfig = lookupModelMaxTokens(acc.latestModelCandidates);
+        if (fromConfig !== null && fromConfig > 0) {
+          ownBudgetTokens = fromConfig;
+          contextBudgetSource = 'model_capability';
+        } else if (isMainAgent && sessionBudgetHint !== null) {
+          ownBudgetTokens = sessionBudgetHint;
+          contextBudgetSource = 'session_budget_hint';
+        }
+      }
+      const ctxPct = (ownBudgetTokens && ownBudgetTokens > 0 && ctxUsed > 0)
+        ? Math.min(100, Number(((ctxUsed / ownBudgetTokens) * 100).toFixed(1)))
+        : null;
+      const spdSummary = summarizeSessionSpeed(acc.validSpeedCalls);
       return {
         ...acc,
         modelLabel: Array.from(acc.modelsSet)[0] || '',
@@ -10360,8 +13268,13 @@
         durationSec: Number(acc.totalDurationSec.toFixed(2)),
         costUSD: Number(acc.costUSD.toFixed(4)),
         stepCount: acc.stepIndices.size || acc.callCount,
+        cacheHitPct,
+        avgStreamTps: spdSummary?.avgStreamTps ?? null,
+        avgOverallTps: spdSummary?.avgOverallTps ?? null,
+        speedSampleCount: spdSummary?.count ?? 0,
         contextUsedTokens: ctxUsed,
-        contextBudgetTokens: sessionBudgetHint,
+        contextBudgetTokens: ownBudgetTokens,
+        contextBudgetSource,
         contextPct: ctxPct,
         status: acc.hasRunning ? 'running' : (acc.hasError ? 'failed' : 'completed'),
         compositionRatios: {
@@ -10371,7 +13284,10 @@
         },
         stepIndices: undefined,
         modelsSet: undefined,
-        modelStatsMap: undefined
+        modelStatsMap: undefined,
+        latestCallBudgetTokens: undefined,
+        latestModelCandidates: undefined,
+        validSpeedCalls: undefined
       };
     };
     const mainAcc = initAgentStats({ role: 'main', agentId: cascadeId || 'main' });
@@ -10390,6 +13306,7 @@
         acc.streamingSec += Number(c.streamingSec || 0);
         const dur = Number(c.durationSec ?? ((Number(c.ttftSec) || 0) + (Number(c.streamingSec) || 0)));
         if (Number.isFinite(dur) && dur > 0) acc.totalDurationSec += dur;
+        if (isValidSpeedSample(c)) acc.validSpeedCalls.push(c);
         if (Number.isFinite(Number(c.costUSD))) {
           acc.costUSD += Number(c.costUSD);
         } else {
@@ -10398,11 +13315,20 @@
         }
         const tsNum = Number(c.timestamp || 0);
         const ctxTok = Number(c.contextWindowTokens ?? ((Number(c.inputTokens) || 0) + (Number(c.cacheReadTokens) || 0)));
+        const callBudgetCand = Number(c.contextBudgetTokens ?? c.serviceLimit ?? c.modelMaxTokens ?? c.maxTokens);
+        const callModelCands = [c.modelExactId, c.stableModelId, c.rawModelId, c.model, c.modelLabel, c.attributedModelLabel].filter(Boolean);
         if (ctxTok > 0 && tsNum >= acc.latestTimestamp) {
           acc.latestTimestamp = tsNum;
           acc.latestContextTokens = ctxTok;
+          if (Number.isFinite(callBudgetCand) && callBudgetCand > 0) acc.latestCallBudgetTokens = callBudgetCand;
+          if (callModelCands.length) acc.latestModelCandidates = callModelCands;
         } else if (ctxTok > 0 && acc.latestContextTokens === 0) {
           acc.latestContextTokens = ctxTok;
+          if (Number.isFinite(callBudgetCand) && callBudgetCand > 0) acc.latestCallBudgetTokens = callBudgetCand;
+          if (callModelCands.length) acc.latestModelCandidates = callModelCands;
+        } else if (acc.latestModelCandidates.length === 0 && callModelCands.length) {
+          acc.latestModelCandidates = callModelCands;
+          if (Number.isFinite(callBudgetCand) && callBudgetCand > 0 && !acc.latestCallBudgetTokens) acc.latestCallBudgetTokens = callBudgetCand;
         }
         if (c.status === 'streaming') acc.hasRunning = true;
         if (c.error || c.outcomeStatus === 'failed') acc.hasError = true;
@@ -10446,7 +13372,6 @@
     const fleetCombinedTotalTokens = allCalls.reduce((sum, c) => sum + Number(c.totalTokens || 0), 0);
     const subagentsSum = subagentsList.reduce((sum, s) => sum + s.totalTokens, 0);
 
-    // 按步骤与时间合并主子协作时间线，直观还原代理派生与交接节点
     const rawTaskEvents = Array.isArray(options.taskEvents) ? options.taskEvents : [];
     const collabEvents = [];
     const interactionReceipts = [];
@@ -10590,6 +13515,21 @@
     for (const c of placedCalls) {
       placedCallsSumTokens += Number(c.totalTokens ?? ((c.inputTokens || 0) + (c.cacheReadTokens || 0) + (c.outputTokens || 0)));
     }
+    let totalThinkingAll = 0;
+    for (const c of allCalls) {
+      totalThinkingAll += Math.max(0, Number(c.thinkingTokens || 0));
+    }
+    const regularOutputAll = Math.max(0, totalOutAll - totalThinkingAll);
+    const reqCostRollup = summarizeSessionRequestCosts(allCalls);
+    const sessionCostSummary = {
+      totalCostUSD: reqCostRollup.costUSD,
+      cacheSavingsUSD: reqCostRollup.savingsUSD,
+      savingsRatio: reqCostRollup.savingsRatio,
+      pricedCount: reqCostRollup.rows.length - reqCostRollup.unpriced,
+      unpricedCount: reqCostRollup.unpriced,
+      totalCount: allCalls.length,
+      hasAnyPriced: (reqCostRollup.rows.length - reqCostRollup.unpriced) > 0
+    };
     const sessionTokenTotals = {
       callCount: totalCallsAll,
       mainCallCount: totalMainAll,
@@ -10597,6 +13537,8 @@
       inputTokens: totalInpAll,
       cacheReadTokens: totalCapAll,
       outputTokens: totalOutAll,
+      thinkingTokens: totalThinkingAll,
+      regularOutputTokens: regularOutputAll,
       totalTokens: totalTokAll,
       mainOnly: mainOnlyTotals,
       subagentsOnly: subOnlyTotals,
@@ -10616,6 +13558,7 @@
     };
 
     const overallCacheSummary = summarizeCacheReadStats(allCalls);
+    const cliReportedUsage = options.sessionSource === 'cli' ? summarizeCliReportedUsage(allCalls, cascadeId) : null;
     return {
       cascadeId,
       turns: resultTurns,
@@ -10625,6 +13568,8 @@
       subagentCallsCount: totalSubAll,
       modelBreakdown,
       sessionTokenTotals,
+      sessionCostSummary,
+      ...(cliReportedUsage ? { cliReportedUsage } : {}),
       cacheSummary: overallCacheSummary,
       contextDeltaSummary,
       timingSummary,
@@ -10633,9 +13578,6 @@
     };
   }
 
-  /**
-   * ELV-98: 基于规范化会话时间线构建上下文总量 / 增量 Δ 趋势序列，明确区分服务端真实用量与本地估算口径
-   */
   function buildContextTrendSeries(timeline, options = {}) {
     const mode = options.mode === 'delta' ? 'delta' : 'total';
     const granularity = options.granularity === 'turn' ? 'turn' : 'step';
@@ -10794,7 +13736,6 @@
     let truncatedCount = 0;
     if (totalPoints > maxPoints) {
       if (compressAll) {
-        // 全会话全景压缩带：均匀保留首点、末点、事件标旗点及各桶极值点，呈现完整脉络与压缩谷底
         const keptIdx = new Set([0, totalPoints - 1]);
         const bucketCount = Math.max(4, maxPoints - 2);
         const step = (totalPoints - 2) / bucketCount;
@@ -10873,9 +13814,6 @@
     };
   }
 
-  /**
-   * 评估桌面会话实时 4 态运行状态 (idle / running / slow / error) 与等待原因
-   */
   function evaluateSessionRuntimeStatus(input = {}) {
     const isOffline = Boolean(input.isOffline);
     const isUserCanceled = Boolean(input.isUserCanceled);
@@ -10971,11 +13909,26 @@
     };
   }
 
-  /**
-   * 拆分当前上下文 4 段构成（新增未命中 / 写缓存 / 读缓存 / 剩余）及 75% / 90% 阈值级别
-   * @param {Object} usage 用量对象 { inputTokens, freshInputTokens, cacheCreationInputTokens, cacheReadTokens, cacheTokens, outputTokens, actual }
-   * @param {number} limitTokens 预算上限
-   */
+  
+
+  function computeCacheStructure(usage = {}) {
+    const num = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : null);
+    const fresh = num(usage?.freshInputTokens ?? usage?.inputTokens ?? usage?.input_tokens) || 0;
+    const rawWrite = num(usage?.cacheCreationInputTokens ?? usage?.cache_creation_input_tokens ?? usage?.cacheWriteTokens);
+    const write = rawWrite || 0;
+    const read = num(usage?.cacheReadTokens ?? usage?.cacheTokens ?? usage?.cache_read_tokens) || 0;
+    const total = fresh + write + read;
+    const base = { freshInputTokens: fresh, cacheWriteTokens: write, cacheReadTokens: read, hasCacheWrite: rawWrite !== null, inputTotalTokens: total, denominator: 'reported_input_total' };
+    if (total <= 0) return { ...base, known: false, freshPct: 0, cacheWritePct: 0, cacheReadPct: 0 };
+    const parts = [['fresh', fresh], ['write', write], ['read', read]];
+    const raw = parts.map(([k, v]) => ({ k, exact: (v / total) * 1000 }));
+    const floors = raw.map((r) => ({ ...r, base: Math.floor(r.exact), frac: r.exact - Math.floor(r.exact) }));
+    let left = 1000 - floors.reduce((acc, r) => acc + r.base, 0);
+    floors.slice().sort((x, y) => y.frac - x.frac).forEach((r) => { if (left > 0 && parts.find(([k]) => k === r.k)[1] > 0) { r.base += 1; left -= 1; } });
+    const pct = Object.fromEntries(floors.map((r) => [r.k, r.base / 10]));
+    return { ...base, known: true, freshPct: pct.fresh, cacheWritePct: pct.write, cacheReadPct: pct.read };
+  }
+
   function computeContextSegments(usage = {}, limitTokens = 0) {
     const cap = Number.isFinite(Number(limitTokens)) && Number(limitTokens) > 0 ? Number(limitTokens) : 0;
     const rawCacheWrite = usage?.cacheCreationInputTokens ?? usage?.cache_creation_input_tokens ?? null;
@@ -10988,7 +13941,6 @@
     const sumFromSplit = freshInputTokens + cacheWriteTokens + cacheReadTokens + outputTokens;
     const explicitUsed = Number(usage?.actual ?? usage?.usedTokens ?? 0);
     const usedTokens = sumFromSplit > 0 ? sumFromSplit : (Number.isFinite(explicitUsed) && explicitUsed > 0 ? explicitUsed : 0);
-    // 当缺少 split 字段仅有 total actual 时，把 actual 归入新增段以便分段条可用，同时标 hasSplit=false
     const hasSplit = sumFromSplit > 0;
     const effectiveFresh = hasSplit ? (freshInputTokens + outputTokens) : usedTokens;
     const remainingTokens = cap > 0 ? Math.max(0, cap - usedTokens) : 0;
@@ -11017,22 +13969,13 @@
     };
   }
 
-  // =========================================================================
-  // ELV-91: 生成体验面板（纯流式速度 7 档 / TTFT 7 档 / 总耗时 7 档 / E 指数 6 档 / 三阶段）
-  // 最高采用依据：ELV-91 维护者指定终极版与 Gemini 11 页会话最终决策（左闭右开区间）
-  // =========================================================================
-
   const ELV91_SCORE_RULE_VERSION = 'elv91-v1';
 
-  /**
-   * 格式化人性化耗时（<60s 用秒；>=60s 进位分秒；>=3600s 进位时分）
-   * 示例：138.65s -> 2 分 19 秒；4200s -> 1 小时 10 分；3599.6s -> 1 小时 0 分。
-   */
   function formatHumanDuration(sec, lang = 'zh-CN') {
     if (sec === null || sec === undefined || sec === '') return '—';
     const n = Number(sec);
     if (!Number.isFinite(n) || n < 0) return '—';
-    const isEn = lang === 'en';
+    const isEn = lang !== 'zh-CN' && lang !== 'zh-TW';
     const isTw = lang === 'zh-TW';
     if (n >= 3600) {
       const totalMin = Math.round(n / 60);
@@ -11059,7 +14002,7 @@
 
   function pickI18nText(obj, lang) {
     if (!obj || typeof obj !== 'object') return String(obj || '');
-    if (lang === 'en') return obj.en ?? obj['zh-CN'] ?? '';
+    if (lang !== 'zh-CN' && lang !== 'zh-TW') return obj.en ?? obj['zh-CN'] ?? '';
     if (lang === 'zh-TW') return obj['zh-TW'] ?? obj['zh-CN'] ?? '';
     return obj['zh-CN'] ?? '';
   }
@@ -11071,7 +14014,7 @@
       color: '#DC2626',
       severity: 'critical',
       glyph: '✕',
-      title: { 'zh-CN': '彻底停滞', 'zh-TW': '徹底停滯', en: 'Stalled' },
+      title: { 'zh-CN': '基本停滞', 'zh-TW': '基本停滯', en: 'Stalled' },
       comment: {
         'zh-CN': '按帧播放. 每秒连 1 个字都憋不出来. 别耽误干活了. 这边建议先去隔壁开个 Claude、Codex 或豆包救救急吧.',
         'zh-TW': '逐幀播放. 每秒連 1 個字都憋不出來. 別耽誤工作了. 這邊建議先去隔壁開個 Claude、Codex 或豆包應急吧.',
@@ -11096,7 +14039,7 @@
       maxExclusive: 30,
       color: '#F59E0B',
       severity: 'warn',
-      glyph: '⚡',
+      glyph: '',
       title: { 'zh-CN': '慢于阅读', 'zh-TW': '慢於閱讀', en: 'Below Reading Pace' },
       comment: {
         'zh-CN': '挤牙膏中. 勉强能看但确实磨叽. 急性子可能有点难熬.',
@@ -11109,7 +14052,7 @@
       maxExclusive: 80,
       color: '#10B981',
       severity: 'good',
-      glyph: '⚡',
+      glyph: '',
       title: { 'zh-CN': '流畅跟读', 'zh-TW': '流暢跟讀', en: 'Smooth Pace' },
       comment: {
         'zh-CN': '丝滑够用. 刚好跑赢你的眼睛. 属于比较舒服的节奏.',
@@ -11122,7 +14065,7 @@
       maxExclusive: 180,
       color: '#3B82F6',
       severity: 'fast',
-      glyph: '⚡',
+      glyph: '',
       title: { 'zh-CN': '高速输出', 'zh-TW': '高速輸出', en: 'High Throughput' },
       comment: {
         'zh-CN': '火力全开. 字数蹭蹭往上涨. 几乎不用干等.',
@@ -11135,7 +14078,7 @@
       maxExclusive: 300,
       color: '#06B6D4',
       severity: 'rapid',
-      glyph: '⚡',
+      glyph: '',
       title: { 'zh-CN': '疾速刷屏', 'zh-TW': '疾速刷屏', en: 'Blazing Stream' },
       comment: {
         'zh-CN': '手速冒烟. 屏幕直接刷出残影. 眼睛快跟不上了.',
@@ -11148,7 +14091,7 @@
       maxExclusive: Infinity,
       color: '#8B5CF6',
       severity: 'epic',
-      glyph: '⚡',
+      glyph: '',
       title: { 'zh-CN': '瞬时爆发', 'zh-TW': '瞬時爆發', en: 'Instant Burst' },
       comment: {
         'zh-CN': '光速交卷. 刚回车就写完了. 甚至没看清过程.',
@@ -11164,12 +14107,12 @@
       maxExclusive: 1,
       color: '#10B981',
       severity: 'good',
-      glyph: '⚡',
+      glyph: '',
       title: { 'zh-CN': '秒回响应', 'zh-TW': '秒回回應', en: 'Instant First Token' },
       comment: {
-        'zh-CN': '几乎零延迟. 回车刚按下去就开始往外蹦字了.',
-        'zh-TW': '幾乎零延遲. 剛送出就開始往外蹦字了.',
-        en: 'Near-zero startup latency; tokens begin immediately.'
+        'zh-CN': '几乎无延迟. 回车刚按下去就开始往外蹦字了.',
+        'zh-TW': '幾乎無延遲. 剛送出就開始往外蹦字了.',
+        en: 'Minimal startup latency; tokens begin immediately.'
       }
     },
     {
@@ -11177,7 +14120,7 @@
       maxExclusive: 10,
       color: '#10B981',
       severity: 'good',
-      glyph: '⏳',
+      glyph: '',
       title: { 'zh-CN': '正常等待', 'zh-TW': '正常等待', en: 'Normal Wait' },
       comment: {
         'zh-CN': '属于常规反应时间. 稍微喘口气就来了.',
@@ -11190,7 +14133,7 @@
       maxExclusive: 30,
       color: '#F59E0B',
       severity: 'warn',
-      glyph: '⏳',
+      glyph: '',
       title: { 'zh-CN': '思考较久', 'zh-TW': '思考較久', en: 'Extended Thinking' },
       comment: {
         'zh-CN': '正在酝酿情绪. 遇到长上下文或深度思考时挺常见的.',
@@ -11355,7 +14298,7 @@
     },
     {
       grade: 'A',
-      glyph: '⚡',
+      glyph: '',
       minInclusive: 75,
       color: '#3B82F6',
       severity: 'fast',
@@ -11429,7 +14372,7 @@
           id: tier.id,
           color: tier.color,
           severity: tier.severity,
-          glyph: tier.glyph || '⚡',
+          glyph: typeof tier.glyph === 'string' ? tier.glyph : '',
           title: pickI18nText(tier.title, lang),
           comment: pickI18nText(tier.comment, lang)
         };
@@ -11440,7 +14383,7 @@
       id: last.id,
       color: last.color,
       severity: last.severity,
-      glyph: last.glyph || '⚡',
+      glyph: typeof last.glyph === 'string' ? last.glyph : '',
       title: pickI18nText(last.title, lang),
       comment: pickI18nText(last.comment, lang)
     };
@@ -11467,7 +14410,7 @@
           grade: g.grade,
           color: g.color,
           severity: g.severity,
-          glyph: g.glyph || '⚡',
+          glyph: typeof g.glyph === 'string' ? g.glyph : '',
           title: pickI18nText(g.title, lang),
           comment: pickI18nText(g.comment, lang)
         };
@@ -11484,10 +14427,6 @@
     };
   }
 
-  /**
-   * 评估流式输出稳定性（必须同时满足采样点数 >= 15、纯流式耗时 > 2.0s 且真实间隔 CV <= 0.65）。
-   * 若缺少实际间隔波动数据，严禁凭直觉或流式均速给出平稳勾选。
-   */
   function computeStreamStability(input = {}) {
     if (input && (input.isSyntheticPoll === true || input.sampleSource === 'poll' || input.sampleSource === 'synthetic')) {
       const streamingSec = Number(input.streamingSec);
@@ -11555,10 +14494,6 @@
     };
   }
 
-  /**
-   * 计算 ELV-91 综合体验指数 E ∈ [0, 100]（Weber-Fechner + Hill Log-Logistic + Cobb-Douglas）。
-   * 若缺少必需指标或满足极端小样本门槛（outputTokens < 15 && totalDurationSec < 2），不强行补造分数。
-   */
   function calculateExperienceScore(input = {}, lang = 'zh-CN') {
     const outRaw = input.outputTokens;
     const outputTokens = (outRaw !== undefined && outRaw !== null && Number.isFinite(Number(outRaw))) ? Number(outRaw) : null;
@@ -11645,13 +14580,8 @@
     };
   }
 
-  /**
-   * ELV-91 三阶段生成体验综合判定器。
-   * 覆盖：等待首字(waiting) / 流式生成中(streaming) / 已完成(final) / 异常(canceled, failed, exceeded, network, idle)。
-   * 严格执行：左闭右开区间、TTFT > 30s 木桶优先警示、样本不足与缺失兜底、真实间隔方差平稳判定、防错因/重连承诺。
-   */
   function evaluateGenerationExperience(rawInput = {}, lang = 'zh-CN') {
-    const isEn = lang === 'en';
+    const isEn = lang !== 'zh-CN' && lang !== 'zh-TW';
     const isTw = lang === 'zh-TW';
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
     const outcome = String(input.outcomeStatus || input.status || '').toLowerCase();
@@ -11678,9 +14608,36 @@
       streamSpeed = Number((outputTokens / streamingSec).toFixed(1));
     }
 
-    const overallTps = (input.overallTps !== undefined && input.overallTps !== null && Number.isFinite(Number(input.overallTps)) && Number(input.overallTps) > 0)
+    const rawStreamSpeedUnclamped = streamSpeed;
+    const rawOverallTpsUnclamped = (input.overallTps !== undefined && input.overallTps !== null && Number.isFinite(Number(input.overallTps)) && Number(input.overallTps) > 0)
       ? Number(Number(input.overallTps).toFixed(1))
       : ((outputTokens !== null && outputTokens > 0 && totalDurationSec !== null && totalDurationSec > 0) ? Number((outputTokens / totalDurationSec).toFixed(1)) : null);
+
+    const unifiedStreamCheck = computeUnifiedDisplaySpeed({
+      outputTokens,
+      ttftSec,
+      streamingSec,
+      durationSec: totalDurationSec,
+      streamingTps: rawStreamSpeedUnclamped,
+      tps: rawOverallTpsUnclamped,
+      isSettledStream: input.isSettledStream,
+      callId: input.callId || null
+    }, { mode: 'streaming', lang, source: 'evaluateGenerationExperience', logAnomaly: false });
+    const unifiedE2eCheck = computeUnifiedDisplaySpeed({
+      outputTokens,
+      ttftSec,
+      streamingSec,
+      durationSec: totalDurationSec,
+      tps: rawOverallTpsUnclamped,
+      callId: input.callId || null
+    }, { mode: 'e2e', lang, source: 'evaluateGenerationExperience', logAnomaly: false });
+
+    streamSpeed = (rawStreamSpeedUnclamped !== null && rawStreamSpeedUnclamped <= MAX_REASONABLE_TPS)
+      ? rawStreamSpeedUnclamped
+      : null;
+    const overallTps = unifiedE2eCheck.valid ? unifiedE2eCheck.tps : null;
+    const isSpeedAnomaly = Boolean(unifiedStreamCheck.isAnomaly || unifiedE2eCheck.isAnomaly);
+    const speedAnomalyHint = isSpeedAnomaly ? getSpeedAnomalyHoverHint(lang) : '';
 
     const ttftRatioPct = (ttftSec !== null && totalDurationSec !== null && totalDurationSec > 0)
       ? Number((Math.min(100, Math.max(0, (ttftSec / totalDurationSec) * 100))).toFixed(1))
@@ -11702,7 +14659,6 @@
       else phase = 'idle';
     }
 
-    // 队列等待态：前序生成尚未结束，不计入 TTFT 首字等待时钟
     if (phase === 'queued') {
       return {
         phase: 'queued',
@@ -11711,7 +14667,7 @@
           text: isEn ? 'Queued' : (isTw ? '排隊中' : '排队中'),
           color: '#9CA3AF',
           severity: 'neutral',
-          glyph: '⏳'
+          glyph: ''
         },
         shortTitle: isEn ? 'Queued' : (isTw ? '排隊中' : '排队中'),
         comment: isEn
@@ -11732,7 +14688,6 @@
       };
     }
 
-    // 远程/云端对话且本地无轨迹数据（Issue #56）
     if (phase === 'remote_unavailable') {
       return {
         phase: 'remote_unavailable',
@@ -11741,7 +14696,7 @@
           text: isEn ? 'Remote' : (isTw ? '遠端對話' : '远程对话'),
           color: '#9CA3AF',
           severity: 'neutral',
-          glyph: '☁'
+          glyph: ''
         },
         shortTitle: isEn ? 'Remote Session' : (isTw ? '遠端對話無法測速' : '远程对话无法测速'),
         comment: isEn
@@ -11762,7 +14717,6 @@
       };
     }
 
-    // 异常 / 取消 / 空闲状态处理（绝不制造评分或速率）
     if (phase === 'idle') {
       return {
         phase: 'idle',
@@ -11771,7 +14725,7 @@
           text: isEn ? 'Standby' : (isTw ? '待生成' : '待生成'),
           color: '#9CA3AF',
           severity: 'neutral',
-          glyph: '⚡'
+          glyph: ''
         },
         shortTitle: isEn ? 'Standby' : '待生成',
         comment: isEn
@@ -11824,14 +14778,13 @@
       };
     }
 
-    // 阶段 1：仍在等待首字 (waiting)
     if (phase === 'waiting') {
       const waitSec = elapsedSec ?? 0;
       const waitFmt = formatHumanDuration(waitSec, lang);
       const tTier = classifyTtftTier(waitSec, lang);
       let color = '#9CA3AF';
       let severity = 'neutral';
-      let glyph = '⏳';
+      let glyph = '';
       let shortTitle = isEn ? 'Awaiting First Token' : '等待首字';
       let comment = isEn
         ? `Waiting for response (${waitSec.toFixed(1)}s elapsed); rate evaluation paused.`
@@ -11866,7 +14819,6 @@
       };
     }
 
-    // 已拿到首字之后（streaming 或 final）先算核心组件
     const ttftTier = ttftSec !== null ? classifyTtftTier(ttftSec, lang) : null;
     const speedTier = streamSpeed !== null ? classifyStreamSpeedTier(streamSpeed, lang) : null;
     const durationTier = totalDurationSec !== null ? classifyDurationTier(totalDurationSec, lang) : null;
@@ -11889,7 +14841,6 @@
       }, lang)
       : { available: false, skippedReason: 'streaming', score: null, grade: null, tier: null, ruleVersion: ELV91_SCORE_RULE_VERSION };
 
-    // 按规则 2 / 3 / 4 判断实时速度与首字等待展示评价
     const isLongTtft = ttftSec !== null && ttftSec > 30;
     const lowStreamTokens = outputTokens !== null && outputTokens < 15;
     const shortStreamTime = streamingSec !== null && streamingSec < 0.5;
@@ -11897,11 +14848,11 @@
     const isShortStreamOnly = !lowStreamTokens && shortStreamTime;
     const isSampleSparse = lowStreamTokens || shortStreamTime;
     const isReliableSpeed = !(isSampleSparse || hasMissingSpeed);
-    const shortWindowEstimateSpeed = (isSampleSparse && streamSpeed !== null) ? streamSpeed : null;
+    const shortWindowEstimateSpeed = (isSampleSparse && streamSpeed !== null && streamSpeed <= MAX_REASONABLE_TPS) ? streamSpeed : null;
 
     let evalColor = '#9CA3AF';
     let evalSeverity = 'neutral';
-    let evalGlyph = '⚡';
+    let evalGlyph = '';
     let evalTitle = '';
     let evalComment = '';
     let subLabel = '';
@@ -11914,7 +14865,6 @@
       : '';
 
     if (isLongTtft) {
-      // 规则 2：首字 > 30s 木桶优先警示规则（若流式样本过短或无有效速率，不把短窗口突发换算当作后续极快）
       evalColor = ttftTier.color;
       evalSeverity = ttftTier.severity;
       evalGlyph = ttftTier.glyph;
@@ -11954,7 +14904,6 @@
         subLabel = (isEn ? `TTFT ${ttftFormatted} · Stream ${streamSpeed} tok/s` : `首字 ${ttftFormatted} · 流式 ${streamSpeed} tok/s`) + stableSuffix;
       }
     } else if (isSampleSparse || hasMissingSpeed) {
-      // 规则 3：样本/数据不足兜底（严格区分“仅输出字少”与“流式持续时间过短”）
       evalColor = '#9CA3AF';
       evalSeverity = 'neutral';
       evalGlyph = '⏳';
@@ -11982,7 +14931,6 @@
         ? (isEn ? `TTFT ${ttftFormatted} · Stability skipped` : (isTw ? `首字 ${ttftFormatted} · 略過穩定性評估` : `首字 ${ttftFormatted} · 跳过稳定性评估`))
         : (isEn ? 'Stability skipped' : (isTw ? '略過穩定性評估' : '跳过稳定性评估'));
     } else {
-      // 规则 4：常规组合（TTFT <= 30s 且样本充足）
       evalColor = speedTier.color;
       evalSeverity = speedTier.severity;
       evalGlyph = speedTier.glyph;
@@ -11995,7 +14943,6 @@
       subLabel = `${ttftPart}${isEn ? 'Stream' : '流式'} ${streamSpeed} tok/s${stableSuffix}`;
     }
 
-    // 阶段 3 完成态主徽章：若 E 有效显示 E 分与等级；样本过少或缺失时显式兜底；流式进行中显示实时流速主档位
     let mainBadgeText = evalTitle;
     let mainBadgeColor = evalColor;
     let mainBadgeSeverity = evalSeverity;
@@ -12027,6 +14974,9 @@
     return {
       phase,
       scoreRuleVersion: ELV91_SCORE_RULE_VERSION,
+      isSpeedAnomaly,
+      speedAnomalyHint,
+      unifiedSpeed: unifiedStreamCheck,
       badge: {
         text: mainBadgeText,
         color: mainBadgeColor,
@@ -12059,20 +15009,10 @@
     };
   }
 
-  /**
-   * 规范化语义版本号用于严格相等判定
-   * @param {string|null|undefined} rawVer
-   * @returns {string}
-   */
   function normalizeStrictVersion(rawVer) {
     return String(rawVer || '').trim().replace(/^v/i, '').toLowerCase();
   }
 
-  /**
-   * 计算更新流程的严格阶段状态，确保仅在已下载、待重启与新版已生效三态间精确流转
-   * @param {Object} input
-   * @returns {Object}
-   */
   function computeStrictUpdateState(input = {}) {
     const src = input && typeof input === 'object' ? input : {};
     const hasBridge = src.hasBridge !== false;
@@ -12092,6 +15032,14 @@
     );
     const pendingRestart = Boolean(src.pendingUpdateRestart);
     const lastError = src.lastError || (applyRes?.ok === false ? applyRes.error : null) || (checkRes?.ok === false ? checkRes.error : null) || null;
+    const isDeferredAsarRestart = Boolean(
+      (applyRes && applyRes.ok === true && (applyRes.deferredOnExit === true || applyRes.stagedForRestart === true)) ||
+      (checkRes && checkRes.ok === true && (checkRes.deferredPendingRestart === true || checkRes.stagedForRestart === true))
+    );
+    const isNativePluginUpdate = Boolean(
+      (applyRes && applyRes.ok === true && (applyRes.nativePluginUpdated === true || applyRes.replugRequired === true || applyRes.mode === 'native-plugin')) ||
+      (checkRes && checkRes.ok === true && (checkRes.nativePluginUpdated === true || checkRes.replugRequired === true))
+    );
 
     let stage = 'idle';
     if (!hasBridge) {
@@ -12104,6 +15052,8 @@
       stage = 'error';
     } else if (applyRes && applyRes.ok === true) {
       const isLiveStagedOnly = Boolean(
+        !isDeferredAsarRestart &&
+        !isNativePluginUpdate &&
         (applyRes.liveStaged === true || applyRes.diskInstalled === false || applyRes.mode === 'live') &&
         !applyRes.liveInjected
       );
@@ -12116,7 +15066,10 @@
           (appliedTarget && normBackend && normBackend === appliedTarget && !backendMismatch) ||
           (applyRes.liveInjected && applyRes.backendHotReloaded && rendererAligned && !backendMismatch)
         );
-        stage = (rendererAligned && backendAligned && !pendingRestart) ? 'active' : 'pending_restart';
+        const nativeHotReloadConfirmed = Boolean(isNativePluginUpdate && rendererAligned && backendAligned);
+        stage = (!isDeferredAsarRestart && rendererAligned && backendAligned && (!pendingRestart || nativeHotReloadConfirmed))
+          ? 'active'
+          : 'pending_restart';
       }
     } else if (normTarget && src.updateActivatedTarget) {
       const targetAligned = Boolean(normRenderer === normTarget && normBackend === normTarget && !backendMismatch && !pendingRestart);
@@ -12130,7 +15083,11 @@
         stage = 'available';
       } else if (checkRes.livePendingReload) {
         stage = 'downloaded';
-      } else if (checkRes.diskPendingRestart || pendingRestart) {
+      } else if (checkRes.nativePluginUpdated || checkRes.replugRequired) {
+        const nativeTarget = normTarget || normalizeStrictVersion(checkRes.installedVersion || checkRes.latestVersion);
+        const alignedNow = Boolean(nativeTarget && normRenderer === nativeTarget && normBackend === nativeTarget && !backendMismatch);
+        stage = alignedNow ? 'active' : 'pending_restart';
+      } else if (checkRes.diskPendingRestart || checkRes.deferredPendingRestart || pendingRestart) {
         stage = 'pending_restart';
       } else {
         stage = 'latest';
@@ -12147,25 +15104,4375 @@
       backendSource: src.backendSource || null,
       backendMismatch,
       pendingRestart,
+      deferredOnExit: isDeferredAsarRestart,
+      nativePluginUpdated: isNativePluginUpdate,
       targetVersion,
-      downloaded: stage === 'downloaded' || Boolean(applyRes?.ok && (applyRes.downloaded || applyRes.liveStaged || applyRes.diskInstalled)),
+      downloaded: stage === 'downloaded' || Boolean(applyRes?.ok && (applyRes.downloaded || applyRes.liveStaged || applyRes.diskInstalled || applyRes.nativePluginUpdated || applyRes.deferredOnExit || applyRes.stagedForRestart)),
       activeConfirmed: stage === 'active',
       error: lastError ? String(lastError) : null
     };
   }
 
+  function compactionReleasePercent(before, after) {
+    if (!(before > 0 && after > 0)) return null;
+    const percent = Math.max(0, before - after) / before * 100;
+    const rounded = Number(percent.toFixed(1));
+    return rounded === 100 || rounded === 0 ? percent : rounded;
+  }
+
+  function reconcileCompactionTerminalState(prevRecord, incomingPatch = {}, nowMs = Date.now()) {
+    const workingPhases = new Set(['accepted', 'compacting', 'waiting_checkpoint', 'rehydrating']);
+    const terminalPhases = new Set(['completed', 'cancelled', 'failed']);
+    const prev = (prevRecord && typeof prevRecord === 'object') ? { ...prevRecord } : null;
+    const patch = (incomingPatch && typeof incomingPatch === 'object') ? { ...incomingPatch } : {};
+    const isNewTask = patch.isNewTask === true && (!prev || (patch.taskKey && patch.taskKey !== prev.taskKey));
+    const nextPhase = patch.phase !== undefined ? patch.phase : (isNewTask ? 'idle' : prev?.phase || 'idle');
+
+    if (prev && !isNewTask) {
+      if (patch.taskKey && prev.taskKey && patch.taskKey !== prev.taskKey) {
+        return { record: prev, ignored: true, reason: 'different_task' };
+      }
+      if (prev.phase === 'completed') {
+        if (nextPhase !== 'completed') return { record: prev, ignored: true, reason: 'completed_terminal_protected' };
+        if (patch.allowMetricsEnrich !== true) return { record: prev, ignored: true, reason: 'already_completed' };
+        if (patch.afterTokens === prev.afterTokens && patch.afterTokensSource === prev.afterTokensSource) {
+          return { record: prev, ignored: true, reason: 'metrics_unchanged' };
+        }
+        if (prev.afterTokensSource === 'actual') {
+          return { record: prev, ignored: true, reason: 'actual_metrics_already_locked' };
+        }
+        if (patch.afterTokensSource !== 'actual' || !(readNonNegativeCount(patch.afterTokens) > 0)) {
+          return { record: prev, ignored: true, reason: 'missing_actual_metrics' };
+        }
+      }
+      if (terminalPhases.has(prev.phase) && workingPhases.has(nextPhase)) {
+        return { record: prev, ignored: true, reason: 'settled_task_ignores_working' };
+      }
+      if (prev.phase === 'cancelled' && prev.terminalConfirmedBy === 'user_cancel' && nextPhase === 'completed' && patch.allowCorrection !== true) {
+        return { record: prev, ignored: true, reason: 'user_cancel_preserved' };
+      }
+    }
+
+    const isCompletedEnrich = Boolean(prev && !isNewTask && prev.phase === 'completed' && patch.allowMetricsEnrich === true);
+    const cleanPatch = { ...patch };
+    delete cleanPatch.isNewTask;
+    delete cleanPatch.allowCorrection;
+    delete cleanPatch.allowMetricsEnrich;
+
+    const merged = {
+      ...(isNewTask ? {
+        cascadeId: prev?.cascadeId, startedAtMs: nowMs,
+        completedAtMs: null, settledTaskKey: null, settledCheckpointIndex: null,
+        checkpointIndexBefore: null, checkpointIndexAfter: null, baselineGeneratorCount: null,
+        beforeTokens: null, afterTokens: null, afterTokensSource: null
+      } : prev),
+      ...cleanPatch,
+      phase: nextPhase,
+      updatedAtMs: nowMs
+    };
+    if (isCompletedEnrich && Number(prev.completedAtMs) > 0) {
+      merged.completedAtMs = prev.completedAtMs;
+    }
+    const before = readNonNegativeCount(merged.beforeTokens), after = readNonNegativeCount(merged.afterTokens);
+    if (before > 0 && after > 0) {
+      const rel = Math.max(0, before - after);
+      merged.releasedTokens = rel;
+      merged.releasedPct = compactionReleasePercent(before, after);
+    } else {
+      merged.releasedTokens = null;
+      merged.releasedPct = null;
+    }
+    if (terminalPhases.has(nextPhase)) {
+      if (!(Number(merged.completedAtMs) > 0)) merged.completedAtMs = nowMs;
+      merged.settledTaskKey = (isCompletedEnrich && prev.settledTaskKey) || merged.taskKey || null;
+    } else if (isNewTask) {
+      merged.completedAtMs = null;
+      merged.settledTaskKey = null;
+      merged.terminalConfirmedBy = null;
+    }
+    return { record: merged, ignored: false, reason: null };
+  }
+
+  function summarizeSessionCompactions({ records = [], checkpoints = [], hasFullHistory = false } = {}) {
+    const seenKeys = new Set();
+    const completedItems = [];
+    let cancelledCount = 0;
+    let failedCount = 0;
+
+    for (const r of (Array.isArray(records) ? records : [])) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.phase === 'cancelled') { cancelledCount += 1; continue; }
+      if (r.phase === 'failed') { failedCount += 1; continue; }
+      if (r.phase !== 'completed') continue;
+      const dedupeKey = r.checkpointIndexAfter != null && Number.isInteger(Number(r.checkpointIndexAfter))
+        ? `cp:${Number(r.checkpointIndexAfter)}`
+        : (r.taskKey ? `task:${String(r.taskKey)}` : null);
+      if (dedupeKey && seenKeys.has(dedupeKey)) continue;
+      if (dedupeKey) seenKeys.add(dedupeKey);
+      completedItems.push(r);
+    }
+
+    for (const cp of (Array.isArray(checkpoints) ? checkpoints : [])) {
+      if (!cp || typeof cp !== 'object') continue;
+      if (cp.completed !== true && cp.confirmed !== true) continue;
+      const cpIdx = Number.isInteger(Number(cp.checkpointIndex ?? cp.index)) ? Number(cp.checkpointIndex ?? cp.index) : null;
+      const dedupeKey = cpIdx !== null ? `cp:${cpIdx}` : (cp.eventId ? `ev:${cp.eventId}` : null);
+      if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      completedItems.push({
+        taskKey: cp.eventId || dedupeKey,
+        phase: 'completed',
+        checkpointIndexAfter: cpIdx,
+        beforeTokens: cp.beforeTokens ?? null,
+        afterTokens: cp.afterTokens ?? null,
+        completedAtMs: cp.completedAtMs ?? cp.timestamp ?? null
+      });
+    }
+
+    return {
+      completedCount: completedItems.length,
+      cancelledCount,
+      failedCount,
+      isCompleteHistory: Boolean(hasFullHistory),
+      coverage: hasFullHistory ? 'full' : 'partial',
+      items: completedItems
+    };
+  }
+
+  function resolveTurnFooterModelAttribution(calls = [], options = {}) {
+    const list = Array.isArray(calls) ? calls.filter(Boolean) : [];
+    const isTurnAggregate = options.isTurnAggregate !== false && list.length > 1;
+    const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
+    const availableModels = options.availableModels || null;
+
+    const resolveSingle = (c) => {
+      if (!c || typeof c !== 'object') return { label: '', rawId: '', source: 'missing' };
+      const direct = String(c.attributedModelLabel || c.modelLabel || '').trim();
+      if (direct && !/^(未知|未知模型|unknown|unknown model)$/i.test(direct) && !/^model_placeholder_/i.test(direct)) {
+        return { label: direct, rawId: String(c.modelExactId || c.model || ''), source: 'direct_label' };
+      }
+      const ph = resolvePlaceholderModelInfo(c, cascadeConfigs, availableModels);
+      if (ph?.displayName && !/^(未知|未知模型|unknown|unknown model)$/i.test(ph.displayName)) {
+        return { label: ph.displayName, rawId: ph.rawId || ph.rawPlaceholderId || '', source: ph.mappingSource || 'placeholder_map' };
+      }
+      const candidates = [c.modelExactId, c.stableModelId, c.rawModelId, c.modelRaw, c.model, c.chatModel?.modelDisplayName, c.chatModel?.responseModel, c.chatModel?.model]
+        .filter(v => typeof v === 'string' && v.trim());
+      for (const cand of candidates) {
+        const clean = cand.trim();
+        if (/^(未知|未知模型|unknown|unknown model)$/i.test(clean)) continue;
+        for (const lk of buildLookupKeysForModel(clean)) {
+          if (MODEL_USAGE_ID_FALLBACK_LABELS[lk]) {
+            return { label: MODEL_USAGE_ID_FALLBACK_LABELS[lk], rawId: clean, source: 'fallback_label_map' };
+          }
+        }
+        const bucket = resolveModelUsageBucket({ model: clean }, cascadeConfigs, availableModels);
+        if (bucket?.isAttributed && bucket.variantLabel) {
+          return { label: bucket.variantLabel, rawId: clean, source: 'usage_bucket' };
+        }
+        if (!/^model_placeholder_/i.test(clean) && !/^m\d+$/i.test(clean)) {
+          return { label: clean, rawId: clean, source: 'raw_model_id' };
+        }
+      }
+      return { label: '', rawId: candidates[0] || '', source: 'unresolved' };
+    };
+
+    if (!list.length) {
+      return { label: '未知模型', models: [], isMixed: false, hasFallback: false, unknownReason: '本轮无可用请求记录', source: 'empty' };
+    }
+
+    if (!isTurnAggregate) {
+      const target = list[list.length - 1];
+      const one = resolveSingle(target);
+      const reqText = String(target.requestedModel || '').trim();
+      const hasFallback = Boolean(reqText && one.label && reqText.toLowerCase() !== one.label.toLowerCase());
+      if (one.label) {
+        return { label: one.label, models: [one.label], isMixed: false, hasFallback, unknownReason: '', source: one.source };
+      }
+      return {
+        label: '未知模型',
+        models: [],
+        isMixed: false,
+        hasFallback: false,
+        unknownReason: one.rawId ? `未识别模型 ID · ${one.rawId}` : '该请求未返回可靠模型标识',
+        source: 'unresolved'
+      };
+    }
+
+    const weightByModel = new Map();
+    let missingCount = 0;
+    let hasFallback = false;
+    for (const c of list) {
+      const res = resolveSingle(c);
+      if (!res.label) {
+        missingCount += 1;
+        continue;
+      }
+      const reqText = String(c.requestedModel || '').trim();
+      if (reqText && reqText.toLowerCase() !== res.label.toLowerCase()) hasFallback = true;
+      const weight = Math.max(1, Number(c.outputTokens || 0) * 4 + Number(c.totalTokens || 0));
+      weightByModel.set(res.label, (weightByModel.get(res.label) || 0) + weight);
+    }
+    const sortedModels = Array.from(weightByModel.entries()).sort((a, b) => b[1] - a[1]).map(x => x[0]);
+    if (sortedModels.length === 1) {
+      return {
+        label: sortedModels[0],
+        models: sortedModels,
+        isMixed: false,
+        hasFallback,
+        unknownReason: missingCount > 0 ? `另有 ${missingCount} 条辅助子调用缺模型字段` : '',
+        source: 'weighted_single'
+      };
+    }
+    if (sortedModels.length > 1) {
+      const lastCallModel = resolveSingle(list[list.length - 1]).label || sortedModels[0];
+      return {
+        label: `多模型 · ${sortedModels[0]} · ${sortedModels.length}模型`,
+        models: sortedModels,
+        lastCallModel,
+        isMixed: true,
+        hasFallback,
+        unknownReason: '',
+        source: 'weighted_multi'
+      };
+    }
+    return {
+      label: '未知模型',
+      models: [],
+      isMixed: false,
+      hasFallback: false,
+      unknownReason: '本轮全部请求均缺少可核验模型标识',
+      source: 'unresolved'
+    };
+  }
+
+  function alignTurnFootersWithTurns(toolbarMetaList = [], turnsList = [], options = {}) {
+    const metas = Array.isArray(toolbarMetaList) ? toolbarMetaList : [];
+    const turns = Array.isArray(turnsList) ? turnsList : [];
+    const M = metas.length;
+    const T = turns.length;
+    const result = new Array(M).fill(null);
+    if (M === 0 || T === 0) return result;
+
+    const boundTurnKeys = new Set();
+    if (M <= T) {
+      const offset = T - M;
+      for (let i = 0; i < M; i++) {
+        const tr = turns[offset + i];
+        const k = tr?.turnKey ? String(tr.turnKey) : '';
+        if (!tr || (k && boundTurnKeys.has(k))) continue;
+        if (k) boundTurnKeys.add(k);
+        result[i] = tr;
+      }
+      return result;
+    }
+
+    const targetSid = String(options.sessionId || '').trim();
+    const turnsByKey = new Map();
+    for (const tr of turns) {
+      const k = tr?.turnKey ? String(tr.turnKey) : '';
+      if (k && !turnsByKey.has(k)) turnsByKey.set(k, tr);
+    }
+
+    let preservedCount = 0;
+    for (let i = 0; i < M; i++) {
+      const meta = metas[i];
+      if (!meta || typeof meta !== 'object') continue;
+      const existingKey = String(meta.existingTurnKey || '').trim();
+      const existingSid = String(meta.existingSessionId || '').trim();
+      if (!existingKey) continue;
+      if (targetSid && existingSid && existingSid !== targetSid) continue;
+      const matched = turnsByKey.get(existingKey);
+      if (!matched || boundTurnKeys.has(existingKey)) continue;
+      boundTurnKeys.add(existingKey);
+      result[i] = matched;
+      preservedCount += 1;
+    }
+
+    if (options.turnsSource === 'fallback' && preservedCount === 0 && !options.hasUnmappedLaterCalls) {
+      const startIdx = M - T;
+      for (let i = startIdx; i < M; i++) {
+        const tr = turns[i - startIdx];
+        const k = tr?.turnKey ? String(tr.turnKey) : '';
+        if (!tr || (k && boundTurnKeys.has(k))) continue;
+        if (k) boundTurnKeys.add(k);
+        result[i] = tr;
+      }
+      return result;
+    }
+
+    const firstTurnIdx = Number(turns[0]?.turnIndex);
+    const startsFromHead = !Number.isFinite(firstTurnIdx) || firstTurnIdx <= 1;
+    if (startsFromHead) {
+      const turnIndexByRef = new Map();
+      for (let tIdx = 0; tIdx < T; tIdx++) {
+        const trRef = turns[tIdx];
+        if (trRef && !turnIndexByRef.has(trRef)) {
+          turnIndexByRef.set(trRef, tIdx);
+        }
+      }
+      let nextTurnCursor = 0;
+      for (let i = 0; i < M && nextTurnCursor < T; i++) {
+        if (result[i]) {
+          const boundIdx = turnIndexByRef.get(result[i]) ?? -1;
+          if (boundIdx >= nextTurnCursor) nextTurnCursor = boundIdx + 1;
+          continue;
+        }
+        while (nextTurnCursor < T) {
+          const cand = turns[nextTurnCursor];
+          const k = cand?.turnKey ? String(cand.turnKey) : '';
+          nextTurnCursor += 1;
+          if (!cand || (k && boundTurnKeys.has(k))) continue;
+          if (k) boundTurnKeys.add(k);
+          result[i] = cand;
+          break;
+        }
+      }
+    } else if (preservedCount === 0) {
+      return result;
+    }
+
+    return result;
+  }
+
+  function buildUsageOverviewReconciliation(calls = [], filters = {}) {
+    const startDate = typeof filters.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(filters.startDate) ? filters.startDate : null;
+    const endDate = typeof filters.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(filters.endDate) ? filters.endDate : null;
+    const accountScopeKey = filters.accountScopeKey || 'all';
+    const accountScopeKeyLower = String(accountScopeKey).trim().toLowerCase();
+    const sourceFilter = String(filters.source || 'all').trim().toLowerCase();
+    const normalizedTz = normalizeTzOffsetMinutes(filters.tzOffsetMinutes);
+    const hasExplicitTzOffset = normalizedTz !== null;
+    const tzOffsetMinutes = hasExplicitTzOffset ? normalizedTz : undefined;
+
+    const isFullIsoTimestampStr = (value) => (
+      typeof value === 'string'
+      && /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())
+    );
+
+    const resolveDynamicTimestampDateKey = (c, requireFullIsoForString) => {
+      for (const candidate of [c.timestampMs, c.tsMs, c.recordedAtMs, c.timestamp, c.updatedAt]) {
+        const ms = parseNumericTimestampMs(candidate);
+        if (Number.isFinite(ms)) {
+          return formatLocalDateStr(new Date(ms), tzOffsetMinutes);
+        }
+      }
+      for (const rawStr of [c.created_at, c.createdAt, c.recordedAt]) {
+        if (typeof rawStr !== 'string' || !rawStr.trim()) continue;
+        const trimmed = rawStr.trim();
+        if (requireFullIsoForString && !isFullIsoTimestampStr(trimmed)) continue;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+        const parsedMs = Date.parse(trimmed);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) {
+          return formatLocalDateStr(new Date(parsedMs), tzOffsetMinutes);
+        }
+      }
+      return null;
+    };
+
+    const resolveCallDateKey = (c) => {
+      if (hasExplicitTzOffset) {
+        const dynamicKey = resolveDynamicTimestampDateKey(c, true);
+        if (dynamicKey) return dynamicKey;
+        if (isFullIsoTimestampStr(c.date)) {
+          const parsedDateMs = Date.parse(c.date.trim());
+          if (Number.isFinite(parsedDateMs) && parsedDateMs > 0) {
+            return formatLocalDateStr(new Date(parsedDateMs), tzOffsetMinutes);
+          }
+        }
+      }
+      if (typeof c.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(c.date)) return c.date.slice(0, 10);
+      return resolveDynamicTimestampDateKey(c, false);
+    };
+
+    const matched = [];
+    const seenIds = new Set();
+    for (const c of (Array.isArray(calls) ? calls : [])) {
+      if (!c || typeof c !== 'object') continue;
+      if (!filters.includeQuotaAutoStartProbes && isQuotaAutoStartProbeCall(c)) continue;
+      const cid = c.callId
+        ? `call:${String(c.callId).trim()}`
+        : (c.responseId ? `resp:${String(c.responseId).trim()}` : null);
+      if (cid && seenIds.has(cid)) continue;
+      if (cid) seenIds.add(cid);
+
+      const dKey = resolveCallDateKey(c);
+      if (startDate && (!dKey || dKey < startDate)) continue;
+      if (endDate && (!dKey || dKey > endDate)) continue;
+
+      const cSrc = String(c.source || '').trim().toLowerCase() === 'cli' ? 'cli' : 'desktop';
+      if (sourceFilter !== 'all' && cSrc !== sourceFilter) continue;
+
+      const cAcct = (typeof c.accountScopeKey === 'string' && c.accountScopeKey.trim() && c.accountAttributionConfidence !== 'unattributed')
+        ? c.accountScopeKey.trim().toLowerCase()
+        : null;
+      if (accountScopeKeyLower === 'unattributed') {
+        if (cAcct !== null) continue;
+      } else if (accountScopeKeyLower !== 'all') {
+        if (cAcct !== accountScopeKeyLower) continue;
+      }
+      matched.push({ ...c, _resolvedDate: dKey || 'unknown' });
+    }
+
+    const reqCard = { total: 0, success: 0, error: 0, canceled: 0, streaming: 0, unknown: 0 };
+    const tokCard = { grandTotal: 0, uncachedInput: 0, cacheWrite: 0, cacheRead: 0, totalInput: 0, output: 0, inputIncludesCache: true, cacheHitPct: null };
+    const costCard = { totalCostUSD: 0, pricedCount: 0, unpricedCount: 0, avgCostUSD: null };
+    const dailyBuckets = {};
+    const modelTimeline = {};
+
+    for (const c of matched) {
+      reqCard.total += 1;
+      const rawOut = String(c.outcomeStatus || '').toLowerCase();
+      let bucketOutcome = 'unknown';
+      if (c.status === 'streaming' || rawOut === 'streaming') bucketOutcome = 'streaming';
+      else if (rawOut === 'canceled' || rawOut === 'cancelled') bucketOutcome = 'canceled';
+      else if (c.error || ['failed', 'error', 'exceeded', 'rate_limited', 'quota_exhausted', 'network', 'service_unavailable', 'auth_error'].includes(rawOut)) bucketOutcome = 'error';
+      else if (rawOut === 'success' || rawOut === 'final' || (!rawOut && c.status === 'final')) bucketOutcome = 'success';
+      reqCard[bucketOutcome] += 1;
+
+      const inp = Math.max(0, Number(c.inputTokens ?? c.input_tokens ?? 0) || 0);
+      const cw = Math.max(0, Number(
+        c.cacheCreationInputTokens
+        ?? c.cache_creation_input_tokens
+        ?? c.cache_creation_tokens
+        ?? c.cacheWriteTokens
+        ?? c.cacheCreationTokens
+        ?? c.cacheWrite
+        ?? 0
+      ) || 0);
+      const cr = Math.max(0, Number(c.cacheReadTokens ?? c.cacheTokens ?? c.cache_read_tokens ?? 0) || 0);
+      const outp = Math.max(0, Number(c.outputTokens ?? c.output_tokens ?? 0) || 0);
+      const tot = inp + cw + cr + outp;
+      tokCard.uncachedInput += inp;
+      tokCard.cacheWrite += cw;
+      tokCard.cacheRead += cr;
+      tokCard.totalInput += (inp + cw + cr);
+      tokCard.output += outp;
+      tokCard.grandTotal += tot;
+
+      const rawCostValid = c.costUSD !== null
+        && c.costUSD !== undefined
+        && typeof c.costUSD !== 'boolean'
+        && !(typeof c.costUSD === 'string' && !c.costUSD.trim())
+        && Number.isFinite(Number(c.costUSD));
+      let priced = Boolean(c.isPriced && rawCostValid);
+      let costVal = priced ? Math.max(0, Number(c.costUSD)) : 0;
+      if (!priced && c.isPriced !== false && tot > 0 && (c.model || c.modelExactId || c.modelLabel)) {
+        const calc = calculateRequestApiCost(c.model ? c : { ...c, model: c.modelExactId || c.modelLabel });
+        if (calc?.isPriced && Number.isFinite(Number(calc.costUSD))) {
+          priced = true;
+          costVal = Number(calc.costUSD);
+        }
+      }
+      if (priced) {
+        costCard.pricedCount += 1;
+        costCard.totalCostUSD += costVal;
+      } else {
+        costCard.unpricedCount += 1;
+      }
+
+      const dKey = c._resolvedDate;
+      if (!dailyBuckets[dKey]) {
+        dailyBuckets[dKey] = { date: dKey, requests: 0, tokens: 0, costUSD: 0, pricedCount: 0 };
+      }
+      dailyBuckets[dKey].requests += 1;
+      dailyBuckets[dKey].tokens += tot;
+      if (priced) {
+        dailyBuckets[dKey].costUSD += costVal;
+        dailyBuckets[dKey].pricedCount += 1;
+      }
+
+      const mKey = String(c.modelLabel || c.attributedModelLabel || c.modelExactId || c.model || '未知模型').trim();
+      if (!modelTimeline[mKey]) modelTimeline[mKey] = { model: mKey, total: 0, success: 0, error: 0, canceled: 0, streaming: 0, unknown: 0, decidedCount: 0, successRatePct: null, byDate: {} };
+      const mt = modelTimeline[mKey];
+      mt.total += 1;
+      mt[bucketOutcome] += 1;
+      if (!mt.byDate[dKey]) mt.byDate[dKey] = { date: dKey, total: 0, success: 0, error: 0, canceled: 0, streaming: 0, unknown: 0, decidedCount: 0, successRatePct: null };
+      mt.byDate[dKey].total += 1;
+      mt.byDate[dKey][bucketOutcome] += 1;
+    }
+
+    tokCard.cacheHitPct = tokCard.totalInput > 0 ? Number(((tokCard.cacheRead / tokCard.totalInput) * 100).toFixed(1)) : null;
+    costCard.totalCostUSD = Number(costCard.totalCostUSD.toFixed(6));
+    costCard.avgCostUSD = costCard.pricedCount > 0 ? Number((costCard.totalCostUSD / costCard.pricedCount).toFixed(6)) : null;
+
+    for (const d of Object.values(dailyBuckets)) {
+      d.costUSD = Number(d.costUSD.toFixed(6));
+    }
+    for (const mt of Object.values(modelTimeline)) {
+      mt.decidedCount = mt.success + mt.error;
+      mt.successRatePct = mt.decidedCount > 0 ? Number(((mt.success / mt.decidedCount) * 100).toFixed(1)) : null;
+      for (const bd of Object.values(mt.byDate)) {
+        bd.decidedCount = bd.success + bd.error;
+        bd.successRatePct = bd.decidedCount > 0 ? Number(((bd.success / bd.decidedCount) * 100).toFixed(1)) : null;
+      }
+    }
+
+    return {
+      filters: { startDate, endDate, accountScopeKey, source: sourceFilter },
+      isLocalRequestRecordOnly: true,
+      requests: reqCard,
+      tokens: tokCard,
+      cost: costCard,
+      dailyBuckets,
+      modelTimeline
+    };
+  }
+
+  function extractOrchestratorTelemetry({ cascadeModelConfigs = [], sessionCalls = [], trajectoryEvents = [] } = {}) {
+    const cfgs = Array.isArray(cascadeModelConfigs) ? cascadeModelConfigs : [];
+    const orchConfigs = cfgs.filter(c => c && (
+      /orchestrator/i.test(String(c.label || c.modelId || c.model || ''))
+      || c.orchestratorRole
+      || c.plannerModel
+      || c.executorModel
+    ));
+    let configuredPlannerModel = null;
+    let configuredExecutorModel = null;
+    for (const c of orchConfigs) {
+      if (!configuredPlannerModel && c.plannerModel) configuredPlannerModel = String(c.plannerModel);
+      if (!configuredExecutorModel && c.executorModel) configuredExecutorModel = String(c.executorModel);
+    }
+
+    const calls = Array.isArray(sessionCalls) ? sessionCalls : [];
+    const events = Array.isArray(trajectoryEvents) ? trajectoryEvents : [];
+    const seenCallIds = new Set();
+    const roleStats = {
+      planner: { role: 'planner', configuredModel: configuredPlannerModel, runtimeRecorded: false, callCount: 0, totalTokens: 0, durationSec: 0, costUSD: 0, activeIntervals: [], models: [] },
+      executor: { role: 'executor', configuredModel: configuredExecutorModel, runtimeRecorded: false, callCount: 0, totalTokens: 0, durationSec: 0, costUSD: 0, activeIntervals: [], models: [] }
+    };
+    const roleModelSets = { planner: new Set(), executor: new Set() };
+    const handoffs = [];
+    const unattributedCalls = [];
+
+    for (const c of calls) {
+      if (!c || typeof c !== 'object') continue;
+      const cid = String(c.callId || c.responseId || '').trim();
+      if (cid && seenCallIds.has(cid)) continue;
+      if (cid) seenCallIds.add(cid);
+
+      const rawRole = String(c.orchestratorRole || c.verifiedOrchestratorRole || '').trim().toLowerCase();
+      if (rawRole !== 'planner' && rawRole !== 'executor') {
+        unattributedCalls.push(cid || null);
+        continue;
+      }
+      const bucket = roleStats[rawRole];
+      bucket.runtimeRecorded = true;
+      bucket.callCount += 1;
+      bucket.totalTokens += Number(c.totalTokens || ((Number(c.inputTokens || 0) + Number(c.cacheReadTokens || 0) + Number(c.outputTokens || 0))));
+      const dur = Number(c.durationSec || 0);
+      if (Number.isFinite(dur) && dur > 0) bucket.durationSec += dur;
+      if (Number.isFinite(Number(c.costUSD))) bucket.costUSD += Number(c.costUSD);
+      const mLbl = String(c.modelLabel || c.modelExactId || c.model || '').trim();
+      if (mLbl) roleModelSets[rawRole].add(mLbl);
+      const stMs = Number(c.startedAtMs ?? c.timestamp);
+      const enMs = Number(c.completedAtMs ?? (Number.isFinite(stMs) && dur > 0 ? stMs + dur * 1000 : NaN));
+      if (Number.isFinite(stMs) && Number.isFinite(enMs) && enMs >= stMs) {
+        bucket.activeIntervals.push([stMs, enMs]);
+      }
+    }
+
+    const seenHandoffIds = new Set();
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
+      const fromR = String(ev.fromRole || '').trim().toLowerCase();
+      const toR = String(ev.toRole || '').trim().toLowerCase();
+      if (!((fromR === 'planner' && toR === 'executor') || (fromR === 'executor' && toR === 'planner'))) continue;
+      const evId = String(ev.eventId || `${fromR}->${toR}:${ev.stepIndex ?? ''}:${ev.timestamp ?? ''}`);
+      if (seenHandoffIds.has(evId)) continue;
+      seenHandoffIds.add(evId);
+      handoffs.push({
+        eventId: evId,
+        fromRole: fromR,
+        toRole: toR,
+        actionLabel: String(ev.actionLabel || ev.summary || '').trim(),
+        stepIndex: ev.stepIndex ?? null,
+        timestamp: Number.isFinite(Number(ev.timestamp)) ? Number(ev.timestamp) : null
+      });
+    }
+    handoffs.sort((a, b) => (Number(a.timestamp || 0) - Number(b.timestamp || 0)) || (Number(a.stepIndex || 0) - Number(b.stepIndex || 0)));
+
+    let hasRoleOverlap = false;
+    for (const [pStart, pEnd] of roleStats.planner.activeIntervals) {
+      for (const [eStart, eEnd] of roleStats.executor.activeIntervals) {
+        if (pStart < eEnd && eStart < pEnd) { hasRoleOverlap = true; break; }
+      }
+      if (hasRoleOverlap) break;
+    }
+
+    for (const rKey of ['planner', 'executor']) {
+      roleStats[rKey].models = Array.from(roleModelSets[rKey]);
+      roleStats[rKey].durationSec = Number(roleStats[rKey].durationSec.toFixed(2));
+      roleStats[rKey].costUSD = Number(roleStats[rKey].costUSD.toFixed(6));
+    }
+
+    const normalizedEvents = handoffs.map(h => ({
+      eventId: h.eventId,
+      traceEventId: h.eventId,
+      role: h.fromRole,
+      type: 'handoff',
+      from: h.fromRole,
+      to: h.toRole,
+      summary: h.actionLabel,
+      stepIndex: h.stepIndex,
+      timestamp: h.timestamp
+    }));
+    const plannerBusy = calls.some(c => c && String(c.orchestratorRole || c.verifiedOrchestratorRole || '').toLowerCase() === 'planner' && c.status === 'streaming');
+    const executorBusy = calls.some(c => c && String(c.orchestratorRole || c.verifiedOrchestratorRole || '').toLowerCase() === 'executor' && c.status === 'streaming');
+
+    const runtimeRecorded = roleStats.planner.runtimeRecorded || roleStats.executor.runtimeRecorded || handoffs.length > 0;
+    const hasConfig = orchConfigs.length > 0 || Boolean(configuredPlannerModel || configuredExecutorModel);
+    const status = runtimeRecorded ? 'recorded' : (hasConfig ? 'configured_only' : 'unrecorded');
+
+    return {
+      status,
+      runtimeRecorded,
+      hasConfig,
+      hasRoleOverlap,
+      plannerBusy,
+      executorBusy,
+      configuredPresets: orchConfigs.map(c => ({ modelId: c.modelId || c.model || null, label: c.label || null })),
+      roles: roleStats,
+      handoffs,
+      events: normalizedEvents,
+      unattributedCallCount: unattributedCalls.length
+    };
+  }
+
+  const VALID_AUTO_QUOTA_INTERVAL_MINUTES = Object.freeze([15, 30, 60]);
+  const DEFAULT_AUTO_QUOTA_ENABLED = false;
+  const DEFAULT_AUTO_QUOTA_INTERVAL_MIN = 15;
+  const MIN_AUTO_QUOTA_BG_INTERVAL_MIN = 30;
+  const DEFAULT_PER_TURN_QUOTA_STATS_ENABLED = false;
+  const DEFAULT_DIRECT_BACKUP_QUOTA_QUERY_ENABLED = false;
+  const PER_TURN_QUOTA_MIN_INTERVAL_MS = 60 * 1000;
+  const PER_TURN_BASELINE_MAX_AGE_MS = 120 * 1000;
+  const PER_TURN_AUTO_QUOTA_SOURCES = Object.freeze([
+    'pre_turn',
+    'pre_turn_composer_input',
+    'pre_turn_submit',
+    'pre_turn_composer_focus',
+    'turn_end',
+    'post_turn'
+  ]);
+  const PER_TURN_AUTO_QUOTA_SOURCE_SET = new Set(PER_TURN_AUTO_QUOTA_SOURCES);
+  const CACHE_ONLY_AUTO_QUOTA_SOURCES = Object.freeze([
+    'topbar_badge_cycle'
+  ]);
+  const CACHE_ONLY_AUTO_QUOTA_SOURCE_SET = new Set(CACHE_ONLY_AUTO_QUOTA_SOURCES);
+
+  function normalizePredictionGeneration(raw = {}) {
+    const limit = (value, fallback) =>
+      Number.isInteger(value) && value > 0 && value <= 4096 ? value : fallback;
+    return {
+      predictMaxTokens: limit(raw.predictMaxTokens, 96),
+      predictInlineMaxTokens: limit(raw.predictInlineMaxTokens, 64),
+      predictReasoningEffort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(raw.predictReasoningEffort)
+        ? raw.predictReasoningEffort : ''
+    };
+  }
+
+  function normalizeAutoQuotaSettings(raw = {}) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const enabled = src.autoQuotaRefreshEnabled !== undefined
+      ? Boolean(src.autoQuotaRefreshEnabled)
+      : (src.enabled !== undefined ? Boolean(src.enabled) : DEFAULT_AUTO_QUOTA_ENABLED);
+    const rawMin = Number(src.autoQuotaRefreshIntervalMin ?? src.intervalMin ?? DEFAULT_AUTO_QUOTA_INTERVAL_MIN);
+    const intervalMin = VALID_AUTO_QUOTA_INTERVAL_MINUTES.includes(rawMin)
+      ? rawMin
+      : DEFAULT_AUTO_QUOTA_INTERVAL_MIN;
+    const perTurnQuotaStatsEnabled = src.perTurnQuotaStatsEnabled !== undefined
+      ? Boolean(src.perTurnQuotaStatsEnabled)
+      : DEFAULT_PER_TURN_QUOTA_STATS_ENABLED;
+    const directBackupAccountQuotaQueryEnabled = src.directBackupAccountQuotaQueryEnabled !== undefined
+      ? Boolean(src.directBackupAccountQuotaQueryEnabled)
+      : DEFAULT_DIRECT_BACKUP_QUOTA_QUERY_ENABLED;
+    return {
+      enabled,
+      intervalMin,
+      autoQuotaRefreshEnabled: enabled,
+      autoQuotaRefreshIntervalMin: intervalMin,
+      perTurnQuotaStatsEnabled,
+      directBackupAccountQuotaQueryEnabled
+    };
+  }
+
+  function resolveAutoQuotaMinIntervalMs(intervalMin = DEFAULT_AUTO_QUOTA_INTERVAL_MIN, isBackground = false) {
+    const norm = normalizeAutoQuotaSettings({ intervalMin }).intervalMin;
+    const effectiveMin = isBackground ? Math.max(MIN_AUTO_QUOTA_BG_INTERVAL_MIN, norm) : Math.max(DEFAULT_AUTO_QUOTA_INTERVAL_MIN, norm);
+    return effectiveMin * 60 * 1000;
+  }
+
+  function isPerTurnAutoQuotaSource(source) {
+    const s = String(source || '').trim().toLowerCase();
+    if (!s) return false;
+    return PER_TURN_AUTO_QUOTA_SOURCE_SET.has(s) || s.startsWith('pre_turn_') || s.startsWith('post_turn');
+  }
+
+  function isCacheOnlyAutoQuotaSource(source) {
+    const s = String(source || '').trim().toLowerCase();
+    if (!s) return false;
+    return CACHE_ONLY_AUTO_QUOTA_SOURCE_SET.has(s);
+  }
+
+  function createAutoQuotaGate(initialSettings = {}) {
+    let settings = normalizeAutoQuotaSettings(initialSettings);
+    let lastAutoQueryAtMs = 0;
+    let lastTurnQueryAtMs = 0;
+    let lastManualQueryAtMs = 0;
+    const consumedResetKeys = new Set();
+    const requestLog = [];
+    const MAX_LOG = 240;
+
+    const pushLog = (entry) => {
+      requestLog.push(entry);
+      if (requestLog.length > MAX_LOG) {
+        requestLog.splice(0, requestLog.length - MAX_LOG);
+      }
+    };
+
+    const evaluate = (req = {}, consume = false) => {
+      const evalRawNow = (req.nowMs !== null && req.nowMs !== undefined && typeof req.nowMs !== 'boolean' && !(typeof req.nowMs === 'string' && !req.nowMs.trim()))
+        ? Number(req.nowMs)
+        : NaN;
+      const nowMs = (Number.isFinite(evalRawNow) && evalRawNow > 0)
+        ? (evalRawNow < 1e11 ? Math.round(evalRawNow * 1000) : Math.round(evalRawNow))
+        : Date.now();
+      const manual = req.manual === true;
+      const source = String(req.source || (manual ? 'manual_refresh' : 'auto_poll')).trim() || 'auto_poll';
+      const isBackground = Boolean(req.isBackground);
+      const resetKey = req.resetKey ? String(req.resetKey).trim() : '';
+      const channel = String(req.channel || 'language_server').trim() || 'language_server';
+      const directGoogleApi = Boolean(req.directGoogleApi);
+      const eff = normalizeAutoQuotaSettings({
+        enabled: req.enabled !== undefined ? req.enabled : settings.enabled,
+        intervalMin: req.intervalMin !== undefined ? req.intervalMin : settings.intervalMin,
+        perTurnQuotaStatsEnabled: req.perTurnQuotaStatsEnabled !== undefined
+          ? req.perTurnQuotaStatsEnabled
+          : settings.perTurnQuotaStatsEnabled,
+        directBackupAccountQuotaQueryEnabled: req.directBackupAccountQuotaQueryEnabled !== undefined
+          ? req.directBackupAccountQuotaQueryEnabled
+          : settings.directBackupAccountQuotaQueryEnabled
+      });
+
+      if (manual) {
+        if (consume) {
+          lastManualQueryAtMs = nowMs;
+          pushLog({
+            atMs: nowMs,
+            atIso: new Date(nowMs).toISOString(),
+            source,
+            manual: true,
+            isBackground,
+            channel,
+            directGoogleApi,
+            allowed: true,
+            reason: 'manual'
+          });
+        }
+        return {
+          allowed: true,
+          manual: true,
+          source,
+          channel,
+          directGoogleApi,
+          reason: 'manual',
+          enabled: eff.enabled,
+          perTurnQuotaStatsEnabled: eff.perTurnQuotaStatsEnabled,
+          intervalMin: eff.intervalMin,
+          minIntervalMs: 0,
+          retryAfterMs: 0,
+          nextAllowedAtMs: nowMs,
+          useCacheOnly: false
+        };
+      }
+
+      if (!eff.enabled) {
+        const res = {
+          allowed: false,
+          manual: false,
+          source,
+          channel,
+          directGoogleApi,
+          reason: 'auto_quota_disabled',
+          enabled: false,
+          perTurnQuotaStatsEnabled: eff.perTurnQuotaStatsEnabled,
+          intervalMin: eff.intervalMin,
+          minIntervalMs: resolveAutoQuotaMinIntervalMs(eff.intervalMin, isBackground),
+          retryAfterMs: Infinity,
+          nextAllowedAtMs: null,
+          useCacheOnly: true
+        };
+        if (consume) {
+          pushLog({
+            atMs: nowMs,
+            atIso: new Date(nowMs).toISOString(),
+            source,
+            manual: false,
+            isBackground,
+            channel,
+            directGoogleApi,
+            allowed: false,
+            reason: res.reason
+          });
+        }
+        return res;
+      }
+
+      if (isPerTurnAutoQuotaSource(source)) {
+        if (!eff.perTurnQuotaStatsEnabled) {
+          const res = {
+            allowed: false,
+            manual: false,
+            source,
+            channel,
+            directGoogleApi,
+            reason: 'per_turn_stats_disabled',
+            enabled: true,
+            perTurnQuotaStatsEnabled: false,
+            intervalMin: eff.intervalMin,
+            minIntervalMs: PER_TURN_QUOTA_MIN_INTERVAL_MS,
+            retryAfterMs: 0,
+            nextAllowedAtMs: null,
+            useCacheOnly: true
+          };
+          if (consume) {
+            pushLog({
+              atMs: nowMs,
+              atIso: new Date(nowMs).toISOString(),
+              source,
+              manual: false,
+              isBackground,
+              channel,
+              directGoogleApi,
+              allowed: false,
+              reason: res.reason
+            });
+          }
+          return res;
+        }
+        const lastAnyRefreshAtMs = Math.max(lastTurnQueryAtMs, lastAutoQueryAtMs, lastManualQueryAtMs);
+        if (lastAnyRefreshAtMs > 0 && (nowMs - lastAnyRefreshAtMs) < PER_TURN_QUOTA_MIN_INTERVAL_MS) {
+          const retryAfterMs = Math.max(0, PER_TURN_QUOTA_MIN_INTERVAL_MS - (nowMs - lastAnyRefreshAtMs));
+          const res = {
+            allowed: false,
+            manual: false,
+            source,
+            channel,
+            directGoogleApi,
+            reason: 'per_turn_rate_limited',
+            enabled: true,
+            perTurnQuotaStatsEnabled: true,
+            intervalMin: eff.intervalMin,
+            minIntervalMs: PER_TURN_QUOTA_MIN_INTERVAL_MS,
+            retryAfterMs,
+            nextAllowedAtMs: lastAnyRefreshAtMs + PER_TURN_QUOTA_MIN_INTERVAL_MS,
+            useCacheOnly: true
+          };
+          if (consume) {
+            pushLog({
+              atMs: nowMs,
+              atIso: new Date(nowMs).toISOString(),
+              source,
+              manual: false,
+              isBackground,
+              channel,
+              directGoogleApi,
+              allowed: false,
+              reason: res.reason,
+              retryAfterMs
+            });
+          }
+          return res;
+        }
+        if (consume) {
+          lastTurnQueryAtMs = nowMs;
+          pushLog({
+            atMs: nowMs,
+            atIso: new Date(nowMs).toISOString(),
+            source,
+            manual: false,
+            isBackground,
+            channel,
+            directGoogleApi,
+            allowed: true,
+            reason: 'per_turn_allowed',
+            minIntervalMs: PER_TURN_QUOTA_MIN_INTERVAL_MS
+          });
+        }
+        return {
+          allowed: true,
+          manual: false,
+          source,
+          channel,
+          directGoogleApi,
+          reason: 'per_turn_allowed',
+          enabled: true,
+          perTurnQuotaStatsEnabled: true,
+          intervalMin: eff.intervalMin,
+          minIntervalMs: PER_TURN_QUOTA_MIN_INTERVAL_MS,
+          retryAfterMs: 0,
+          nextAllowedAtMs: nowMs + PER_TURN_QUOTA_MIN_INTERVAL_MS,
+          useCacheOnly: false
+        };
+      }
+
+      if (isCacheOnlyAutoQuotaSource(source)) {
+        const res = {
+          allowed: false,
+          manual: false,
+          source,
+          channel,
+          directGoogleApi,
+          reason: 'source_cache_only',
+          enabled: true,
+          perTurnQuotaStatsEnabled: eff.perTurnQuotaStatsEnabled,
+          intervalMin: eff.intervalMin,
+          minIntervalMs: resolveAutoQuotaMinIntervalMs(eff.intervalMin, isBackground),
+          retryAfterMs: 0,
+          nextAllowedAtMs: lastAutoQueryAtMs > 0 ? (lastAutoQueryAtMs + resolveAutoQuotaMinIntervalMs(eff.intervalMin, isBackground)) : nowMs,
+          useCacheOnly: true
+        };
+        if (consume) {
+          pushLog({
+            atMs: nowMs,
+            atIso: new Date(nowMs).toISOString(),
+            source,
+            manual: false,
+            isBackground,
+            channel,
+            directGoogleApi,
+            allowed: false,
+            reason: res.reason
+          });
+        }
+        return res;
+      }
+
+      if (source === 'reset_timer' && resetKey && consumedResetKeys.has(resetKey)) {
+        const res = {
+          allowed: false,
+          manual: false,
+          source,
+          channel,
+          directGoogleApi,
+          reason: 'reset_requery_exhausted',
+          enabled: true,
+          perTurnQuotaStatsEnabled: eff.perTurnQuotaStatsEnabled,
+          intervalMin: eff.intervalMin,
+          minIntervalMs: resolveAutoQuotaMinIntervalMs(eff.intervalMin, isBackground),
+          retryAfterMs: 0,
+          nextAllowedAtMs: null,
+          useCacheOnly: true
+        };
+        if (consume) {
+          pushLog({
+            atMs: nowMs,
+            atIso: new Date(nowMs).toISOString(),
+            source,
+            manual: false,
+            isBackground,
+            channel,
+            directGoogleApi,
+            allowed: false,
+            reason: res.reason
+          });
+        }
+        return res;
+      }
+
+      const minIntervalMs = resolveAutoQuotaMinIntervalMs(eff.intervalMin, isBackground);
+      if (lastAutoQueryAtMs > 0 && (nowMs - lastAutoQueryAtMs) < minIntervalMs) {
+        const retryAfterMs = Math.max(0, minIntervalMs - (nowMs - lastAutoQueryAtMs));
+        const res = {
+          allowed: false,
+          manual: false,
+          source,
+          channel,
+          directGoogleApi,
+          reason: 'rate_limited',
+          enabled: true,
+          perTurnQuotaStatsEnabled: eff.perTurnQuotaStatsEnabled,
+          intervalMin: eff.intervalMin,
+          minIntervalMs,
+          retryAfterMs,
+          nextAllowedAtMs: lastAutoQueryAtMs + minIntervalMs,
+          useCacheOnly: true
+        };
+        if (consume) {
+          pushLog({
+            atMs: nowMs,
+            atIso: new Date(nowMs).toISOString(),
+            source,
+            manual: false,
+            isBackground,
+            channel,
+            directGoogleApi,
+            allowed: false,
+            reason: res.reason,
+            retryAfterMs
+          });
+        }
+        return res;
+      }
+
+      if (consume) {
+        lastAutoQueryAtMs = nowMs;
+        if (source === 'reset_timer' && resetKey) {
+          consumedResetKeys.add(resetKey);
+          if (consumedResetKeys.size > 64) {
+            const firstKey = consumedResetKeys.values().next().value;
+            if (firstKey !== undefined) consumedResetKeys.delete(firstKey);
+          }
+        }
+        pushLog({
+          atMs: nowMs,
+          atIso: new Date(nowMs).toISOString(),
+          source,
+          manual: false,
+          isBackground,
+          channel,
+          directGoogleApi,
+          allowed: true,
+          reason: 'auto_allowed',
+          minIntervalMs
+        });
+      }
+      return {
+        allowed: true,
+        manual: false,
+        source,
+        channel,
+        directGoogleApi,
+        reason: 'auto_allowed',
+        enabled: true,
+        perTurnQuotaStatsEnabled: eff.perTurnQuotaStatsEnabled,
+        intervalMin: eff.intervalMin,
+        minIntervalMs,
+        retryAfterMs: 0,
+        nextAllowedAtMs: nowMs + minIntervalMs,
+        useCacheOnly: false
+      };
+    };
+
+    return {
+      updateSettings(patch = {}) {
+        settings = normalizeAutoQuotaSettings({
+          enabled: patch.autoQuotaRefreshEnabled !== undefined
+            ? patch.autoQuotaRefreshEnabled
+            : (patch.enabled !== undefined ? patch.enabled : settings.enabled),
+          intervalMin: patch.autoQuotaRefreshIntervalMin !== undefined
+            ? patch.autoQuotaRefreshIntervalMin
+            : (patch.intervalMin !== undefined ? patch.intervalMin : settings.intervalMin),
+          perTurnQuotaStatsEnabled: patch.perTurnQuotaStatsEnabled !== undefined
+            ? patch.perTurnQuotaStatsEnabled
+            : settings.perTurnQuotaStatsEnabled,
+          directBackupAccountQuotaQueryEnabled: patch.directBackupAccountQuotaQueryEnabled !== undefined
+            ? patch.directBackupAccountQuotaQueryEnabled
+            : settings.directBackupAccountQuotaQueryEnabled
+        });
+        return { ...settings };
+      },
+      getSettings() {
+        return { ...settings };
+      },
+      peek(req = {}) {
+        return evaluate(req, false);
+      },
+      checkAndConsume(req = {}) {
+        return evaluate(req, true);
+      },
+      recordAutoSuccess(nowMs = Date.now()) {
+        if (nowMs === null || nowMs === undefined || typeof nowMs === 'boolean' || (typeof nowMs === 'string' && !nowMs.trim())) return;
+        const n = Number(nowMs);
+        if (Number.isFinite(n) && n > 0) {
+          const ms = n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+          if (ms > lastAutoQueryAtMs) lastAutoQueryAtMs = ms;
+        }
+      },
+      getState() {
+        return {
+          ...settings,
+          lastAutoQueryAtMs,
+          lastTurnQueryAtMs,
+          lastManualQueryAtMs,
+          consumedResetCount: consumedResetKeys.size,
+          logCount: requestLog.length
+        };
+      },
+      getLog() {
+        return requestLog.slice();
+      },
+      reset(nextSettings) {
+        if (nextSettings && typeof nextSettings === 'object') {
+          settings = normalizeAutoQuotaSettings(nextSettings);
+        }
+        lastAutoQueryAtMs = 0;
+        lastTurnQueryAtMs = 0;
+        lastManualQueryAtMs = 0;
+        consumedResetKeys.clear();
+        requestLog.length = 0;
+      }
+    };
+  }
+
+  function formatQuotaDataAgeText(fetchedAtMs, nowMs = Date.now(), lang = 'zh-CN') {
+    const parseMs = (v) => {
+      if (v === null || v === undefined || typeof v === 'boolean') return NaN;
+      if (typeof v === 'string' && !v.trim()) return NaN;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return NaN;
+      return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+    };
+    const ts = parseMs(fetchedAtMs);
+    const nowParsed = parseMs(nowMs);
+    const now = Number.isFinite(nowParsed) ? nowParsed : Date.now();
+    if (!Number.isFinite(ts) || ts <= 0) return '';
+    const diffMs = Math.max(0, now - ts);
+    const isEn = lang !== 'zh-CN' && lang !== 'zh-TW';
+    const isTw = lang === 'zh-TW';
+    if (diffMs < 60000) {
+      return isEn ? 'Just now' : (isTw ? '剛剛' : '刚刚');
+    }
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 60) {
+      return isEn ? `${mins} min ago` : (isTw ? `${mins} 分鐘前` : `${mins} 分钟前`);
+    }
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) {
+      return isEn ? `${hrs} hr ago` : (isTw ? `${hrs} 小時前` : `${hrs} 小时前`);
+    }
+    const days = Math.floor(hrs / 24);
+    return isEn ? `${days} d ago` : `${days} 天前`;
+  }
+
+  const QUOTA_AUTOSTART_POOLS = Object.freeze(['shared_gemini_main', 'shared_3p_pool', 'shared_gemini_carbon', 'shared_gemini_helium']);
+  const QUOTA_AUTOSTART_TAG = 'acv-quota-autostart';
+  const QUOTA_AUTOSTART_TITLE = '[Auto-Start Quota Probe]';
+
+  function isQuotaAutoStartProbeConversation(meta) {
+    if (!meta || typeof meta !== 'object') return false;
+    if (meta.isQuotaAutoStartProbe === true || meta.isAutoStartProbe === true || meta.quotaAutoStartProbe === true) {
+      return true;
+    }
+    const titles = [
+      meta.title, meta.sessionTitle, meta.explicitTitle, meta.sidebarTitle, meta.displayTitle, meta.summary,
+      meta.annotations?.title, meta.metadata?.title, meta.metadata?.summary,
+      meta.conversation?.title, meta.conversation?.annotations?.title
+    ]
+      .filter(t => typeof t === 'string' && t.trim())
+      .map(t => t.trim());
+
+    if (titles.some(t => t !== QUOTA_AUTOSTART_TITLE)) {
+      return false;
+    }
+    if (titles.some(t => t === QUOTA_AUTOSTART_TITLE)) {
+      return true;
+    }
+    const tagLists = [
+      meta.tags, meta.annotations?.tags, meta.metadata?.tags,
+      meta.conversation?.tags, meta.conversation?.annotations?.tags, meta.conversation?.metadata?.tags
+    ];
+    return tagLists.some(tags => Array.isArray(tags) && tags.includes(QUOTA_AUTOSTART_TAG));
+  }
+
+  function isQuotaAutoStartProbeCall(call, knownProbeIds = null) {
+    if (!call || typeof call !== 'object') return false;
+    if (call.origin === 'quota-autostart-probe' || call.requestKind === 'quota_autostart_probe') return true;
+    if (isQuotaAutoStartProbeConversation(call)) return true;
+    if (knownProbeIds) {
+      const cid = String(call.cascadeId || call.sessionId || call.conversationId || '').trim().toLowerCase();
+      if (cid) {
+        if (knownProbeIds instanceof Set ? knownProbeIds.has(cid) : (Array.isArray(knownProbeIds) && knownProbeIds.includes(cid))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isQuotaAutoStartTrusted(item) {
+    return Boolean(item && !item.noPermission && !item.no_permission && !item.disabled
+      && !item.unavailableForAccounting && !item.isExhausted
+      && (!item.source || item.source === 'host_quota_summary'));
+  }
+
+  function isQuotaAutoStartWindowUnstarted(bucket, nowMs) {
+    return isQuotaAutoStartTrusted(bucket) && Number.isFinite(bucket.remainingFraction)
+      && bucket.remainingFraction >= .9999 && bucket.remainingFraction <= 1
+      && (bucket.hasResetTime === true
+        ? Number.isFinite(bucket.resetAtMs) && bucket.resetAtMs > 0 && bucket.resetAtMs <= nowMs
+        : bucket.resetAtMs == null);
+  }
+
+  function isQuotaAutoStartWindowActive(bucket, nowMs) {
+    return isQuotaAutoStartTrusted(bucket) && bucket.hasResetTime === true
+      && Number.isFinite(bucket.resetAtMs) && bucket.resetAtMs > nowMs;
+  }
+
+  function selectQuotaAutoStartWindow(weekly, five, nowMs) {
+    if ([weekly, five].some(b => b != null && (
+      !isQuotaAutoStartTrusted(b) || !Number.isFinite(b.remainingFraction)
+      || b.remainingFraction <= 0 || b.remainingFraction > 1
+      || (b.hasResetTime ? !Number.isFinite(b.resetAtMs) || b.resetAtMs <= 0 : b.resetAtMs != null)
+    ))) return null;
+    if (isQuotaAutoStartWindowUnstarted(weekly, nowMs)) return 'weekly';
+    if (isQuotaAutoStartWindowActive(weekly, nowMs) && isQuotaAutoStartWindowUnstarted(five, nowMs)) return '5h';
+    return null;
+  }
+
+  function isQuotaAutoStartDisplayTarget(pool, bucket, nowMs) {
+    if (!isQuotaAutoStartTrusted(pool) || !bucket || !Array.isArray(pool.buckets)) return false;
+    const windows = {};
+    for (const b of pool.buckets) {
+      const tag = b?.windowKey || b?.windowShort;
+      const key = /^(weekly|7d)$/i.test(tag) ? 'weekly' : /^(5h|5hour)$/i.test(tag) ? '5h' : '';
+      if (!key) continue;
+      if (windows[key] || (!b.hasResetTime && (b.resetTimeIso || b.resetTime || b.reset_time))) return false;
+      windows[key] = b;
+    }
+    const selected = selectQuotaAutoStartWindow(windows.weekly, windows['5h'], nowMs);
+    return Boolean(selected && windows[selected] === bucket);
+  }
+
+  function summarizeQuotaAutoStartStatus(input = {}, options = {}) {
+    const src = (input && typeof input === 'object') ? input : {};
+    const statusObj = (src.status && typeof src.status === 'object') ? src.status : src;
+    const rawCfg = (src.config && typeof src.config === 'object')
+      ? src.config
+      : ((statusObj.config && typeof statusObj.config === 'object') ? statusObj.config : src);
+    const weeklyEnabled = rawCfg?.weeklyEnabled === true;
+    const fiveHourEnabled = weeklyEnabled && rawCfg?.fiveHourEnabled === true;
+    const enabledPools = Array.isArray(rawCfg?.enabledPools)
+      ? QUOTA_AUTOSTART_POOLS.filter(k => rawCfg.enabledPools.includes(k))
+      : [];
+    const channel = rawCfg?.channel === 'get_model_response' ? 'get_model_response' : 'conversation_ls';
+    const nowRaw = options?.nowMs ?? src.nowMs;
+    const nowMs = Number.isFinite(Number(nowRaw)) ? Number(nowRaw) : Date.now();
+    const rawAccountMask = typeof (options?.account ?? src.account) === 'string'
+      ? String(options?.account ?? src.account).trim()
+      : '';
+    const rawScope = typeof (options?.accountScopeKey ?? src.accountScopeKey) === 'string'
+      ? String(options?.accountScopeKey ?? src.accountScopeKey).trim()
+      : '';
+    const targetMask = rawAccountMask || (/^acct_[0-9a-f]{16}$/i.test(rawScope) ? ('…' + rawScope.toLowerCase().slice(-4)) : '');
+    const matchAccount = (acctVal) => !targetMask || !acctVal || String(acctVal).trim().toLowerCase() === targetMask.toLowerCase();
+
+    const cooldownList = Array.isArray(statusObj.cooldowns) ? statusObj.cooldowns : [];
+    const auditList = Array.isArray(statusObj.audit) ? statusObj.audit : [];
+    const pendingCleanup = Number.isInteger(Number(statusObj.pendingCleanup)) && Number(statusObj.pendingCleanup) > 0
+      ? Number(statusObj.pendingCleanup)
+      : 0;
+
+    let accountBlocked = false;
+    let accountBlockedReason = '';
+    let accountBlockedUntilMs = null;
+    for (const c of cooldownList) {
+      if (!c || typeof c !== 'object' || c.poolKey || !matchAccount(c.account)) continue;
+      const untilMs = Number(c.untilMs);
+      if (!Number.isFinite(untilMs) || untilMs <= nowMs) continue;
+      if (!accountBlocked || untilMs > accountBlockedUntilMs) {
+        accountBlocked = true;
+        accountBlockedReason = String(c.reason || 'account_blocked');
+        accountBlockedUntilMs = untilMs;
+      }
+    }
+
+    let blockReason = '';
+    if (!weeklyEnabled) blockReason = 'weekly_disabled';
+    else if (!enabledPools.length) blockReason = 'no_pools_selected';
+    else if (channel !== 'conversation_ls') blockReason = 'channel_unverified';
+    else if (accountBlocked) blockReason = accountBlockedReason || 'account_blocked';
+    const enabled = weeklyEnabled && enabledPools.length > 0 && channel === 'conversation_ls';
+
+    const stateRank = (st) => (st === 'paused' ? 4 : st === 'in_flight' ? 3 : st === 'cooldown' ? 2 : st === 'armed' ? 1 : 0);
+    const classifyWindowCooldown = (entries) => {
+      let best = null;
+      for (const c of entries) {
+        const untilMs = Number(c.untilMs);
+        if (!Number.isFinite(untilMs) || untilMs <= nowMs) continue;
+        const r = String(c.reason || 'cooldown');
+        const leaseUntil = Number(c.leaseUntilMs);
+        const isInFlight = r === 'in_flight' || (r === 'pending' && !(Number.isFinite(leaseUntil) && leaseUntil <= nowMs));
+        const isPaused = r === 'reset_time_not_advanced_after_retries' || r === 'circuit_open' || r === 'account_blocked' || /^http_(401|403|429)$/.test(r);
+        const st = isPaused ? 'paused' : (isInFlight ? 'in_flight' : 'cooldown');
+        if (!best || stateRank(st) > stateRank(best.state) || (st === best.state && untilMs > best.untilMs)) {
+          best = { state: st, reason: r, untilMs };
+        }
+      }
+      return best;
+    };
+
+    const pools = {};
+    for (const poolKey of QUOTA_AUTOSTART_POOLS) {
+      const selected = enabledPools.includes(poolKey);
+      const activePool = enabled && selected;
+      const watchWindows = activePool ? (fiveHourEnabled ? ['weekly', '5h'] : ['weekly']) : [];
+
+      const buildWindowState = (windowKey) => {
+        const winEnabled = activePool && (windowKey === 'weekly' || fiveHourEnabled);
+        if (!winEnabled) {
+          return { enabled: false, state: 'off', reason: '', untilMs: null };
+        }
+        if (accountBlocked) {
+          return { enabled: true, state: 'paused', reason: accountBlockedReason, untilMs: accountBlockedUntilMs };
+        }
+        const matched = cooldownList.filter(c => c && typeof c === 'object' && c.poolKey === poolKey && c.windowKey === windowKey && matchAccount(c.account));
+        const best = classifyWindowCooldown(matched);
+        if (best) {
+          return { enabled: true, state: best.state, reason: best.reason, untilMs: best.untilMs };
+        }
+        if (windowKey === '5h') {
+          const weeklyMatched = cooldownList.filter(c => c && typeof c === 'object' && c.poolKey === poolKey && c.windowKey === 'weekly' && matchAccount(c.account));
+          const weeklyBest = classifyWindowCooldown(weeklyMatched);
+          if (weeklyBest && (weeklyBest.state === 'in_flight' || weeklyBest.state === 'cooldown')) {
+            return { enabled: true, state: weeklyBest.state, reason: weeklyBest.reason, untilMs: weeklyBest.untilMs };
+          }
+        }
+        return { enabled: true, state: 'armed', reason: '', untilMs: null };
+      };
+
+      const weeklyWin = buildWindowState('weekly');
+      const fiveWin = buildWindowState('5h');
+      let poolState = 'off';
+      let poolReason = '';
+      let poolUntilMs = null;
+      if (activePool) {
+        const candidates = fiveHourEnabled ? [weeklyWin, fiveWin] : [weeklyWin];
+        let winner = candidates[0];
+        for (const cand of candidates) {
+          if (stateRank(cand.state) > stateRank(winner.state)
+              || (cand.state === winner.state && (cand.untilMs || 0) > (winner.untilMs || 0))) {
+            winner = cand;
+          }
+        }
+        poolState = winner.state;
+        poolReason = winner.reason;
+        poolUntilMs = winner.untilMs;
+      }
+
+      let lastAttempt = null;
+      for (const a of auditList) {
+        if (!a || typeof a !== 'object' || a.poolKey !== poolKey || !matchAccount(a.account)) continue;
+        if (!Number.isFinite(Number(a.atMs))) continue;
+        lastAttempt = {
+          atMs: Number(a.atMs),
+          windowKey: a.windowKey === '5h' ? '5h' : 'weekly',
+          modelId: typeof a.modelId === 'string' && a.modelId ? a.modelId : null,
+          result: String(a.result || ''),
+          verified: a.verified === true,
+          durationMs: Number.isFinite(Number(a.durationMs)) ? Math.max(0, Number(a.durationMs)) : 0
+        };
+        break;
+      }
+
+      pools[poolKey] = {
+        poolKey,
+        selected,
+        armed: activePool && poolState === 'armed',
+        watchWindows,
+        state: poolState,
+        reason: poolReason,
+        untilMs: poolUntilMs,
+        windows: { weekly: weeklyWin, '5h': fiveWin },
+        lastAttempt
+      };
+    }
+
+    return {
+      enabled,
+      weeklyEnabled,
+      fiveHourEnabled,
+      channel,
+      blockReason,
+      accountBlocked,
+      accountBlockedReason,
+      accountBlockedUntilMs,
+      pendingCleanup,
+      enabledPools,
+      pools
+    };
+  }
+
+  function ledgerBillingSource(record) {
+    let source = 'unknown';
+    const model = record?.chatModel;
+    for (const r of [record, record?.metadata, model, model?.metadata, record?.modelInfo, record?.model_info,
+      record?.quotaInfo, record?.quota_info, model?.modelInfo, model?.model_info, model?.quotaInfo, model?.quota_info]) {
+      if (!r || typeof r !== 'object') continue;
+      const tags = [r.billingSource, r.billing_source, r.quotaModel, r.quota_model, r.requestSource, r.request_source,
+        r.authSource, r.auth_source, r.authMode, r.auth_mode, r.credentialType, r.credential_type, r.source];
+      if (r.isPayg || r.is_payg || r.isOverage || r.is_overage || tags.some(t => typeof t === 'string'
+        && /payg|pay.as.you.go|overage|credits|external/i.test(t))) return 'overage';
+
+      const detected = detectRequestBillingSource(r);
+      if (detected === 'personal_api_key' || r.personalApiKeyUsed || r.usingPersonalApiKey || r.isPersonalApiKey
+          || r.personal_api_key_used || r.using_personal_api_key || r.is_personal_api_key
+          || [r.endpoint, r.apiEndpoint, r.apiServerUrl, r.api_endpoint, r.api_server_url]
+            .some(v => typeof v === 'string' && /generativelanguage\.googleapis\.com/i.test(v))
+          || tags.some(t => typeof t === 'string' && /byok|api.?key|gemini_developer_api/i.test(t))) return 'personal_api_key';
+      if (detected !== 'unknown') source = detected;
+    }
+    return source;
+  }
+
+  function detectRequestBillingSource(record) {
+    if (!record || typeof record !== 'object') return 'unknown';
+    const explicit = String(
+      record.billingSource
+      || record.billing_source
+      || record.requestSource
+      || record.authSource
+      || record.metadata?.billingSource
+      || ''
+    ).trim().toLowerCase();
+    if (explicit === 'personal_api_key' || explicit === 'api_key' || explicit === 'gemini_api_key' || explicit === 'byok') {
+      return 'personal_api_key';
+    }
+    if (explicit === 'account_quota' || explicit === 'oauth' || explicit === 'cloudcode' || explicit === 'subscription') {
+      return 'account_quota';
+    }
+
+    const authMode = String(
+      record.authMode
+      || record.auth_mode
+      || record.credentialType
+      || record.metadata?.authMode
+      || record.chatModel?.authMode
+      || ''
+    ).trim().toLowerCase();
+    if (authMode === 'api_key' || authMode === 'apikey' || authMode === 'personal_api_key' || authMode === 'gemini_developer_api') {
+      return 'personal_api_key';
+    }
+    if (authMode === 'oauth' || authMode === 'google_account' || authMode === 'cloudcode') {
+      return 'account_quota';
+    }
+
+    if (
+      record.personalApiKeyUsed === true
+      || record.usingPersonalApiKey === true
+      || record.isPersonalApiKey === true
+      || record.metadata?.personalApiKeyUsed === true
+      || record.chatModel?.personalApiKeyUsed === true
+    ) {
+      return 'personal_api_key';
+    }
+
+    const endpoint = String(
+      record.endpoint
+      || record.apiEndpoint
+      || record.apiServerUrl
+      || record.metadata?.endpoint
+      || record.chatModel?.endpoint
+      || ''
+    ).trim().toLowerCase();
+    if (endpoint.includes('generativelanguage.googleapis.com')) {
+      return 'personal_api_key';
+    }
+    if (endpoint.includes('cloudcode-pa.googleapis.com') || endpoint.includes('daily-cloudcode-pa.googleapis.com')) {
+      return 'account_quota';
+    }
+
+    return 'unknown';
+  }
+
+  const FULL_PANEL_CARD_IDS = Object.freeze([
+    'overview-kpi',
+    'request-cost',
+    'trend-pulse',
+    'execution-trace',
+    'token-breakdown',
+    'timing-speed',
+    'context-inspector',
+    'context-events',
+    'file-radar',
+    'command-audit',
+    'agent-collab',
+    'tech-drawer'
+  ]);
+
+  const FULL_PANEL_CONTEXT_CATEGORIES = Object.freeze([
+    { key: 'system', color: '#6b7385', resident: true },
+    { key: 'tools', color: '#8d8d97', resident: true },
+    { key: 'rules', color: '#b79cf0', resident: true },
+    { key: 'skills', color: '#d6c6fb', resident: true },
+    { key: 'dialogue', color: '#5b93f8', resident: false },
+    { key: 'toolResults', color: '#e0a83c', resident: false },
+    { key: 'files', color: '#34a58f', resident: false },
+    { key: 'thinking', color: '#8f7ad6', resident: false }
+  ]);
+
+  function normalizeFullPanelCommandStatus(cmd) {
+    if (!cmd || typeof cmd !== 'object') return 'unknown';
+    const rawStatus = String(cmd.status || '').trim().toLowerCase();
+    const hasExit = cmd.exitCode !== null && cmd.exitCode !== undefined && Number.isFinite(Number(cmd.exitCode));
+    const exitNum = hasExit ? Number(cmd.exitCode) : null;
+    if (rawStatus === 'running' || rawStatus === 'in_progress') return 'running';
+    if (cmd.isBackground === true || rawStatus === 'background') return 'background';
+    if (rawStatus === 'failed' || rawStatus === 'error' || (exitNum !== null && exitNum !== 0)) return 'failed';
+    if (exitNum === 0) return 'completed';
+    return 'unknown';
+  }
+
+  function mapDbContextToEightCategories(dbContext) {
+    const rawGroups = Array.isArray(dbContext?.groups) ? dbContext.groups : [];
+    if (!rawGroups.length) return null;
+    const buckets = {
+      system: 0,
+      tools: 0,
+      rules: 0,
+      skills: 0,
+      dialogue: 0,
+      toolResults: 0,
+      files: 0,
+      thinking: 0
+    };
+    const injectedItems = [];
+    for (const g of rawGroups) {
+      if (!g || typeof g !== 'object') continue;
+      const lbl = String(g.label || g.key || '').trim().toLowerCase();
+      const tokens = Math.max(0, Math.round(Number(g.tokens || 0)));
+      const children = Array.isArray(g.children) ? g.children : [];
+      if (lbl.includes('system')) {
+        buckets.system += tokens;
+        for (const ch of children) {
+          const ct = Math.max(0, Math.round(Number(ch?.tokens || 0)));
+          if (ct > 0) injectedItems.push({ kind: 'system', name: String(ch.label || '').trim() || 'system', tokens: ct, category: 'system', stepIndex: 1, isEstimated: false });
+        }
+      } else if (lbl.includes('mcp') || lbl.includes('tool')) {
+        buckets.tools += tokens;
+        for (const ch of children) {
+          const ct = Math.max(0, Math.round(Number(ch?.tokens || 0)));
+          if (ct > 0) injectedItems.push({ kind: lbl.includes('mcp') ? 'MCP' : 'tool', name: String(ch.label || '').trim() || 'tool', tokens: ct, category: 'tools', stepIndex: 1, isEstimated: false });
+        }
+        if (!children.length && tokens > 0) {
+          injectedItems.push({ kind: lbl.includes('mcp') ? 'MCP' : 'tool', name: String(g.label || 'Tools'), tokens, category: 'tools', stepIndex: 1, isEstimated: false });
+        }
+      } else if (lbl.includes('skill')) {
+        buckets.skills += tokens;
+        for (const ch of children) {
+          const ct = Math.max(0, Math.round(Number(ch?.tokens || 0)));
+          if (ct > 0) injectedItems.push({ kind: 'Skill', name: String(ch.label || '').trim() || 'skill', tokens: ct, category: 'skills', stepIndex: 1, isEstimated: false });
+        }
+        if (!children.length && tokens > 0) {
+          injectedItems.push({ kind: 'Skill', name: String(g.label || 'Skills'), tokens, category: 'skills', stepIndex: 1, isEstimated: false });
+        }
+      } else if (lbl.includes('rule') || lbl.includes('plugin') || lbl.includes('subagent')) {
+        buckets.rules += tokens;
+        for (const ch of children) {
+          const ct = Math.max(0, Math.round(Number(ch?.tokens || 0)));
+          if (ct > 0) injectedItems.push({ kind: 'rule', name: String(ch.label || '').trim() || 'rule', tokens: ct, category: 'rules', stepIndex: 1, isEstimated: false });
+        }
+        if (!children.length && tokens > 0) {
+          injectedItems.push({ kind: 'rule', name: String(g.label || 'Rules'), tokens, category: 'rules', stepIndex: 1, isEstimated: false });
+        }
+      } else if (lbl.includes('chat') || lbl.includes('message')) {
+        if (children.length) {
+          let sumCh = 0;
+          for (const ch of children) {
+            const ct = Math.max(0, Math.round(Number(ch?.tokens || 0)));
+            const cl = String(ch?.label || '').toLowerCase();
+            sumCh += ct;
+            if (cl.includes('think')) buckets.thinking += ct;
+            else if (cl.includes('file') || cl.includes('read_file') || cl.includes('view_file')) buckets.files += ct;
+            else if (cl.includes('tool') || cl.includes('error') || cl.includes('command')) buckets.toolResults += ct;
+            else buckets.dialogue += ct;
+          }
+          const rem = tokens - sumCh;
+          if (rem > 0) buckets.dialogue += rem;
+        } else {
+          buckets.dialogue += tokens;
+        }
+      } else if (lbl.includes('think')) {
+        buckets.thinking += tokens;
+      } else if (lbl.includes('file')) {
+        buckets.files += tokens;
+      } else {
+        buckets.toolResults += tokens;
+      }
+    }
+    const total = Object.values(buckets).reduce((a, b) => a + b, 0);
+    const usedTokens = Math.max(0, Math.round(Number(dbContext.usedTokens || 0))) || total;
+    const maxTokens = Math.max(0, Math.round(Number(dbContext.maxTokens || 0))) || null;
+    const items = FULL_PANEL_CONTEXT_CATEGORIES.map((meta) => {
+      const val = buckets[meta.key] || 0;
+      return {
+        ...meta,
+        tokens: val,
+        pct: usedTokens > 0 ? Number(((val / usedTokens) * 100).toFixed(1)) : 0
+      };
+    });
+    injectedItems.sort((a, b) => b.tokens - a.tokens);
+    return {
+      source: 'host_db',
+      isEstimated: false,
+      usedTokens,
+      maxTokens,
+      residentTokens: buckets.system + buckets.tools + buckets.rules + buckets.skills,
+      dynamicTokens: buckets.dialogue + buckets.toolResults + buckets.files + buckets.thinking,
+      items,
+      injectedItems
+    };
+  }
+
+  function mapEstimatedBreakdownToEightCategories(breakdown, usedTokens, maxTokens, scanGroups = null) {
+    const rawItems = Array.isArray(breakdown?.items) ? breakdown.items : [];
+    const buckets = {
+      system: 0,
+      tools: 0,
+      rules: 0,
+      skills: 0,
+      dialogue: 0,
+      toolResults: 0,
+      files: 0,
+      thinking: 0
+    };
+    const injectedItems = [];
+    const hasNonZeroRaw = rawItems.some((it) => it && !it.overlapped && Number(it.median ?? it.tokens ?? 0) > 0);
+    if (hasNonZeroRaw) {
+      for (const it of rawItems) {
+        if (!it || it.overlapped) continue;
+        const val = Math.max(0, Math.round(Number(it.median ?? it.tokens ?? 0)));
+        const k = String(it.key || '');
+        if (k === 'system') {
+          buckets.system += val;
+          if (val > 0) injectedItems.push({ kind: 'system', category: 'system', name: String(it.label || 'System Prompt'), stepIndex: 1, tokens: val, isEstimated: true });
+        } else if (k === 'definitions' || k === 'tools') {
+          buckets.tools += val;
+          if (val > 0) injectedItems.push({ kind: 'tool', category: 'tools', name: String(it.label || 'Tool Definitions'), stepIndex: 1, tokens: val, isEstimated: true });
+        } else if (k === 'injections' || k === 'rules' || k === 'summaries') {
+          buckets.rules += val;
+          if (val > 0) injectedItems.push({ kind: 'rule', category: 'rules', name: String(it.label || 'Rules'), stepIndex: 1, tokens: val, isEstimated: true });
+        } else if (k === 'skills') {
+          buckets.skills += val;
+          if (val > 0) injectedItems.push({ kind: 'Skill', category: 'skills', name: String(it.label || 'Skills'), stepIndex: 1, tokens: val, isEstimated: true });
+        } else if (k === 'user' || k === 'assistant') buckets.dialogue += val;
+        else if (k === 'thinking') buckets.thinking += val;
+        else if (k === 'attachments' || k === 'files') buckets.files += val;
+        else buckets.toolResults += val;
+      }
+    } else if (scanGroups && typeof scanGroups === 'object') {
+      const midVal = (g) => {
+        if (!g || typeof g !== 'object') return 0;
+        const lo = Number(g.low ?? g.tokens ?? 0);
+        const hi = Number(g.high ?? lo);
+        return Math.max(0, Math.round((lo + hi) / 2));
+      };
+      buckets.system = midVal(scanGroups.system);
+      buckets.tools = midVal(scanGroups.definitions || scanGroups.tools);
+      buckets.rules = midVal(scanGroups.rules || scanGroups.injections);
+      buckets.skills = midVal(scanGroups.skills);
+      buckets.dialogue = midVal(scanGroups.user) + midVal(scanGroups.assistant);
+      buckets.toolResults = midVal(scanGroups.tools && scanGroups.definitions ? scanGroups.tools : scanGroups.toolResults);
+      buckets.files = midVal(scanGroups.files || scanGroups.attachments);
+      buckets.thinking = midVal(scanGroups.thinking);
+      if (buckets.system > 0) injectedItems.push({ kind: 'system', category: 'system', name: 'System Prompt', stepIndex: 1, tokens: buckets.system, isEstimated: true });
+      if (buckets.tools > 0) injectedItems.push({ kind: 'tool', category: 'tools', name: 'Tool Definitions', stepIndex: 1, tokens: buckets.tools, isEstimated: true });
+    }
+    injectedItems.sort((a, b) => b.tokens - a.tokens);
+    const estSum = Object.values(buckets).reduce((a, b) => a + b, 0);
+    const effectiveUsed = Math.max(0, Math.round(Number(usedTokens || 0))) || estSum;
+    const denom = Math.max(1, estSum || effectiveUsed);
+    const items = FULL_PANEL_CONTEXT_CATEGORIES.map((meta) => {
+      const val = buckets[meta.key] || 0;
+      return {
+        ...meta,
+        tokens: val,
+        pct: estSum > 0 ? Number(((val / denom) * 100).toFixed(1)) : 0
+      };
+    });
+    return {
+      source: estSum > 0 ? 'local_estimate' : 'none',
+      isEstimated: true,
+      usedTokens: effectiveUsed,
+      maxTokens: maxTokens || null,
+      residentTokens: buckets.system + buckets.tools + buckets.rules + buckets.skills,
+      dynamicTokens: buckets.dialogue + buckets.toolResults + buckets.files + buckets.thinking,
+      items,
+      injectedItems
+    };
+  }
+
+  function computeCommandProgramStats(commandList) {
+    const list = Array.isArray(commandList) ? commandList : [];
+    const byProg = new Map();
+    for (const c of list) {
+      if (!c || typeof c !== 'object') continue;
+      const prog = String(c.program || String(c.command || '').trim().split(/\s+/)[0] || 'cmd').trim() || 'cmd';
+      let entry = byProg.get(prog);
+      if (!entry) {
+        entry = {
+          program: prog,
+          count: 0,
+          failCount: 0,
+          unknownCount: 0,
+          runningCount: 0,
+          completedCount: 0,
+          totalDurationSec: 0,
+          maxDurationSec: 0,
+          successRatePct: null
+        };
+        byProg.set(prog, entry);
+      }
+      entry.count += 1;
+      if (c.status === 'failed') entry.failCount += 1;
+      else if (c.status === 'unknown') entry.unknownCount += 1;
+      else if (c.status === 'running' || c.status === 'background') entry.runningCount += 1;
+      else if (c.status === 'completed') entry.completedCount += 1;
+      if (Number.isFinite(c.durationSec) && c.durationSec >= 0) {
+        entry.totalDurationSec += c.durationSec;
+        if (c.durationSec > entry.maxDurationSec) entry.maxDurationSec = c.durationSec;
+      }
+    }
+    return Array.from(byProg.values()).map((entry) => {
+      const knownCount = entry.completedCount + entry.failCount;
+      return {
+        ...entry,
+        totalDurationSec: Number(entry.totalDurationSec.toFixed(2)),
+        maxDurationSec: Number(entry.maxDurationSec.toFixed(2)),
+        successRatePct: knownCount > 0 ? Math.round((entry.completedCount / knownCount) * 100) : null
+      };
+    }).sort((a, b) => b.count - a.count || b.totalDurationSec - a.totalDurationSec);
+  }
+
+  const RESIDENT_BALLAST_CATEGORIES = new Set([
+    'system', 'rules', 'skills', 'tools',
+    'systemTools', 'mcpTools', 'mcpInstructions', 'memoryFiles', 'injection'
+  ]);
+
+  function computeHarnessBallastRatio(opts = {}) {
+    const items = Array.isArray(opts?.items) ? opts.items : [];
+    const injectedItems = Array.isArray(opts?.injectedItems) ? opts.injectedItems : [];
+    let residentVal = opts?.residentTokens ?? opts?.ballastTokens;
+    if (residentVal === undefined || residentVal === null) {
+      residentVal = items.reduce((sum, it) => {
+        if (!it || typeof it !== 'object') return sum;
+        const catKey = String(it.category || it.key || '').trim();
+        if (it.resident === true || RESIDENT_BALLAST_CATEGORIES.has(catKey)) {
+          return sum + Math.max(0, Math.round(Number(it.tokens || 0) || 0));
+        }
+        return sum;
+      }, 0);
+    }
+    const ballastTokens = Math.max(0, Math.round(Number(residentVal || 0) || 0));
+    const rawUsed = Math.max(0, Math.round(Number(opts?.usedTokens ?? opts?.contextUsed ?? 0) || 0));
+    const effectiveUsed = Math.max(ballastTokens, rawUsed);
+    const sessionNetTokens = Math.max(0, effectiveUsed - ballastTokens);
+    const shareOfUsedPct = effectiveUsed > 0
+      ? Number(((ballastTokens / effectiveUsed) * 100).toFixed(1))
+      : 0;
+    const limitNum = Number(opts?.limitTokens ?? opts?.contextLimit ?? opts?.maxTokens ?? 0);
+    const shareOfWindowPct = (Number.isFinite(limitNum) && limitNum > 0)
+      ? Number(((ballastTokens / limitNum) * 100).toFixed(1))
+      : null;
+
+    const heavyWarn = Boolean(
+      ballastTokens >= 30000
+      && (
+        (shareOfWindowPct !== null && shareOfWindowPct >= 18)
+        || (effectiveUsed >= 45000 && shareOfUsedPct >= 40)
+      )
+    );
+
+    const injCandidates = [];
+    for (const x of injectedItems) {
+      if (!x || typeof x !== 'object') continue;
+      const cat = String(x.category || '').trim();
+      const tok = Math.max(0, Math.round(Number(x.tokens || 0) || 0));
+      const nm = String(x.name || x.label || '').trim();
+      if (!nm || !(tok > 0) || !RESIDENT_BALLAST_CATEGORIES.has(cat)) continue;
+      injCandidates.push({ name: nm, category: cat, tokens: tok });
+    }
+    injCandidates.sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+
+    const topBallastItems = injCandidates.slice(0, 3);
+    if (topBallastItems.length < 3) {
+      const coveredCats = new Set(topBallastItems.map((it) => it.category));
+      const coveredNames = new Set(topBallastItems.map((it) => it.name.toLowerCase()));
+      const catFallbacks = [];
+      for (const it of items) {
+        if (!it || typeof it !== 'object') continue;
+        const cat = String(it.category || it.key || '').trim();
+        const tok = Math.max(0, Math.round(Number(it.tokens || 0) || 0));
+        if (!(tok > 0) || !(it.resident === true || RESIDENT_BALLAST_CATEGORIES.has(cat))) continue;
+        const nm = String(it.label || it.name || cat).trim();
+        if (!nm || coveredNames.has(nm.toLowerCase())) continue;
+        if (topBallastItems.length > 0 && coveredCats.has(cat)) continue;
+        catFallbacks.push({ name: nm, category: cat || 'system', tokens: tok });
+      }
+      catFallbacks.sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+      for (const fb of catFallbacks) {
+        if (topBallastItems.length >= 3) break;
+        topBallastItems.push(fb);
+      }
+      topBallastItems.sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+    }
+
+    return {
+      active: Boolean(ballastTokens > 0 && effectiveUsed > 0),
+      heavyWarn,
+      ballastTokens,
+      sessionNetTokens,
+      effectiveUsed,
+      shareOfUsedPct,
+      shareOfWindowPct,
+      topBallastItems
+    };
+  }
+
+  function decomposeRequestInputTokens(r) {
+    const cw = Math.max(0, Math.round(Number(r?.cacheWriteTokens ?? r?.cacheCreationInputTokens ?? 0) || 0));
+    const cr = Math.max(0, Math.round(Number(r?.cacheReadTokens ?? r?.cacheTokens ?? 0) || 0));
+    const out = Math.max(0, Math.round(Number(r?.outputTokens ?? 0) || 0));
+    const rawFresh = Math.max(0, Math.round(Number(r?.freshInputTokens ?? r?.inputTokens ?? 0) || 0));
+    let pureFresh = rawFresh;
+    let includesWriteInFresh = false;
+    if (r?.uncachedFreshTokens != null && Number.isFinite(Number(r.uncachedFreshTokens))) {
+      pureFresh = Math.max(0, Math.round(Number(r.uncachedFreshTokens)));
+      includesWriteInFresh = Boolean(r.freshInputIncludesCacheWrite || (cw > 0 && Math.abs(rawFresh - (pureFresh + cw)) <= 1));
+    } else if (r?.freshInputIncludesCacheWrite === true) {
+      pureFresh = Math.max(0, rawFresh - cw);
+      includesWriteInFresh = true;
+    } else if (cw > 0 && rawFresh >= cw) {
+      const tot = Number(r?.totalTokens || 0);
+      const ctx = Number(r?.contextTokens || 0);
+      const totMatchesCombined = tot > 0 && Math.abs((rawFresh + cr + out) - tot) <= 1 && Math.abs((rawFresh + cw + cr + out) - tot) > 1;
+      const ctxMatchesCombined = tot <= 0 && ctx > 0 && Math.abs((rawFresh + cr) - ctx) <= 1 && Math.abs((rawFresh + cw + cr) - ctx) > 1;
+      if (totMatchesCombined || ctxMatchesCombined) {
+        pureFresh = Math.max(0, rawFresh - cw);
+        includesWriteInFresh = true;
+      }
+    }
+    const cwCost = Number.isFinite(r?.cacheWriteCostUSD) ? r.cacheWriteCostUSD : 0;
+    let pureFreshCost = 0;
+    if (Number.isFinite(r?.uncachedFreshCostUSD)) {
+      pureFreshCost = r.uncachedFreshCostUSD;
+    } else if (Number.isFinite(r?.freshInputCostUSD)) {
+      pureFreshCost = (includesWriteInFresh && cwCost > 0 && r.freshInputCostUSD >= cwCost - 1e-6)
+        ? Math.max(0, r.freshInputCostUSD - cwCost)
+        : r.freshInputCostUSD;
+    }
+    return {
+      pureFresh,
+      cacheWrite: cw,
+      cacheRead: cr,
+      output: out,
+      pureFreshCost,
+      cacheWriteCost: cwCost,
+      includesWriteInFresh
+    };
+  }
+
+  function computeMidSessionCacheRewriteAlert(ledgerOrInput = {}) {
+    let ordered = [];
+    if (Array.isArray(ledgerOrInput)) {
+      ordered = [...ledgerOrInput].sort((a, b) => (a?.n ?? a?.stepIndex ?? 0) - (b?.n ?? b?.stepIndex ?? 0));
+    } else if (Array.isArray(ledgerOrInput?.asc) && ledgerOrInput.asc.length > 0) {
+      ordered = ledgerOrInput.asc;
+    } else if (Array.isArray(ledgerOrInput?.requests) && ledgerOrInput.requests.length > 0) {
+      ordered = [...ledgerOrInput.requests].sort((a, b) => (a?.n ?? a?.stepIndex ?? 0) - (b?.n ?? b?.stepIndex ?? 0));
+    }
+    const seenAgent = new Set();
+    const rewriteReqNums = [];
+    let totalCacheWriteTokens = 0;
+    let maxReqCtx = 0;
+
+    for (let i = 0; i < ordered.length; i++) {
+      const r = ordered[i];
+      if (!r || typeof r !== 'object') continue;
+      const dec = decomposeRequestInputTokens(r);
+      totalCacheWriteTokens += dec.cacheWrite;
+      const rCtx = Math.max(0, Math.round(Number(r.contextTokens || (dec.pureFresh + dec.cacheWrite + dec.cacheRead) || 0)));
+      if (rCtx > maxReqCtx) maxReqCtx = rCtx;
+
+      const agentRole = r.agentRole === 'subagent' ? 'subagent' : 'main';
+      const agentName = agentRole === 'subagent'
+        ? String(r.agentName || r.subagentRole || r.subagentType || 'subagent').trim()
+        : 'main';
+      const agentKey = `${agentRole}:${agentName}`;
+      const isFirstForAgent = !seenAgent.has(agentKey);
+      seenAgent.add(agentKey);
+
+      const isSpike = Boolean(
+        !isFirstForAgent
+        && !r.cacheBreak
+        && !(Number(r.compactedFrom) > 0)
+        && dec.cacheWrite >= 18000
+        && dec.cacheWrite > Math.max(dec.pureFresh * 2, 18000)
+      );
+      r.cacheRewriteSpike = isSpike;
+      if (isSpike) {
+        rewriteReqNums.push(Number.isInteger(r.n) ? r.n : (i + 1));
+      }
+    }
+
+    const inputCtxUsed = (!Array.isArray(ledgerOrInput) && ledgerOrInput)
+      ? Math.max(0, Math.round(Number(ledgerOrInput.contextUsed || 0)))
+      : 0;
+    const peakContextTokens = Math.max(maxReqCtx, inputCtxUsed);
+    const rewriteMultiplier = peakContextTokens > 0
+      ? Number((totalCacheWriteTokens / peakContextTokens).toFixed(1))
+      : 0;
+    const warn = Boolean(
+      (peakContextTokens >= 25000 && totalCacheWriteTokens >= 60000 && rewriteMultiplier >= 2.2)
+      || rewriteReqNums.length >= 2
+    );
+
+    return {
+      active: totalCacheWriteTokens > 0,
+      warn,
+      rewriteMultiplier,
+      totalCacheWriteTokens,
+      peakContextTokens,
+      rewriteReqCount: rewriteReqNums.length,
+      rewriteReqNums
+    };
+  }
+
+  function computeFullSessionScopedStats(ledger, reqNumSet = null, stepIdSet = null) {
+    const allReqs = Array.isArray(ledger?.requests) ? ledger.requests : [];
+    const allSteps = Array.isArray(ledger?.steps) ? ledger.steps : [];
+    const allCmds = Array.isArray(ledger?.commands) ? ledger.commands : [];
+    const matchedReqs = reqNumSet ? allReqs.filter((r) => reqNumSet.has(r.n)) : allReqs;
+    const matchedSteps = stepIdSet ? allSteps.filter((s) => stepIdSet.has(s.stepId)) : allSteps;
+    const matchedCmds = stepIdSet
+      ? allCmds.filter((c) => c.stepId != null && stepIdSet.has(c.stepId))
+      : (reqNumSet ? allCmds.filter((c) => c.reqNum != null && reqNumSet.has(c.reqNum)) : allCmds);
+
+    let freshInputTokens = 0;
+    let cacheWriteTokens = 0;
+    let cacheReadTokens = 0;
+    let outputTokens = 0;
+    let thinkingTokens = 0;
+    let totalCostUSD = 0;
+    let freshInputCostUSD = 0;
+    let cacheWriteCostUSD = 0;
+    let cacheReadCostUSD = 0;
+    let regularOutputCostUSD = 0;
+    let thinkingCostUSD = 0;
+    let pricedFreshTokens = 0;
+    let pricedCacheWriteTokens = 0;
+    let pricedCacheTokens = 0;
+    let pricedOutputTokens = 0;
+    let cacheSavingsUSD = 0;
+    let pricedCount = 0;
+    let unpricedCount = 0;
+    let durationSec = 0;
+    let tpsSum = 0;
+    let tpsCount = 0;
+    let retryCount = 0;
+    let cacheBreakCount = 0;
+    let failReqCount = 0;
+    let compactionCount = 0;
+    const ttfts = [];
+    const byModelMap = new Map();
+
+    for (const r of matchedReqs) {
+      const dec = decomposeRequestInputTokens(r);
+      const rThink = Math.min(dec.output, Math.max(0, Math.round(Number(r.thinkingTokens || 0))));
+      const rTot = dec.pureFresh + dec.cacheWrite + dec.cacheRead + dec.output;
+      freshInputTokens += dec.pureFresh;
+      cacheWriteTokens += dec.cacheWrite;
+      cacheReadTokens += dec.cacheRead;
+      outputTokens += dec.output;
+      thinkingTokens += rThink;
+      if (r.isPriced && Number.isFinite(r.costUSD)) {
+        totalCostUSD += r.costUSD;
+        freshInputCostUSD += dec.pureFreshCost;
+        cacheWriteCostUSD += dec.cacheWriteCost;
+        cacheReadCostUSD += Number.isFinite(r.cacheReadCostUSD) ? r.cacheReadCostUSD : 0;
+        regularOutputCostUSD += Number.isFinite(r.regularOutputCostUSD) ? r.regularOutputCostUSD : 0;
+        thinkingCostUSD += Number.isFinite(r.thinkingCostUSD) ? r.thinkingCostUSD : 0;
+        pricedFreshTokens += dec.pureFresh;
+        pricedCacheWriteTokens += dec.cacheWrite;
+        pricedCacheTokens += dec.cacheRead;
+        pricedOutputTokens += dec.output;
+        cacheSavingsUSD += Number.isFinite(r.cacheSavingsUSD) ? r.cacheSavingsUSD : 0;
+        pricedCount += 1;
+      } else if (rTot > 0 || (r.totalTokens || 0) > 0) {
+        unpricedCount += 1;
+      }
+      if (Number.isFinite(r.totalDurationSec) && r.totalDurationSec > 0) {
+        durationSec += r.totalDurationSec;
+      }
+      if (Number.isFinite(r.tps) && r.tps > 0) {
+        tpsSum += r.tps;
+        tpsCount += 1;
+      }
+      if (Number.isFinite(r.ttftSec) && r.ttftSec >= 0) {
+        ttfts.push(r.ttftSec);
+      }
+      if (r.retryCount > 0) retryCount += r.retryCount;
+      if (r.cacheBreak) cacheBreakCount += 1;
+      if (r.isFailed) failReqCount += 1;
+      if (r.compactedFrom > 0) compactionCount += 1;
+
+      const mk = r.model || 'Unknown';
+      let mEntry = byModelMap.get(mk);
+      if (!mEntry) {
+        mEntry = { model: mk, modelShort: r.modelShort || mk, reqCount: 0, freshInputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, totalTokens: 0, costUSD: 0, pricedCount: 0, unpricedCount: 0 };
+        byModelMap.set(mk, mEntry);
+      }
+      mEntry.reqCount += 1;
+      mEntry.freshInputTokens += dec.pureFresh;
+      mEntry.cacheWriteTokens += dec.cacheWrite;
+      mEntry.cacheReadTokens += dec.cacheRead;
+      mEntry.outputTokens += dec.output;
+      mEntry.thinkingTokens += rThink;
+      mEntry.totalTokens += rTot;
+      if (r.isPriced && Number.isFinite(r.costUSD)) {
+        mEntry.costUSD += r.costUSD;
+        mEntry.pricedCount += 1;
+      } else if (rTot > 0 || (r.totalTokens || 0) > 0) {
+        mEntry.unpricedCount += 1;
+      }
+    }
+
+    const regularOutputTokens = Math.max(0, outputTokens - thinkingTokens);
+    const totalTokens = freshInputTokens + cacheWriteTokens + cacheReadTokens + outputTokens;
+    const totalInputDenom = freshInputTokens + cacheWriteTokens + cacheReadTokens;
+    const cacheHitPct = totalInputDenom > 0 ? Number(((cacheReadTokens / totalInputDenom) * 100).toFixed(1)) : null;
+    const thinkingSharePct = outputTokens > 0 ? Number(((thinkingTokens / outputTokens) * 100).toFixed(1)) : 0;
+
+    ttfts.sort((a, b) => a - b);
+    const ttftP50 = ttfts.length ? ttfts[Math.floor(ttfts.length * 0.5)] : null;
+    const ttftP95 = ttfts.length ? ttfts[Math.min(ttfts.length - 1, Math.floor(ttfts.length * 0.95))] : null;
+    const ttftMax = ttfts.length ? ttfts[ttfts.length - 1] : null;
+    const latestTtft = matchedReqs.length ? matchedReqs[0].ttftSec : null;
+
+    let failCmdCount = 0;
+    let unknownExitCmdCount = 0;
+    for (const c of matchedCmds) {
+      if (c.status === 'failed') failCmdCount += 1;
+      else if (c.status === 'unknown') unknownExitCmdCount += 1;
+    }
+
+    const byModel = Array.from(byModelMap.values()).map((m) => {
+      const mInDenom = m.freshInputTokens + m.cacheWriteTokens + m.cacheReadTokens;
+      return {
+        ...m,
+        cacheHitPct: mInDenom > 0 ? Number(((m.cacheReadTokens / mInDenom) * 100).toFixed(1)) : null,
+        sharePct: totalTokens > 0 ? Number(((m.totalTokens / totalTokens) * 100).toFixed(1)) : 0,
+        costUSD: m.pricedCount > 0 ? Number(m.costUSD.toFixed(6)) : null
+      };
+    }).sort((a, b) => b.totalTokens - a.totalTokens);
+
+    const fileSet = new Set();
+    for (const st of matchedSteps) {
+      if (st.fileRef) fileSet.add(st.fileRef);
+    }
+
+    const effRateFresh = pricedFreshTokens > 0 ? Number(((freshInputCostUSD / pricedFreshTokens) * 1e6).toFixed(3)) : null;
+    const effRateCacheWrite = pricedCacheWriteTokens > 0 ? Number(((cacheWriteCostUSD / pricedCacheWriteTokens) * 1e6).toFixed(3)) : null;
+    const effRateCache = pricedCacheTokens > 0 ? Number(((cacheReadCostUSD / pricedCacheTokens) * 1e6).toFixed(3)) : null;
+    const effRateOut = pricedOutputTokens > 0 ? Number((((regularOutputCostUSD + thinkingCostUSD) / pricedOutputTokens) * 1e6).toFixed(3)) : null;
+
+    return {
+      reqCount: matchedReqs.length,
+      stepCount: matchedSteps.length,
+      fileCount: fileSet.size,
+      freshInputTokens,
+      cacheWriteTokens,
+      cacheReadTokens,
+      outputTokens,
+      regularOutputTokens,
+      thinkingTokens,
+      totalTokens,
+      thinkingSharePct,
+      cacheHitPct,
+      totalCostUSD: pricedCount > 0 ? Number(totalCostUSD.toFixed(6)) : null,
+      freshInputCostUSD: pricedCount > 0 ? Number(freshInputCostUSD.toFixed(6)) : null,
+      cacheWriteCostUSD: pricedCount > 0 ? Number(cacheWriteCostUSD.toFixed(6)) : null,
+      cacheReadCostUSD: pricedCount > 0 ? Number(cacheReadCostUSD.toFixed(6)) : null,
+      regularOutputCostUSD: pricedCount > 0 ? Number(regularOutputCostUSD.toFixed(6)) : null,
+      thinkingCostUSD: pricedCount > 0 ? Number(thinkingCostUSD.toFixed(6)) : null,
+      effRateFresh,
+      effRateCacheWrite,
+      effRateCache,
+      effRateOut,
+      cacheSavingsUSD: pricedCount > 0 ? Number(cacheSavingsUSD.toFixed(6)) : null,
+      pricedCount,
+      unpricedCount,
+      hasAnyPriced: pricedCount > 0,
+      durationSec: Number(durationSec.toFixed(2)),
+      avgTps: tpsCount > 0 ? Number((tpsSum / tpsCount).toFixed(1)) : null,
+      ttftP50: ttftP50 != null ? Number(ttftP50.toFixed(2)) : null,
+      ttftP95: ttftP95 != null ? Number(ttftP95.toFixed(2)) : null,
+      ttftMax: ttftMax != null ? Number(ttftMax.toFixed(2)) : null,
+      latestTtft: latestTtft != null ? Number(latestTtft.toFixed(2)) : null,
+      failCmdCount,
+      failReqCount,
+      retryCount,
+      cacheBreakCount,
+      anomalyCount: failCmdCount + failReqCount + retryCount + cacheBreakCount,
+      compactionCount,
+      unknownExitCmdCount,
+      byModel,
+      programStats: computeCommandProgramStats(matchedCmds)
+    };
+  }
+
+  function normalizeFullPanelEventType(rawType, rawSummary = '') {
+    const matchText = (text) => {
+      if (!text) return null;
+      if (/compact/.test(text)) return 'compaction';
+      if (/inject|skill|rule|mcp/.test(text)) return 'injection';
+      if (/cache|prefix_break/.test(text)) return 'cache_break';
+      if (/retry|backoff/.test(text)) return 'retry';
+      if (/trim|drop|prune|truncat|shrink/.test(text)) return 'trim';
+      if (/err|fail|abort|interrupt|fatal/.test(text)) return 'error';
+      if (/switch|model|agent|route|mode|handoff/.test(text)) return 'switch';
+      return null;
+    };
+    const rt = String(rawType || '').trim().toLowerCase();
+    const rs = String(rawSummary || '').trim().toLowerCase();
+    return matchText(rt) || matchText(rs) || 'other';
+  }
+
+  function buildFullSessionLedger(input = {}) {
+    const nowMs = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now();
+    const tl = input.timeline && typeof input.timeline === 'object' ? input.timeline : null;
+    const latest = input.latest && typeof input.latest === 'object' ? input.latest : null;
+    const scan = input.scan && typeof input.scan === 'object' ? input.scan : null;
+    const rawCalls = Array.isArray(input.calls) && input.calls.length
+      ? input.calls
+      : (Array.isArray(tl?.turns) ? tl.turns.flatMap((t) => Array.isArray(t?.calls) ? t.calls : []) : []);
+    const unlinked = Array.isArray(tl?.unlinkedSubagentCalls) ? tl.unlinkedSubagentCalls : [];
+    const seenCallKeys = new Set();
+    const mergedRawCalls = [];
+    for (const c of [...rawCalls, ...unlinked]) {
+      if (!c || typeof c !== 'object') continue;
+      const ck = String(c.callId || c.responseId || `${c.stepIndex ?? 'na'}:${c.timestamp ?? c.startedAtMs ?? mergedRawCalls.length}`);
+      if (seenCallKeys.has(ck)) continue;
+      seenCallKeys.add(ck);
+      mergedRawCalls.push(c);
+    }
+    mergedRawCalls.sort((a, b) => {
+      const ta = Number(a.timestamp || a.startedAtMs || a.endedAtMs || 0);
+      const tb = Number(b.timestamp || b.startedAtMs || b.endedAtMs || 0);
+      if (ta && tb && ta !== tb) return ta - tb;
+      const sa = Number.isInteger(a.stepIndex) ? a.stepIndex : Number.MAX_SAFE_INTEGER;
+      const sb = Number.isInteger(b.stepIndex) ? b.stepIndex : Number.MAX_SAFE_INTEGER;
+      return sa - sb;
+    });
+
+    const rawCmds = Array.isArray(tl?.commandExecutions) ? tl.commandExecutions : [];
+    const rawFiles = Array.isArray(tl?.fileActivities) ? tl.fileActivities : [];
+    const rawEvents = Array.isArray(tl?.contextChangeEvents) ? tl.contextChangeEvents : [];
+    const rawTraceNodes = Array.isArray(tl?.executionTrace?.nodes) ? tl.executionTrace.nodes : [];
+    const timingSummary = tl?.timingSummary || null;
+    const toolExecEstimated = Boolean(timingSummary?.toolExecEstimated);
+
+    const asc = [];
+    const stepToReqNum = new Map();
+    const turnToReqRange = new Map();
+    const prevCtxByAgent = new Map();
+    const rawCoverage = {
+      promptTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      ttftSec: 0
+    };
+
+    for (let i = 0; i < mergedRawCalls.length; i++) {
+      const c = mergedRawCalls[i];
+      const n = i + 1;
+      const freshIn = Math.max(0, Math.round(Number(c.inputTokens ?? c.input_tokens ?? 0)));
+      const cacheWrite = Math.max(0, Math.round(Number(c.cacheCreationInputTokens ?? c.cacheWriteTokens ?? c.cacheWriteInputTokens ?? 0)));
+      const cacheRead = Math.max(0, Math.round(Number(c.cacheReadTokens ?? c.cacheTokens ?? c.cache_read_tokens ?? 0)));
+      const nonCachedIn = freshIn + cacheWrite;
+      const promptTokens = nonCachedIn + cacheRead;
+      const output = Math.max(0, Math.round(Number(c.outputTokens ?? c.output_tokens ?? 0)));
+      const thinking = Math.min(output, Math.max(0, Math.round(Number(c.thinkingTokens ?? c.thoughtsTokenCount ?? 0))));
+      const regularOutput = Math.max(0, output - thinking);
+      const totalTokens = promptTokens + output;
+      const fallbackCtxTokens = Math.max(0, Math.round(Number(c.contextTokens ?? 0)));
+      const contextTokens = Math.max(0, Math.round(Number(c.contextWindowTokens ?? (promptTokens > 0 ? promptTokens : fallbackCtxTokens) ?? 0)));
+      const cacheHitPct = promptTokens > 0 ? Number(((cacheRead / promptTokens) * 100).toFixed(1)) : null;
+
+      if (promptTokens > 0 || contextTokens > 0) rawCoverage.promptTokens += 1;
+      if (c.cacheReadTokens != null || c.cacheTokens != null || c.cache_read_tokens != null || cacheRead > 0) rawCoverage.cacheReadTokens += 1;
+      if (output > 0 || c.outputTokens != null || c.output_tokens != null) rawCoverage.outputTokens += 1;
+      if (c.thinkingTokens != null || c.thoughtsTokenCount != null || thinking > 0) rawCoverage.thinkingTokens += 1;
+
+      const calc = calculateRequestApiCost(c);
+      const isPriced = Boolean(calc.isPriced);
+      const costUSD = isPriced && Number.isFinite(calc.costUSD) ? calc.costUSD : null;
+      const cacheWriteRate = calc.matchedTier ? (calc.matchedTier.cacheWritePerMillion ?? calc.matchedTier.inputPerMillion) : 0;
+      const uncachedFreshCostUSD = isPriced && calc.matchedTier
+        ? Number(((freshIn * calc.matchedTier.inputPerMillion) / 1e6).toFixed(6))
+        : null;
+      const cacheWriteCostUSD = isPriced && calc.matchedTier
+        ? Number(((cacheWrite * cacheWriteRate) / 1e6).toFixed(6))
+        : null;
+      const freshInputCostUSD = isPriced && calc.matchedTier
+        ? Number((((freshIn * calc.matchedTier.inputPerMillion) + (cacheWrite * cacheWriteRate)) / 1e6).toFixed(6))
+        : null;
+      const cacheReadCostUSD = isPriced && calc.matchedTier ? Number(((cacheRead * calc.matchedTier.cacheReadPerMillion) / 1e6).toFixed(6)) : null;
+      const regularOutputCostUSD = isPriced && calc.matchedTier ? Number(((regularOutput * calc.matchedTier.outputPerMillion) / 1e6).toFixed(6)) : null;
+      const thinkingCostUSD = isPriced && calc.matchedTier ? Number(((thinking * calc.matchedTier.outputPerMillion) / 1e6).toFixed(6)) : null;
+      const cacheSavingsUSD = isPriced && calc.matchedTier
+        ? Math.max(0, (cacheRead * (calc.matchedTier.inputPerMillion - calc.matchedTier.cacheReadPerMillion)) / 1e6)
+        : null;
+
+      const statusRaw = String(c.status || c.outcomeStatus || '').toLowerCase();
+      const isStreaming = statusRaw === 'streaming' || statusRaw === 'running' || statusRaw === 'in_progress';
+      const isFailed = statusRaw === 'error' || statusRaw === 'failed' || Boolean(c.error || c.errorMessage);
+      const isInterrupted = statusRaw === 'interrupted' || statusRaw === 'aborted' || statusRaw === 'cancelled';
+      const retryInfos = Array.isArray(c.retryInfos) ? c.retryInfos : [];
+      const retryCount = Math.max(Number(c.retryCount || 0) || 0, retryInfos.length);
+      const retryReason = String(retryInfos.at(-1)?.reason || retryInfos.at(-1)?.message || c.retryReason || '').trim();
+
+      const agentRole = c.agentRole === 'subagent' ? 'subagent' : 'main';
+      const agentName = agentRole === 'subagent'
+        ? String(c.subagentRole || c.subagentType || c.agentName || 'subagent').trim()
+        : 'main';
+      const agentKey = `${agentRole}:${agentName}`;
+      const prevAgentCtx = prevCtxByAgent.get(agentKey) || 0;
+      const compactedFrom = (prevAgentCtx > 16000 && contextTokens > 0 && contextTokens < prevAgentCtx * 0.55) ? prevAgentCtx : 0;
+      const cacheBreak = Boolean(
+        !compactedFrom && prevAgentCtx > 16000 && contextTokens > 16000 && cacheHitPct !== null && cacheHitPct < 45
+      );
+      if (contextTokens > 0) prevCtxByAgent.set(agentKey, contextTokens);
+
+      const rawStartMs = Number(c.startedAtMs || 0) || 0;
+      const rawEndMs = Number(c.endedAtMs || 0) || 0;
+      const rawTsMs = Number(c.timestamp || 0) || 0;
+      const hasRealTs = rawStartMs > 0 || rawEndMs > 0 || rawTsMs > 0;
+      const tsMs = (rawEndMs || rawTsMs || rawStartMs) || (nowMs - (mergedRawCalls.length - i) * 5000);
+      const ttftSec = (c.ttftSec != null && Number.isFinite(Number(c.ttftSec)) && Number(c.ttftSec) >= 0) ? Number(c.ttftSec) : null;
+      if (ttftSec != null) rawCoverage.ttftSec += 1;
+      const streamingSec = (c.streamingSec != null && Number.isFinite(Number(c.streamingSec)) && Number(c.streamingSec) >= 0) ? Number(c.streamingSec) : null;
+      const modelDurationSec = (c.durationSec != null && Number.isFinite(Number(c.durationSec)) && Number(c.durationSec) >= 0)
+        ? Number(c.durationSec)
+        : ((c.modelDurationSec != null && Number.isFinite(Number(c.modelDurationSec)) && Number(c.modelDurationSec) >= 0)
+          ? Number(c.modelDurationSec)
+          : ((c.modelDurationMs != null && Number.isFinite(Number(c.modelDurationMs)) && Number(c.modelDurationMs) >= 0)
+            ? Number((Number(c.modelDurationMs) / 1000).toFixed(3))
+            : ((ttftSec != null && streamingSec != null) ? Number((ttftSec + streamingSec).toFixed(3)) : null)));
+      const callToolDurSec = (c.toolDurationSec != null && Number.isFinite(Number(c.toolDurationSec)) && Number(c.toolDurationSec) >= 0)
+        ? Number(c.toolDurationSec)
+        : ((c.toolDurationMs != null && Number.isFinite(Number(c.toolDurationMs)) && Number(c.toolDurationMs) >= 0)
+          ? Number((Number(c.toolDurationMs) / 1000).toFixed(3))
+          : 0);
+      const durMs = modelDurationSec != null ? Math.round(modelDurationSec * 1000) : 0;
+      const reqStartMs = rawStartMs > 0 ? rawStartMs : (rawEndMs > 0 && durMs > 0 ? Math.max(1, rawEndMs - durMs) : rawTsMs);
+      const reqEndMs = rawEndMs > 0 ? rawEndMs : (rawTsMs > 0 ? rawTsMs : (rawStartMs > 0 ? rawStartMs + durMs : 0));
+      const tps = (c.streamingTps != null && Number.isFinite(Number(c.streamingTps)) && Number(c.streamingTps) > 0 && Number(c.streamingTps) <= 1500)
+        ? Number(c.streamingTps)
+        : ((c.tps != null && Number.isFinite(Number(c.tps)) && Number(c.tps) > 0 && Number(c.tps) <= 1500) ? Number(c.tps) : null);
+
+      const modelFull = String(c.modelLabel || c.actualModel || c.model || '').trim() || 'Unknown';
+      const modelShort = modelFull.replace(/^Gemini\s+/i, 'G').replace(/^Claude\s+/i, 'C');
+      const stepIndex = Number.isInteger(c.stepIndex) ? c.stepIndex : n;
+      const turnIndex = Number.isInteger(c.turnIndex) ? c.turnIndex : (Number.isInteger(c.turnNumber) ? c.turnNumber : 1);
+
+      const flags = [];
+      if (isFailed) flags.push('failed');
+      if (isInterrupted) flags.push('interrupted');
+      if (retryCount > 0) flags.push('retry');
+      if (cacheBreak) flags.push('cache_break');
+      if (compactedFrom > 0) flags.push('compacted');
+      if (ttftSec != null && ttftSec > 6) flags.push('slow_ttft');
+      if (cacheHitPct != null && cacheHitPct < 90 && promptTokens >= 4000) flags.push('low_cache');
+      if (isFailed || isInterrupted || retryCount > 0 || cacheBreak) flags.push('anomaly');
+
+      const rec = {
+        n,
+        callId: String(c.callId || `req-${n}`),
+        stepIndex,
+        turnIndex,
+        timestampMs: tsMs,
+        hasRealTs,
+        reqStartMs,
+        reqEndMs,
+        relSec: Number(((tsMs - nowMs) / 1000).toFixed(2)),
+        agentRole,
+        agentName,
+        model: modelFull,
+        modelShort,
+        contextTokens,
+        uncachedFreshTokens: freshIn,
+        freshInputIncludesCacheWrite: true,
+        freshInputTokens: nonCachedIn,
+        cacheWriteTokens: cacheWrite,
+        cacheReadTokens: cacheRead,
+        outputTokens: output,
+        thinkingTokens: thinking,
+        regularOutputTokens: regularOutput,
+        totalTokens,
+        cacheHitPct,
+        ttftSec,
+        streamingSec,
+        modelDurationSec,
+        toolDurationSec: callToolDurSec,
+        totalDurationSec: Number(((modelDurationSec || 0) + callToolDurSec).toFixed(3)),
+        tps,
+        toolDurEstimated: false,
+        isPriced,
+        costUSD,
+        uncachedFreshCostUSD,
+        cacheWriteCostUSD,
+        freshInputCostUSD,
+        cacheReadCostUSD,
+        regularOutputCostUSD,
+        thinkingCostUSD,
+        cacheSavingsUSD,
+        status: isStreaming ? 'streaming' : (isFailed ? 'failed' : (isInterrupted ? 'interrupted' : 'completed')),
+        isStreaming,
+        isFailed,
+        isInterrupted,
+        retryCount,
+        retryReason,
+        cacheBreak,
+        cacheBreakReason: null,
+        cacheBreakIdleSec: null,
+        cacheBreakPrevModel: null,
+        cacheRewriteSpike: false,
+        compactedFrom,
+        errorMessage: String(c.errorMessage || c.error || '').trim(),
+        flags
+      };
+      asc.push(rec);
+      stepToReqNum.set(stepIndex, n);
+      const tr = turnToReqRange.get(turnIndex) || { min: n, max: n, firstStep: stepIndex, freshSum: 0 };
+      tr.min = Math.min(tr.min, n);
+      tr.max = Math.max(tr.max, n);
+      tr.freshSum += nonCachedIn;
+      turnToReqRange.set(turnIndex, tr);
+    }
+
+    const prevReqByAgent = new Map();
+    for (let i = 0; i < asc.length; i++) {
+      const r = asc[i];
+      const agentKey = `${r.agentRole}:${r.agentName}`;
+      const prevSameAgentReq = prevReqByAgent.get(agentKey) || null;
+      if (r.cacheBreak) {
+        const idleGapMs = (
+          prevSameAgentReq
+          && r.hasRealTs
+          && prevSameAgentReq.hasRealTs
+          && r.reqStartMs > 0
+          && prevSameAgentReq.reqEndMs > 0
+        )
+          ? (r.reqStartMs - prevSameAgentReq.reqEndMs)
+          : -1;
+        if (prevSameAgentReq && r.model !== prevSameAgentReq.model) {
+          r.cacheBreakReason = 'model_switch';
+          r.cacheBreakIdleSec = null;
+          r.cacheBreakPrevModel = prevSameAgentReq.model;
+        } else if (idleGapMs >= 300000) {
+          r.cacheBreakReason = 'idle_ttl';
+          r.cacheBreakIdleSec = Math.round(idleGapMs / 1000);
+          r.cacheBreakPrevModel = null;
+        } else {
+          r.cacheBreakReason = 'prefix_mutated';
+          r.cacheBreakIdleSec = null;
+          r.cacheBreakPrevModel = null;
+        }
+      } else {
+        r.cacheBreakReason = null;
+        r.cacheBreakIdleSec = null;
+        r.cacheBreakPrevModel = null;
+      }
+      const isCacheReread = Boolean(
+        r.cacheBreak
+        || (r.cacheReadTokens === 0 && prevSameAgentReq && prevSameAgentReq.contextTokens > 16000 && !(r.compactedFrom > 0))
+      );
+      let netAdded = r.freshInputTokens;
+      if (isCacheReread) {
+        netAdded = (prevSameAgentReq && r.contextTokens > prevSameAgentReq.contextTokens)
+          ? (r.contextTokens - prevSameAgentReq.contextTokens)
+          : Math.min(r.freshInputTokens, Math.max(0, r.regularOutputTokens));
+      } else if (prevSameAgentReq && prevSameAgentReq.contextTokens > 0 && !(r.compactedFrom > 0)) {
+        const ctxDiff = r.contextTokens - prevSameAgentReq.contextTokens;
+        if (r.freshInputTokens > 50000 && r.freshInputTokens >= r.contextTokens * 0.85) {
+          netAdded = ctxDiff > 0 ? ctxDiff : Math.max(0, r.regularOutputTokens);
+        }
+      }
+      r.isCacheReread = isCacheReread;
+      r.netAddedTokens = Math.max(0, Math.round(netAdded));
+      prevReqByAgent.set(agentKey, r);
+    }
+
+    const reqByNumMap = new Map(asc.map((r) => [r.n, r]));
+    const resolveReqForStep = (stIdx) => {
+      if (stIdx == null) return asc.length ? asc[asc.length - 1].n : null;
+      if (stepToReqNum.has(stIdx)) return stepToReqNum.get(stIdx);
+      let best = null;
+      for (const r of asc) {
+        if (r.stepIndex <= stIdx) best = r.n;
+        else break;
+      }
+      return best || (asc[0]?.n ?? null);
+    };
+
+    const stepToReqTimeMs = (stIdx, offsetSeq = 0) => {
+      const reqNum = resolveReqForStep(stIdx);
+      const req = reqNum != null ? reqByNumMap.get(reqNum) : null;
+      if (req && req.timestampMs > 0) {
+        const durMs = Math.max(400, Math.round((req.modelDurationSec || 0.5) * 1000));
+        const baseStart = req.timestampMs - durMs;
+        const jitterMs = Math.min(Math.max(0, durMs - 80), Math.max(0, Number(offsetSeq) || 0) * 120);
+        return Math.max(1, baseStart + jitterMs);
+      }
+      const fallbackReq = asc.length ? asc[asc.length - 1] : null;
+      if (fallbackReq && fallbackReq.timestampMs > 0) {
+        return Math.max(1, fallbackReq.timestampMs - Math.max(0, Number(offsetSeq) || 0) * 120);
+      }
+      return nowMs;
+    };
+
+    const commands = rawCmds.map((c, idx) => {
+      const stIdx = Number.isInteger(c?.stepIndex) ? c.stepIndex : null;
+      const status = normalizeFullPanelCommandStatus(c);
+      const hasExit = c?.exitCode !== null && c?.exitCode !== undefined && Number.isFinite(Number(c.exitCode));
+      const dur = (c?.durationSec != null && Number.isFinite(Number(c.durationSec)) && Number(c.durationSec) >= 0)
+        ? Number(c.durationSec)
+        : ((c?.durationMs != null && Number.isFinite(Number(c.durationMs)) && Number(c.durationMs) >= 0)
+          ? Number((Number(c.durationMs) / 1000).toFixed(2))
+          : null);
+      const rawTs = Number(c?.timestamp || c?.startMs || 0);
+      const tsMs = (Number.isFinite(rawTs) && rawTs > 0) ? rawTs : stepToReqTimeMs(stIdx, idx);
+      const endMs = dur != null ? tsMs + Math.round(dur * 1000) : tsMs;
+      return {
+        id: String(c?.id || `cmd-${idx}`),
+        stepId: stIdx != null ? stIdx : -(idx + 1),
+        stepIndex: stIdx,
+        reqNum: resolveReqForStep(stIdx),
+        program: String(c?.program || '').trim() || 'cmd',
+        command: String(c?.command || '').trim(),
+        exitCode: hasExit ? Number(c.exitCode) : null,
+        status,
+        durationSec: dur,
+        isSlow: Boolean(c?.isSlow || (dur != null && dur >= 5)),
+        isBackground: status === 'background' || Boolean(c?.isBackground),
+        timestampMs: tsMs,
+        endMs,
+        relSec: 0,
+        outputPreview: String(c?.outputPreview || '').trim()
+      };
+    }).sort((a, b) => (b.stepIndex ?? -1) - (a.stepIndex ?? -1) || b.timestampMs - a.timestampMs);
+
+    const steps = [];
+    const seenStepKeys = new Set();
+    const seenStepLane = new Set();
+    const seenReqModelCall = new Set();
+    const seenStepLaneFile = new Set();
+    let syntheticStepSeq = 1;
+    const addStep = (item, isModelCallStep = false) => {
+      if (isModelCallStep && item.reqNum != null && (item.lane === 'model' || item.lane === 'subagent')) {
+        const rk = `${item.reqNum}:${item.lane}`;
+        if (seenReqModelCall.has(rk)) return false;
+        seenReqModelCall.add(rk);
+      }
+      const key = `${item.stepId}:${item.lane}:${item.summary.slice(0, 48)}`;
+      if (seenStepKeys.has(key)) return false;
+      seenStepKeys.add(key);
+      seenStepLane.add(`${item.stepId}:${item.lane}`);
+      if (item.fileRef) {
+        seenStepLaneFile.add(`${item.stepId}:${item.lane}:${String(item.fileRef).toLowerCase()}`);
+      }
+      steps.push(item);
+      return true;
+    };
+
+    for (let ni = 0; ni < rawTraceNodes.length; ni++) {
+      const node = rawTraceNodes[ni];
+      if (!node || typeof node !== 'object') continue;
+      const stIdx = Number.isInteger(node.stepIndex) ? node.stepIndex : syntheticStepSeq++;
+      const cat = String(node.category || '').toLowerCase();
+      const lbl = String(node.label || '').toLowerCase();
+      let lane = 'model';
+      if (node.agentRole === 'subagent' || cat === 'subagent') lane = 'subagent';
+      else if (cat === 'tool') {
+        if (/command|terminal|shell|run_command/.test(lbl)) lane = 'command';
+        else if (/search|grep|find/.test(lbl)) lane = 'search';
+        else lane = 'file';
+      } else if (cat === 'command') lane = 'command';
+      else if (cat === 'file') lane = 'file';
+      else if (cat === 'search') lane = 'search';
+      else if (cat === 'background') lane = 'background';
+      const dur = (node.durationSec != null && Number.isFinite(Number(node.durationSec)) && Number(node.durationSec) >= 0)
+        ? Number(node.durationSec)
+        : null;
+      const rawStart = Number(node.startMs || node.timestamp || 0);
+      const startMs = (Number.isFinite(rawStart) && rawStart > 0) ? rawStart : stepToReqTimeMs(stIdx, ni);
+      const rawEnd = Number(node.endMs || 0);
+      const endMs = (Number.isFinite(rawEnd) && rawEnd > 0)
+        ? Math.max(startMs, rawEnd)
+        : (dur != null ? startMs + Math.round(dur * 1000) : startMs);
+      const hasExit = node.exitCode !== null && node.exitCode !== undefined && Number.isFinite(Number(node.exitCode));
+      const stStatus = lane === 'command'
+        ? normalizeFullPanelCommandStatus({ status: node.status, exitCode: node.exitCode, isBackground: node.isBackground })
+        : (String(node.status || '').toLowerCase() === 'error' || String(node.status || '').toLowerCase() === 'failed'
+          ? 'failed'
+          : (String(node.status || '').toLowerCase() === 'running' ? 'running' : 'completed'));
+      const linkedReqNum = resolveReqForStep(stIdx);
+      const linkedReq = linkedReqNum != null ? reqByNumMap.get(linkedReqNum) : null;
+      const rawNodeTok = Math.max(0, Math.round(Number(node.tokens || 0)));
+      const isModelCallNode = (lane === 'model' || lane === 'subagent')
+        && (cat === 'assistant' || cat === 'model' || cat === 'subagent' || !cat);
+      let stepTokens = rawNodeTok;
+      if (lane === 'model' || lane === 'subagent') {
+        if (cat === 'thinking') {
+          stepTokens = rawNodeTok > 50000
+            ? (linkedReq ? linkedReq.thinkingTokens : 0)
+            : rawNodeTok;
+        } else if (isModelCallNode) {
+          stepTokens = linkedReq
+            ? linkedReq.netAddedTokens
+            : (rawNodeTok > 50000 ? 0 : rawNodeTok);
+        } else if (rawNodeTok > 50000) {
+          stepTokens = linkedReq ? linkedReq.netAddedTokens : 0;
+        }
+      }
+      addStep({
+        stepId: stIdx,
+        lane,
+        opName: String(node.label || node.toolName || lane),
+        summary: String(node.summary || node.detail || node.label || lane).trim(),
+        reqNum: linkedReqNum,
+        durationSec: dur,
+        isEstimated: Boolean(node.isEstimated || (lane !== 'model' && toolExecEstimated && dur != null)),
+        startMs,
+        endMs,
+        relSec: 0,
+        endRelSec: 0,
+        status: stStatus,
+        exitCode: hasExit ? Number(node.exitCode) : null,
+        isFailed: stStatus === 'failed',
+        isRunning: stStatus === 'running',
+        fileRef: node.filePath ? String(node.filePath).split(/[\\/]/).pop() : null,
+        tokens: stepTokens
+      }, isModelCallNode);
+    }
+
+    for (const r of asc) {
+      const lane = r.agentRole === 'subagent' ? 'subagent' : 'model';
+      if (seenStepLane.has(`${r.stepIndex}:${lane}`) || seenReqModelCall.has(`${r.n}:${lane}`)) continue;
+      const durMs = Math.round((r.modelDurationSec || 0.4) * 1000);
+      const startMs = Math.max(1, r.timestampMs - durMs);
+      const endMs = Math.max(startMs, r.timestampMs);
+      addStep({
+        stepId: r.stepIndex,
+        lane,
+        opName: lane === 'subagent' ? 'subagent' : 'model',
+        summary: r.agentRole === 'subagent' ? `${r.modelShort} (${r.agentName})` : r.modelShort,
+        reqNum: r.n,
+        durationSec: r.modelDurationSec,
+        isEstimated: false,
+        startMs,
+        endMs,
+        relSec: 0,
+        endRelSec: 0,
+        status: r.status,
+        exitCode: null,
+        isFailed: r.isFailed,
+        isRunning: r.isStreaming,
+        fileRef: null,
+        tokens: r.netAddedTokens
+      }, true);
+    }
+
+    for (const c of commands) {
+      addStep({
+        stepId: c.stepId,
+        lane: c.isBackground ? 'background' : 'command',
+        opName: 'run_command',
+        summary: c.command,
+        reqNum: c.reqNum,
+        durationSec: c.durationSec,
+        isEstimated: false,
+        startMs: c.timestampMs,
+        endMs: c.endMs,
+        relSec: 0,
+        endRelSec: 0,
+        status: c.status,
+        exitCode: c.exitCode,
+        isFailed: c.status === 'failed',
+        isRunning: c.status === 'running',
+        fileRef: null,
+        tokens: 0
+      });
+    }
+
+    let fileSynthSeq = 0;
+    for (const f of rawFiles) {
+      if (!f || typeof f !== 'object') continue;
+      const baseName = String(f.basename || (f.path ? String(f.path).split(/[\\/]/).pop() : '')).trim();
+      if (!baseName) continue;
+      const ops = Array.isArray(f.operations) && f.operations.length ? f.operations : null;
+      if (ops) {
+        for (let oi = 0; oi < ops.length; oi++) {
+          const op = ops[oi];
+          if (!op || typeof op !== 'object') continue;
+          const okind = String(op.kind || f.primaryKind || 'read').toLowerCase();
+          const lane = okind === 'search' ? 'search' : 'file';
+          const stIdx = Number.isInteger(op.stepIndex) ? op.stepIndex : (Number.isInteger(f.lastStepIndex) ? f.lastStepIndex : null);
+          const stepId = stIdx != null ? stIdx : -(10000 + (++fileSynthSeq));
+          if (seenStepLaneFile.has(`${stepId}:${lane}:${baseName.toLowerCase()}`)) continue;
+          const rawTs = Number(op.timestamp || op.startMs || 0);
+          const startMs = (Number.isFinite(rawTs) && rawTs > 0) ? rawTs : stepToReqTimeMs(stIdx, oi + 1);
+          const hasDur = op.durationSec != null && Number.isFinite(Number(op.durationSec)) && Number(op.durationSec) >= 0;
+          const estDur = okind === 'write' ? 0.45 : (okind === 'search' ? 0.35 : 0.22);
+          const dur = hasDur ? Number(op.durationSec) : estDur;
+          const endMs = startMs + Math.round(dur * 1000);
+          const opName = okind === 'write' ? 'edit_file' : (okind === 'search' ? 'search_files' : 'read_file');
+          const summary = op.range ? `${baseName} (${op.range})` : baseName;
+          addStep({
+            stepId,
+            lane,
+            opName,
+            summary,
+            reqNum: resolveReqForStep(stIdx),
+            durationSec: dur,
+            isEstimated: !hasDur,
+            startMs,
+            endMs,
+            relSec: 0,
+            endRelSec: 0,
+            status: 'completed',
+            exitCode: null,
+            isFailed: false,
+            isRunning: false,
+            fileRef: baseName,
+            tokens: Math.max(0, Math.round(Number(op.tokens || 0)))
+          });
+        }
+      } else {
+        const stIdx = Number.isInteger(f.lastStepIndex) ? f.lastStepIndex : null;
+        if ((f.writeCount || 0) > 0 || (f.readCount || 0) > 0) {
+          const isWrite = (f.writeCount || 0) > 0;
+          const stepId = stIdx != null ? stIdx : -(10000 + (++fileSynthSeq));
+          if (!seenStepLaneFile.has(`${stepId}:file:${baseName.toLowerCase()}`)) {
+            const startMs = stepToReqTimeMs(stIdx, 1);
+            const dur = isWrite ? 0.45 : 0.22;
+            addStep({
+              stepId,
+              lane: 'file',
+              opName: isWrite ? 'edit_file' : 'read_file',
+              summary: baseName,
+              reqNum: resolveReqForStep(stIdx),
+              durationSec: dur,
+              isEstimated: true,
+              startMs,
+              endMs: startMs + Math.round(dur * 1000),
+              relSec: 0,
+              endRelSec: 0,
+              status: 'completed',
+              exitCode: null,
+              isFailed: false,
+              isRunning: false,
+              fileRef: baseName,
+              tokens: 0
+            });
+          }
+        }
+        if ((f.searchCount || 0) > 0) {
+          const stepId = stIdx != null ? stIdx : -(10000 + (++fileSynthSeq));
+          if (!seenStepLaneFile.has(`${stepId}:search:${baseName.toLowerCase()}`)) {
+            const startMs = stepToReqTimeMs(stIdx, 2);
+            const dur = 0.35;
+            addStep({
+              stepId,
+              lane: 'search',
+              opName: 'search_files',
+              summary: baseName,
+              reqNum: resolveReqForStep(stIdx),
+              durationSec: dur,
+              isEstimated: true,
+              startMs,
+              endMs: startMs + Math.round(dur * 1000),
+              relSec: 0,
+              endRelSec: 0,
+              status: 'completed',
+              exitCode: null,
+              isFailed: false,
+              isRunning: false,
+              fileRef: baseName,
+              tokens: 0
+            });
+          }
+        }
+      }
+    }
+
+    const toolDurByReq = new Map();
+    for (const st of steps) {
+      if (st.lane !== 'model' && st.lane !== 'subagent' && st.reqNum != null && Number.isFinite(st.durationSec) && st.durationSec > 0) {
+        toolDurByReq.set(st.reqNum, (toolDurByReq.get(st.reqNum) || 0) + st.durationSec);
+      }
+    }
+    for (const r of asc) {
+      const stepToolDur = toolDurByReq.get(r.n) || 0;
+      const td = stepToolDur > 0 ? stepToolDur : (r.toolDurationSec || 0);
+      r.toolDurationSec = Number(td.toFixed(2));
+      r.totalDurationSec = Number(((r.modelDurationSec || 0) + r.toolDurationSec).toFixed(2));
+      r.toolDurEstimated = stepToolDur > 0 ? toolExecEstimated : false;
+    }
+
+    steps.sort((a, b) => b.stepId - a.stepId || b.startMs - a.startMs);
+
+    let firstActivityMs = Infinity;
+    let lastActivityMs = 0;
+    const recordRange = (sMs, eMs) => {
+      if (Number.isFinite(sMs) && sMs > 0) {
+        if (sMs < firstActivityMs) firstActivityMs = sMs;
+        if (sMs > lastActivityMs) lastActivityMs = sMs;
+      }
+      if (Number.isFinite(eMs) && eMs > 0) {
+        if (eMs < firstActivityMs) firstActivityMs = eMs;
+        if (eMs > lastActivityMs) lastActivityMs = eMs;
+      }
+    };
+    for (const r of asc) {
+      const rStart = r.timestampMs - Math.round((r.totalDurationSec || r.modelDurationSec || 0) * 1000);
+      recordRange(rStart, r.timestampMs);
+    }
+    for (const c of commands) {
+      recordRange(c.timestampMs, c.endMs);
+    }
+    for (const s of steps) {
+      recordRange(s.startMs, s.endMs);
+    }
+    if (!Number.isFinite(firstActivityMs)) firstActivityMs = 0;
+
+    const latestAscReq = asc.length ? asc[asc.length - 1] : null;
+    const isLiveStreaming = Boolean(latestAscReq?.isStreaming || steps.some((s) => s.isRunning));
+    const runningCount = (isLiveStreaming ? 1 : 0) + commands.filter((c) => c.status === 'running' || c.status === 'background').length;
+    const isTimelineLiveAnchored = Boolean(isLiveStreaming || runningCount > 0 || !lastActivityMs);
+    const timelineAnchorMs = isTimelineLiveAnchored ? nowMs : lastActivityMs;
+    const sessionSpanSec = (firstActivityMs > 0 && lastActivityMs >= firstActivityMs)
+      ? Math.max(10, Math.ceil((lastActivityMs - firstActivityMs) / 1000))
+      : 0;
+
+    for (const r of asc) {
+      r.relSec = Number(((r.timestampMs - timelineAnchorMs) / 1000).toFixed(2));
+    }
+    for (const c of commands) {
+      c.relSec = Number(((c.timestampMs - timelineAnchorMs) / 1000).toFixed(2));
+    }
+    for (const s of steps) {
+      s.relSec = Number(((s.startMs - timelineAnchorMs) / 1000).toFixed(2));
+      s.endRelSec = Number((((s.endMs || s.startMs) - timelineAnchorMs) / 1000).toFixed(2));
+    }
+
+    const files = rawFiles.map((f) => {
+      const baseName = String(f?.basename || (f?.path ? String(f.path).split(/[\\/]/).pop() : '')).trim();
+      const ops = Array.isArray(f?.operations) ? f.operations : [];
+      let lastWriteStep = -1;
+      for (const op of ops) {
+        if (op?.kind === 'write' && Number.isInteger(op?.stepIndex)) {
+          lastWriteStep = Math.max(lastWriteStep, op.stepIndex);
+        }
+      }
+      if (lastWriteStep < 0 && f?.writeCount > 0 && Number.isInteger(f?.lastStepIndex)) {
+        lastWriteStep = f.lastStepIndex;
+      }
+      let testStatus = 'read_only';
+      if (lastWriteStep >= 0) {
+        const afterTests = commands.filter((c) => (c.stepIndex ?? -1) > lastWriteStep && /\b(test|vitest|jest|pytest|verify|check)\b/i.test(c.command));
+        if (!afterTests.length) testStatus = 'untested';
+        else if (afterTests.some((c) => c.status === 'failed')) testStatus = 'tested_fail';
+        else if (afterTests.some((c) => c.status === 'completed')) testStatus = 'tested_ok';
+        else testStatus = 'unknown';
+      }
+      return {
+        path: String(f?.path || baseName),
+        basename: baseName,
+        primaryKind: f?.primaryKind || (f?.writeCount > 0 ? 'write' : 'read'),
+        readCount: Number(f?.readCount || 0),
+        writeCount: Number(f?.writeCount || 0),
+        searchCount: Number(f?.searchCount || 0),
+        imageCount: Number(f?.imageCount || 0),
+        totalCount: Number(f?.totalCount || 0),
+        addedLines: Number(f?.addedLines || 0),
+        removedLines: Number(f?.removedLines || 0),
+        lastStepIndex: Number.isInteger(f?.lastStepIndex) ? f.lastStepIndex : null,
+        testStatus,
+        operations: ops
+      };
+    });
+
+    const events = rawEvents.map((ev, idx) => {
+      const stIdx = Number.isInteger(ev?.stepIndex) ? ev.stepIndex : null;
+      const rawType = String(ev?.type || 'other').trim().toLowerCase();
+      const rawSummary = String(ev?.summary || ev?.label || ev?.detail || '').trim();
+      const normType = normalizeFullPanelEventType(rawType, rawSummary);
+      const delta = ev?.tokensSaved > 0 ? -Math.abs(Number(ev.tokensSaved)) : (ev?.deltaTokens != null ? Number(ev.deltaTokens) : 0);
+      const rawSumLow = rawSummary.toLowerCase();
+      const summaryNeedsLocale = !rawSummary
+        || rawSumLow === rawType
+        || /^[a-z0-9]+(?:_[a-z0-9]+)+$/i.test(rawSummary)
+        || /^(?:unknown_drop|model|model_switch|cache_break|compaction|prune|inject|injection|retry|error|trim|switch|other|handoff|mode|context_jump)$/i.test(rawSumLow);
+      return {
+        id: `ev-${idx}-${stIdx ?? 'na'}`,
+        stepIndex: stIdx,
+        reqNum: resolveReqForStep(stIdx),
+        type: normType,
+        rawType,
+        summary: rawSummary || normType,
+        summaryNeedsLocale,
+        fromModel: ev?.fromModel ? String(ev.fromModel).trim() : null,
+        toModel: ev?.toModel ? String(ev.toModel).trim() : null,
+        deltaTokens: Number.isFinite(delta) ? Math.round(delta) : 0,
+        tokensSaved: ev?.tokensSaved > 0
+          ? Math.max(0, Math.round(Number(ev.tokensSaved)))
+          : ((normType === 'compaction' || normType === 'prune') && Number.isFinite(delta) && delta < 0
+            ? Math.abs(Math.round(delta))
+            : 0)
+      };
+    }).sort((a, b) => (b.stepIndex ?? -1) - (a.stepIndex ?? -1));
+
+    const requests = [...asc].reverse();
+    const dbCtx = input.contextFromDb || tl?.contextFromDb || null;
+    const latestCtxUsed = Number(
+      dbCtx?.usedTokens
+      ?? input.contextUsed
+      ?? latest?.actual
+      ?? requests[0]?.contextTokens
+      ?? 0
+    ) || 0;
+    const contextLimit = Number(
+      dbCtx?.maxTokens
+      ?? input.contextBudget
+      ?? latest?.budget
+      ?? latest?.serviceLimit
+      ?? input.hostContextWindowUsage?.limit
+      ?? 0
+    ) || 512000;
+    const contextStructure = mapDbContextToEightCategories(dbCtx)
+      || mapEstimatedBreakdownToEightCategories(input.breakdown || tl?.breakdown, latestCtxUsed, contextLimit, scan?.groups);
+
+    const existingInjKeys = new Set((contextStructure.injectedItems || []).map((x) => `${x.category}:${String(x.name || '').toLowerCase()}`));
+    const existingInjItemIds = new Set();
+    const envInv = input.contextInventory || tl?.contextEnvInventory || null;
+
+    const addInjectedItem = (item) => {
+      if (!item || !item.name) return;
+      const itemId = typeof item.itemId === 'string' && item.itemId.trim() ? item.itemId.trim() : '';
+      if (itemId) {
+        if (existingInjItemIds.has(itemId)) return;
+        existingInjItemIds.add(itemId);
+        contextStructure.injectedItems.push({
+          kind: item.kind,
+          category: item.category,
+          name: item.name,
+          itemId,
+          scope: String(item.scope || '').trim(),
+          server: String(item.server || '').trim(),
+          stepIndex: Number.isInteger(item.stepIndex) ? item.stepIndex : null,
+          tokens: Math.max(0, Math.round(Number(item.tokens || 0))),
+          isEstimated: Boolean(item.isEstimated)
+        });
+        existingInjKeys.add(`${item.category}:${String(item.name).toLowerCase()}`);
+        return;
+      }
+      const key = `${item.category}:${String(item.name).toLowerCase()}`;
+      if (existingInjKeys.has(key)) return;
+      existingInjKeys.add(key);
+      contextStructure.injectedItems.push({
+        kind: item.kind,
+        category: item.category,
+        name: item.name,
+        stepIndex: Number.isInteger(item.stepIndex) ? item.stepIndex : null,
+        tokens: Math.max(0, Math.round(Number(item.tokens || 0))),
+        isEstimated: Boolean(item.isEstimated)
+      });
+    };
+
+    if (envInv && typeof envInv === 'object') {
+      const envEntries = [];
+      for (const mf of (Array.isArray(envInv.memoryFiles) ? envInv.memoryFiles : [])) {
+        if (!mf?.itemId || !mf?.name) continue;
+        envEntries.push({
+          kind: 'rule',
+          category: 'rules',
+          name: String(mf.name).trim(),
+          itemId: String(mf.itemId).trim(),
+          scope: String(mf.scope || '').trim(),
+          server: '',
+          tokens: Math.max(0, Math.round(Number(mf.estimatedTokens || mf.tokens || 0))),
+          isEstimated: true
+        });
+      }
+      for (const sk of (Array.isArray(envInv.skills) ? envInv.skills : [])) {
+        if (!sk?.itemId || !sk?.name) continue;
+        envEntries.push({
+          kind: 'Skill',
+          category: 'skills',
+          name: String(sk.name).trim(),
+          itemId: String(sk.itemId).trim(),
+          scope: String(sk.scope || '').trim(),
+          server: '',
+          tokens: Math.max(0, Math.round(Number(sk.estimatedTokens || sk.tokens || 0))),
+          isEstimated: true
+        });
+      }
+      for (const ins of (Array.isArray(envInv.mcpInstructions) ? envInv.mcpInstructions : [])) {
+        if (!ins?.itemId) continue;
+        const label = String(ins.name || (ins.server ? `${ins.server}/instructions.md` : 'instructions.md')).trim();
+        envEntries.push({
+          kind: 'MCP',
+          category: 'tools',
+          name: label,
+          itemId: String(ins.itemId).trim(),
+          scope: String(ins.server || 'mcp').trim(),
+          server: String(ins.server || '').trim(),
+          tokens: Math.max(0, Math.round(Number(ins.estimatedTokens || ins.tokens || 0))),
+          isEstimated: true
+        });
+      }
+      for (const mt of (Array.isArray(envInv.mcpTools) ? envInv.mcpTools : [])) {
+        if (!mt?.itemId) continue;
+        const label = String(mt.fullName || mt.tool || mt.name || '').trim();
+        if (!label) continue;
+        envEntries.push({
+          kind: 'MCP',
+          category: 'tools',
+          name: label,
+          itemId: String(mt.itemId).trim(),
+          scope: String(mt.server || 'mcp').trim(),
+          server: String(mt.server || '').trim(),
+          tokens: Math.max(0, Math.round(Number(mt.estimatedTokens || mt.tokens || 0))),
+          isEstimated: true
+        });
+      }
+
+      const envByCatName = new Map();
+      for (const ee of envEntries) {
+        const k = `${ee.category}:${ee.name.toLowerCase()}`;
+        if (!envByCatName.has(k)) envByCatName.set(k, []);
+        envByCatName.get(k).push(ee);
+      }
+      for (const cur of contextStructure.injectedItems) {
+        if (cur.itemId) {
+          existingInjItemIds.add(cur.itemId);
+          continue;
+        }
+        const k = `${cur.category}:${String(cur.name || '').toLowerCase()}`;
+        const matches = envByCatName.get(k);
+        if (matches && matches.length === 1 && !existingInjItemIds.has(matches[0].itemId)) {
+          cur.itemId = matches[0].itemId;
+          cur.scope = matches[0].scope;
+          cur.server = matches[0].server;
+          existingInjItemIds.add(matches[0].itemId);
+        }
+      }
+      for (const ee of envEntries) {
+        addInjectedItem(ee);
+      }
+    }
+    for (const ev of events) {
+      if (/inject|skill|rule/.test(ev.type)) {
+        const isSkill = /skill/i.test(ev.type) || /skill/i.test(ev.summary);
+        addInjectedItem({
+          kind: isSkill ? 'Skill' : 'rule',
+          category: isSkill ? 'skills' : 'rules',
+          name: ev.summary,
+          stepIndex: ev.stepIndex,
+          tokens: Math.abs(ev.deltaTokens || 0),
+          isEstimated: true
+        });
+      }
+    }
+    for (const st of steps) {
+      const ref = String(st.fileRef || st.summary || '');
+      if (/SKILL\.md$/i.test(ref)) {
+        addInjectedItem({ kind: 'Skill', category: 'skills', name: st.fileRef || ref, stepIndex: st.stepId, tokens: st.tokens || 0, isEstimated: st.tokens <= 0 });
+      } else if (/(?:AGENTS|CLAUDE|GEMINI)\.md$/i.test(ref)) {
+        addInjectedItem({ kind: 'rule', category: 'rules', name: st.fileRef || ref, stepIndex: st.stepId, tokens: st.tokens || 0, isEstimated: st.tokens <= 0 });
+      }
+    }
+    contextStructure.injectedItems.sort((a, b) => b.tokens - a.tokens || (a.stepIndex ?? 999999) - (b.stepIndex ?? 999999));
+    contextStructure.ballastSummary = computeHarnessBallastRatio({
+      residentTokens: contextStructure.residentTokens,
+      usedTokens: latestCtxUsed,
+      limitTokens: contextLimit,
+      items: contextStructure.items,
+      injectedItems: contextStructure.injectedItems
+    });
+
+    const classifyStepContextCat = (st) => {
+      const txt = `${st.opName || ''} ${st.summary || ''} ${st.fileRef || ''}`.toLowerCase();
+      if (/skill\.md|\bskill\b/.test(txt)) return 'skills';
+      if (/agents\.md|claude\.md|\brule\b/.test(txt)) return 'rules';
+      if (st.lane === 'file' || /read_file|view_file|edit_file|write_file/.test(txt)) return 'files';
+      if (st.lane === 'command' || st.lane === 'background' || st.lane === 'search') return 'toolResults';
+      if (st.lane === 'model' || st.lane === 'subagent') return 'dialogue';
+      return 'toolResults';
+    };
+    const stepsByReq = new Map();
+    for (const st of steps) {
+      if (st.reqNum == null) continue;
+      if (!stepsByReq.has(st.reqNum)) stepsByReq.set(st.reqNum, []);
+      stepsByReq.get(st.reqNum).push(st);
+    }
+    const growthSources = [];
+    const seenGrowth = new Set();
+    for (let i = 0; i < asc.length; i++) {
+      const r = asc[i];
+      let prevSameAgentReq = null;
+      for (let j = i - 1; j >= 0; j--) {
+        if (asc[j].agentName === r.agentName) {
+          prevSameAgentReq = asc[j];
+          break;
+        }
+      }
+      let nextSameAgentReq = null;
+      for (let j = i + 1; j < asc.length; j++) {
+        if (asc[j].agentName === r.agentName) {
+          nextSameAgentReq = asc[j];
+          break;
+        }
+      }
+      const isCacheReread = Boolean(r.isCacheReread);
+      const effectiveFresh = r.netAddedTokens != null ? r.netAddedTokens : r.freshInputTokens;
+      const selfGrowth = (effectiveFresh + r.regularOutputTokens) > 0
+        ? (effectiveFresh + r.regularOutputTokens)
+        : effectiveFresh;
+      let reqDelta = selfGrowth;
+      if (nextSameAgentReq && !(nextSameAgentReq.compactedFrom > 0) && nextSameAgentReq.contextTokens > r.contextTokens) {
+        const sameDiff = nextSameAgentReq.contextTokens - r.contextTokens;
+        const poolCap = Math.max(effectiveFresh + r.outputTokens, sameDiff);
+        reqDelta = Math.min(sameDiff, poolCap);
+      }
+      const relSteps = (stepsByReq.get(r.n) || []).filter((s) => s.lane !== 'model' && s.lane !== 'subagent');
+      if (relSteps.length > 0) {
+        const exactSum = relSteps.reduce((acc, s) => acc + (s.tokens > 0 ? s.tokens : 0), 0);
+        const needEst = relSteps.filter((s) => s.tokens <= 0);
+        const remPool = Math.max(0, reqDelta - exactSum);
+        const weightSum = needEst.reduce((acc, s) => acc + Math.max(12, String(s.summary || '').length), 0) || 1;
+        for (const st of relSteps) {
+          const isEst = st.tokens <= 0;
+          const weight = Math.max(12, String(st.summary || '').length) / weightSum;
+          const added = isEst ? Math.round(remPool * weight) : st.tokens;
+          if (added <= 0) continue;
+          const gk = `${st.stepId}:${st.opName}:${st.summary.slice(0, 32)}`;
+          if (seenGrowth.has(gk)) continue;
+          seenGrowth.add(gk);
+          growthSources.push({
+            stepIndex: st.stepId,
+            reqNum: r.n,
+            opName: st.opName,
+            label: st.fileRef ? `${st.opName} ${st.fileRef}` : st.summary,
+            category: classifyStepContextCat(st),
+            addedTokens: added,
+            isEstimated: isEst
+          });
+        }
+      } else if (effectiveFresh > 0) {
+        const gk = `req:${r.n}:${r.stepIndex}`;
+        if (!seenGrowth.has(gk)) {
+          seenGrowth.add(gk);
+          growthSources.push({
+            stepIndex: r.stepIndex,
+            reqNum: r.n,
+            opName: 'model',
+            label: r.agentRole === 'subagent' ? `${r.modelShort} (${r.agentName})` : r.modelShort,
+            category: 'dialogue',
+            addedTokens: effectiveFresh,
+            isEstimated: isCacheReread
+          });
+        }
+      }
+    }
+    growthSources.sort((a, b) => b.addedTokens - a.addedTokens || (b.stepIndex ?? 0) - (a.stepIndex ?? 0));
+    contextStructure.growthSources = growthSources.slice(0, 80);
+
+    const readSearchLogs = [];
+    const seenReadKeys = new Set();
+    const stepByIdMap = new Map(steps.map((s) => [s.stepId, s]));
+    for (const f of files) {
+      for (const op of (f.operations || [])) {
+        if (!op || typeof op !== 'object') continue;
+        const okind = String(op.kind || '').toLowerCase();
+        if (okind !== 'read' && okind !== 'search') continue;
+        const stIdx = Number.isInteger(op.stepIndex) ? op.stepIndex : f.lastStepIndex;
+        const stObj = stIdx != null ? stepByIdMap.get(stIdx) : null;
+        const rangeTxt = op.range
+          ? String(op.range)
+          : ((op.startLine != null && op.endLine != null) ? `L${op.startLine}–${op.endLine}` : String(op.detail || op.query || '').trim());
+        const key = `${okind}:${stIdx ?? 'na'}:${f.basename}:${rangeTxt}`;
+        if (seenReadKeys.has(key)) continue;
+        seenReadKeys.add(key);
+        readSearchLogs.push({
+          kind: okind === 'search' ? 'search' : 'read',
+          target: f.basename,
+          rangeOrDetail: rangeTxt || '—',
+          stepIndex: stIdx,
+          reqNum: stObj ? stObj.reqNum : resolveReqForStep(stIdx),
+          tokens: Math.max(0, Math.round(Number(op.tokens || stObj?.tokens || 0))),
+          timestampMs: Number(op.timestamp || stObj?.startMs || stepToReqTimeMs(stIdx) || nowMs)
+        });
+      }
+    }
+    for (const st of steps) {
+      const opLow = String(st.opName || '').toLowerCase();
+      const isSearch = st.lane === 'search' || /grep|search|find/.test(opLow);
+      const isRead = !isSearch && st.lane === 'file' && !/edit|write|replace|delete|create/.test(opLow);
+      if (!isSearch && !isRead) continue;
+      const target = isRead ? (st.fileRef || st.summary) : st.summary;
+      const kind = isSearch ? 'search' : 'read';
+      const key = `${kind}:${st.stepId}:${target}`;
+      if (seenReadKeys.has(key)) continue;
+      seenReadKeys.add(key);
+      readSearchLogs.push({
+        kind,
+        target,
+        rangeOrDetail: st.opName || (isSearch ? 'search' : 'read'),
+        stepIndex: st.stepId,
+        reqNum: st.reqNum,
+        tokens: st.tokens || 0,
+        timestampMs: st.startMs
+      });
+    }
+    readSearchLogs.sort((a, b) => (b.stepIndex ?? -1) - (a.stepIndex ?? -1) || b.timestampMs - a.timestampMs);
+
+    const programStats = computeCommandProgramStats(commands);
+
+    const flowSamples = [];
+    for (const r of asc) {
+      const totalDur = Math.max(0.4, r.totalDurationSec || r.modelDurationSec || 1);
+      const ttft = Math.max(0.2, r.ttftSec != null ? Math.min(r.ttftSec, totalDur * 0.85) : Math.min(totalDur * 0.4, 1.0));
+      const endMs = r.timestampMs;
+      const startMs = endMs - Math.round(totalDur * 1000);
+      const ttftEndMs = Math.min(endMs - 60, startMs + Math.round(ttft * 1000));
+      const ttftPeakMs = startMs + Math.round(ttft * 500);
+      const streamPeakMs = Math.min(endMs - 20, ttftEndMs + Math.max(100, Math.round((endMs - ttftEndMs) * 0.45)));
+      const readRate = Math.round((r.freshInputTokens + r.cacheReadTokens) / Math.max(0.2, ttft));
+      const outRate = r.tps != null
+        ? r.tps
+        : (r.outputTokens > 0 ? Number((r.outputTokens / Math.max(0.2, (r.streamingSec || (totalDur - ttft) || 0.5))).toFixed(1)) : 0);
+      const costRate = r.isPriced && Number.isFinite(r.costUSD)
+        ? Number(((r.costUSD / Math.max(0.5, totalDur)) * 60).toFixed(4))
+        : 0;
+      const pushSample = (ts, rd, out, cost, streaming) => {
+        flowSamples.push({
+          relSec: Number(((ts - timelineAnchorMs) / 1000).toFixed(2)),
+          timestampMs: ts,
+          readRateTokSec: Math.max(0, Math.round(rd)),
+          outRateTokSec: Math.max(0, Number(out.toFixed(1))),
+          costRateUsdMin: Math.max(0, Number(cost.toFixed(4))),
+          reqNum: r.n,
+          isStreaming: Boolean(streaming)
+        });
+      };
+      pushSample(startMs, readRate * 0.65, 0, costRate * 0.7, false);
+      pushSample(ttftPeakMs, readRate, 0, costRate, false);
+      pushSample(streamPeakMs, readRate * 0.12, outRate, costRate, Boolean(r.isStreaming));
+      pushSample(endMs, readRate * 0.05, outRate * 0.82, costRate * 0.85, Boolean(r.isStreaming));
+    }
+    flowSamples.sort((a, b) => a.timestampMs - b.timestampMs);
+
+    const reqTotal = asc.length;
+    const mkCoverage = (key, fieldName, covered, precision) => ({
+      key,
+      fieldName,
+      coveredCount: covered,
+      totalCount: reqTotal,
+      coveragePct: reqTotal > 0 ? Number(((covered / reqTotal) * 100).toFixed(1)) : 0,
+      precision: reqTotal === 0 ? 'missing' : (covered > 0 ? precision : 'missing')
+    });
+    const fieldCoverage = [
+      mkCoverage('promptTokens', 'promptTokenCount', rawCoverage.promptTokens, 'exact'),
+      mkCoverage('cacheReadTokens', 'cachedContentTokens', rawCoverage.cacheReadTokens, 'exact'),
+      mkCoverage('outputTokens', 'candidatesTokens', rawCoverage.outputTokens, 'exact'),
+      mkCoverage('thinkingTokens', 'thoughtsTokenCount', rawCoverage.thinkingTokens, 'exact'),
+      mkCoverage('ttftSec', 'firstTokenLatencyMs', rawCoverage.ttftSec, 'exact'),
+      {
+        key: 'contextStructure',
+        fieldName: 'contextCategoryMap',
+        coveredCount: contextStructure.source === 'host_db' ? 1 : (contextStructure.source === 'local_estimate' ? 1 : 0),
+        totalCount: 1,
+        coveragePct: contextStructure.source === 'host_db' ? 100 : (contextStructure.source === 'local_estimate' ? 100 : 0),
+        precision: contextStructure.source === 'host_db' ? 'exact' : (contextStructure.source === 'local_estimate' ? 'estimated' : 'missing')
+      }
+    ];
+
+    const rawTurns = Array.isArray(tl?.turns) ? tl.turns : [];
+    const prompts = [];
+    for (let ti = 0; ti < rawTurns.length; ti++) {
+      const tr = rawTurns[ti];
+      const turnIdx = Number.isInteger(tr?.turnIndex) ? tr.turnIndex : (ti + 1);
+      const range = turnToReqRange.get(turnIdx);
+      const preview = String(tr?.userSummary || tr?.preview || '').trim();
+      if (!preview && !range) continue;
+      prompts.push({
+        id: `P${turnIdx}`,
+        turnIndex: turnIdx,
+        reqStart: range ? range.min : null,
+        reqEnd: range ? range.max : null,
+        firstStep: range ? range.firstStep : (Number.isInteger(tr?.stepIndex) ? tr.stepIndex : null),
+        title: preview || `#${turnIdx}`,
+        freshTokens: range ? range.freshSum : Math.max(0, Number(tr?.inputTokens || 0))
+      });
+    }
+    prompts.reverse();
+
+    const agentNames = Array.from(new Set(['main', ...asc.map((r) => r.agentName)]));
+    const subagentsFromTl = Array.isArray(tl?.agentFleetSummary?.subagents) ? tl.agentFleetSummary.subagents : [];
+    const hasSubagentActivity = agentNames.some((nm) => nm !== 'main') || subagentsFromTl.length > 0;
+    const agents = agentNames.map((nm) => {
+      const subReqs = asc.filter((r) => r.agentName === nm);
+      let aIn = 0;
+      let aCw = 0;
+      let aCa = 0;
+      let aOut = 0;
+      let aCost = 0;
+      let aPriced = 0;
+      let aDur = 0;
+      for (const r of subReqs) {
+        const dec = decomposeRequestInputTokens(r);
+        aIn += dec.pureFresh;
+        aCw += dec.cacheWrite;
+        aCa += dec.cacheRead;
+        aOut += dec.output;
+        if (r.isPriced && Number.isFinite(r.costUSD)) { aCost += r.costUSD; aPriced++; }
+        aDur += r.totalDurationSec;
+      }
+      const aTot = aIn + aCw + aCa + aOut;
+      const aInDenom = aIn + aCw + aCa;
+      return {
+        name: nm,
+        isMain: nm === 'main',
+        reqCount: subReqs.length,
+        freshInputTokens: aIn,
+        cacheWriteTokens: aCw,
+        cacheReadTokens: aCa,
+        outputTokens: aOut,
+        totalTokens: aTot,
+        cacheHitPct: aInDenom > 0 ? Number(((aCa / aInDenom) * 100).toFixed(1)) : null,
+        durationSec: Number(aDur.toFixed(2)),
+        costUSD: aPriced > 0 ? Number(aCost.toFixed(6)) : null,
+        modelShort: subReqs.at(-1)?.modelShort || '—',
+        status: subReqs.some((r) => r.isStreaming) ? 'running' : 'idle'
+      };
+    });
+
+    const rawTasks = Array.isArray(input.taskList) && input.taskList.length
+      ? input.taskList
+      : (Array.isArray(tl?.taskList) && tl.taskList.length
+        ? tl.taskList
+        : (Array.isArray(tl?.agentFleetSummary?.delegatedTasks) && tl.agentFleetSummary.delegatedTasks.length
+          ? tl.agentFleetSummary.delegatedTasks
+          : []));
+    let taskProgress = null;
+    if (rawTasks.length > 0) {
+      let done = 0;
+      let currentLabel = '';
+      const items = rawTasks.map((tk) => {
+        const st = String(tk?.status || '').toLowerCase();
+        const isDone = st === 'completed' || st === 'done' || st === 'shipped';
+        const isCur = st === 'in_progress' || st === 'running';
+        if (isDone) done++;
+        if (isCur && !currentLabel) currentLabel = String(tk?.title || tk?.summary || '').trim();
+        return {
+          title: String(tk?.title || tk?.summary || '').trim(),
+          status: isDone ? 'completed' : (isCur ? 'in_progress' : 'todo')
+        };
+      });
+      taskProgress = { done, total: items.length, currentLabel, items };
+    }
+
+    const attachments = Array.isArray(tl?.attachmentsDetail)
+      ? tl.attachmentsDetail
+      : (Array.isArray(scan?.session?.attachments) ? scan.session.attachments : []);
+    const unreadableAttachments = attachments.filter((a) => a && (a.status === 'unreadable' || a.status === 'unknown' || a.error)).length;
+
+    const idleSec = lastActivityMs > 0
+      ? (isLiveStreaming || runningCount > 0 ? 0 : Math.max(0, Math.floor((nowMs - lastActivityMs) / 1000)))
+      : null;
+
+    const contextUsedSource = (dbCtx?.usedTokens != null || latest?.actual != null || requests[0]?.contextTokens != null)
+      ? 'reported'
+      : (latestCtxUsed > 0 ? 'estimated' : 'unknown');
+    const ledger = {
+      nowMs,
+      firstActivityMs,
+      lastActivityMs,
+      timelineAnchorMs,
+      isTimelineLiveAnchored,
+      sessionSpanSec,
+      route: String(input.route || tl?.cascadeId || '').trim(),
+      sessionTitle: String(input.sessionTitle || tl?.sessionTitle || scan?.session?.title || '').trim(),
+      requests,
+      asc,
+      steps,
+      commands,
+      files,
+      events,
+      prompts,
+      agents,
+      hasSubagentActivity,
+      contextUsed: latestCtxUsed,
+      contextLimit,
+      contextUsedSource,
+      compactThreshold: Math.round(contextLimit * 0.97),
+      contextStructure,
+      readSearchLogs,
+      programStats,
+      flowSamples,
+      fieldCoverage,
+      taskProgress,
+      attachments,
+      unreadableAttachments,
+      timingSummary,
+      toolExecEstimated,
+      isLiveStreaming,
+      idleSec,
+      runningCount,
+      cacheRewriteAlert: computeMidSessionCacheRewriteAlert({ asc, contextUsed: latestCtxUsed })
+    };
+    ledger.totals = computeFullSessionScopedStats(ledger, null, null);
+    return ledger;
+  }
+
+  function computeWeeklyQuotaPacing(opts = {}) {
+    const parseFiniteNum = (v) => {
+      if (v === null || v === undefined || typeof v === 'boolean') return null;
+      if (typeof v === 'string' && !v.trim()) return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const parseEpochMs = (v) => {
+      if (v === null || v === undefined || typeof v === 'boolean') return null;
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v) || v <= 0) return null;
+        return v < 1e11 ? Math.round(v * 1000) : Math.round(v);
+      }
+      if (typeof v === 'string') {
+        const s = v.trim();
+        if (!s) return null;
+        const num = Number(s);
+        if (Number.isFinite(num) && num > 0) return num < 1e11 ? Math.round(num * 1000) : Math.round(num);
+        const p = Date.parse(s);
+        return Number.isFinite(p) && p > 0 ? p : null;
+      }
+      return null;
+    };
+    const remNum = parseFiniteNum(opts?.remainingPct);
+    const resetNum = parseEpochMs(opts?.resetAtMs) ?? parseEpochMs(opts?.resetTimeIso ?? opts?.resetTime ?? opts?.reset_time);
+    const nowNum = parseEpochMs(opts?.nowMs) ?? Date.now();
+    const rawCycle = parseFiniteNum(opts?.cycleHours);
+    const cycleHours = (rawCycle !== null && rawCycle > 0) ? rawCycle : 168;
+    if (remNum === null || resetNum === null) {
+      return { active: false, warnEarlyExhaust: false };
+    }
+    const remainingPct = Math.max(0, Math.min(100, remNum));
+    const remHours = (resetNum - nowNum) / 3600000;
+    const elapsedHours = cycleHours - remHours;
+    const usedPct = 100 - remainingPct;
+    if (
+      !(remHours > 0 && remHours < cycleHours)
+      || elapsedHours < 6
+      || usedPct < 15
+      || remainingPct <= 0
+    ) {
+      return { active: false, warnEarlyExhaust: false };
+    }
+    const idealUsedPct = (elapsedHours / cycleHours) * 100;
+    if (!(idealUsedPct > 0)) {
+      return { active: false, warnEarlyExhaust: false };
+    }
+    const paceMultiplier = Number((usedPct / idealUsedPct).toFixed(2));
+    const burnPctPerHour = usedPct / elapsedHours;
+    const hoursToExhaust = burnPctPerHour > 0 ? (remainingPct / burnPctPerHour) : Infinity;
+    const shortfallHours = remHours - hoursToExhaust;
+    const warnEarlyExhaust = Boolean(paceMultiplier >= 1.25 && shortfallHours >= 3);
+    return {
+      active: true,
+      warnEarlyExhaust,
+      paceMultiplier,
+      paceLabel: paceMultiplier.toFixed(1),
+      usedPct: Number(usedPct.toFixed(2)),
+      idealUsedPct: Number(idealUsedPct.toFixed(2)),
+      remHours: Number(remHours.toFixed(2)),
+      elapsedHours: Number(elapsedHours.toFixed(2)),
+      burnPctPerHour: Number(burnPctPerHour.toFixed(4)),
+      hoursToExhaust: Number(hoursToExhaust.toFixed(2)),
+      shortfallHours: Number(Math.max(0, shortfallHours).toFixed(2)),
+      shortfallHoursRounded: shortfallHours > 0 ? Math.max(1, Math.round(shortfallHours)) : 0
+    };
+  }
+
+  function computePromptCacheWarmth(opts = {}) {
+    const parseFiniteNum = (v) => {
+      if (v === null || v === undefined || typeof v === 'boolean') return null;
+      if (typeof v === 'string' && !v.trim()) return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const parseEpochMs = (v) => {
+      const n = parseFiniteNum(v);
+      if (n === null || n <= 0) return null;
+      return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+    };
+    const isStreaming = Boolean(opts?.isStreaming);
+    const contextTokens = parseFiniteNum(opts?.contextTokens) ?? 0;
+    const rawRead = parseFiniteNum(opts?.cacheReadTokens) ?? 0;
+    const rawWrite = parseFiniteNum(opts?.cacheWriteTokens) ?? 0;
+    const cacheReadTokens = Math.max(0, rawRead);
+    const cacheWriteTokens = Math.max(0, rawWrite);
+    const lastCompletedAtMs = parseEpochMs(opts?.lastCompletedAtMs) ?? 0;
+    const nowMs = parseEpochMs(opts?.nowMs) ?? Date.now();
+    const rawTtl = parseFiniteNum(opts?.ttlMs);
+    const ttlMs = (rawTtl !== null && rawTtl > 0) ? rawTtl : 300000;
+    if (
+      isStreaming
+      || !(contextTokens >= 30000)
+      || !((cacheReadTokens + cacheWriteTokens) > 0)
+      || !(lastCompletedAtMs > 0)
+    ) {
+      return {
+        active: false,
+        state: 'inactive',
+        remainingSec: 0,
+        elapsedMs: 0,
+        ttlMs,
+        mmss: '0:00',
+        warnRewarmPenalty: false,
+        contextTokens: Number.isFinite(contextTokens) ? Math.round(contextTokens) : 0
+      };
+    }
+    const elapsedMs = Math.max(0, nowMs - lastCompletedAtMs);
+    const remainingSec = Math.max(0, Math.ceil((ttlMs - elapsedMs) / 1000));
+    const state = remainingSec > 60
+      ? 'warm'
+      : (remainingSec > 0 ? 'expiring' : 'cold');
+    const mins = Math.floor(remainingSec / 60);
+    const secs = remainingSec % 60;
+    return {
+      active: true,
+      state,
+      remainingSec,
+      elapsedMs,
+      ttlMs,
+      mmss: `${mins}:${String(secs).padStart(2, '0')}`,
+      warnRewarmPenalty: state === 'cold' && contextTokens >= 60000,
+      contextTokens: Math.round(contextTokens)
+    };
+  }
+
+  const SESSION_HANDOFF_TEMPLATES = Object.freeze({
+    'zh-CN': {
+      header: '# 新会话交接摘要',
+      session: '会话',
+      untitled: '未命名会话',
+      context: '上下文水位',
+      progress: '{turns} 轮 / {reqs} 次请求',
+      goalSection: '## 最近目标',
+      filesSection: '## 核心读写文件',
+      tasksSection: '## 任务进度与下一步待办',
+      donePrefix: '已完成 ({n})',
+      inProgressTag: '进行中',
+      pendingTag: '待办',
+      moreSuffix: '+{n} 项',
+      errorSection: '## 最近未解报错',
+      footer: '请基于以上交接现场直接推进下一步待办，无需重复已完成工作.'
+    },
+    'zh-TW': {
+      header: '# 新工作階段交接摘要',
+      session: '工作階段',
+      untitled: '未命名工作階段',
+      context: '上下文水位',
+      progress: '{turns} 輪 / {reqs} 次請求',
+      goalSection: '## 最近目標',
+      filesSection: '## 核心讀寫檔案',
+      tasksSection: '## 任務進度與下一步待辦',
+      donePrefix: '已完成 ({n})',
+      inProgressTag: '進行中',
+      pendingTag: '待辦',
+      moreSuffix: '+{n} 項',
+      errorSection: '## 最近未解報錯',
+      footer: '請基於以上交接現場直接推進下一步待辦，無需重複已完成工作.'
+    },
+    en: {
+      header: '# Session Handoff Brief',
+      session: 'Session',
+      untitled: 'Untitled Session',
+      context: 'Context',
+      progress: '{turns} turns / {reqs} requests',
+      goalSection: '## Latest Goal',
+      filesSection: '## Top Active Files',
+      tasksSection: '## Task Checklist & Next Steps',
+      donePrefix: 'Completed ({n})',
+      inProgressTag: 'IN PROGRESS',
+      pendingTag: 'NEXT',
+      moreSuffix: '+{n} more',
+      errorSection: '## Latest Unresolved Error',
+      footer: 'Continue directly with the pending tasks from this handoff state without repeating completed work.'
+    },
+    ja: {
+      header: '# 新規セッション引き継ぎ要約',
+      session: 'セッション',
+      untitled: '無題のセッション',
+      context: 'コンテキスト使用量',
+      progress: '{turns} ターン / {reqs} リクエスト',
+      goalSection: '## 直近の目標',
+      filesSection: '## 主要アクティブファイル',
+      tasksSection: '## タスク進捗と次のステップ',
+      donePrefix: '完了 ({n})',
+      inProgressTag: '進行中',
+      pendingTag: '未着手',
+      moreSuffix: '他 +{n} 件',
+      errorSection: '## 直近の未解決エラー',
+      footer: '完了済み作業は繰り返さず、上記の引き継ぎ状態から次の未完了タスクを直接進めてください。'
+    },
+    ko: {
+      header: '# 새 세션 인계 요약',
+      session: '세션',
+      untitled: '제목 없는 세션',
+      context: '컨텍스트 수위',
+      progress: '{turns}턴 / {reqs}회 요청',
+      goalSection: '## 최근 목표',
+      filesSection: '## 핵심 활성 파일',
+      tasksSection: '## 작업 현황 및 다음 할 일',
+      donePrefix: '완료 ({n})',
+      inProgressTag: '진행 중',
+      pendingTag: '대기',
+      moreSuffix: '+{n}개 더',
+      errorSection: '## 최근 미해결 오류',
+      footer: '완료된 작업을 반복하지 말고 위 인계 상태를 바탕으로 다음 할 일을 바로 진행해 주세요.'
+    },
+    es: {
+      header: '# Resumen de traspaso de sesión',
+      session: 'Sesión',
+      untitled: 'Sesión sin título',
+      context: 'Contexto',
+      progress: '{turns} turnos / {reqs} solicitudes',
+      goalSection: '## Último objetivo',
+      filesSection: '## Archivos clave activos',
+      tasksSection: '## Lista de tareas y siguientes pasos',
+      donePrefix: 'Completadas ({n})',
+      inProgressTag: 'EN CURSO',
+      pendingTag: 'SIGUIENTE',
+      moreSuffix: '+{n} más',
+      errorSection: '## Último error sin resolver',
+      footer: 'Continúa directamente con las tareas pendientes desde este estado sin repetir el trabajo completado.'
+    },
+    fr: {
+      header: '# Synthèse de passation de session',
+      session: 'Session',
+      untitled: 'Session sans titre',
+      context: 'Contexte',
+      progress: '{turns} tours / {reqs} requêtes',
+      goalSection: '## Dernier objectif',
+      filesSection: '## Fichiers clés actifs',
+      tasksSection: '## Tâches et prochaines étapes',
+      donePrefix: 'Terminées ({n})',
+      inProgressTag: 'EN COURS',
+      pendingTag: 'À SUIVRE',
+      moreSuffix: '+{n} de plus',
+      errorSection: '## Dernière erreur non résolue',
+      footer: 'Poursuivez directement les tâches restantes à partir de cet état sans répéter le travail terminé.'
+    },
+    de: {
+      header: '# Sitzungs-Übergabezusammenfassung',
+      session: 'Sitzung',
+      untitled: 'Unbenannte Sitzung',
+      context: 'Kontext',
+      progress: '{turns} Runden / {reqs} Anfragen',
+      goalSection: '## Letztes Ziel',
+      filesSection: '## Wichtigste aktive Dateien',
+      tasksSection: '## Aufgabenstatus & nächste Schritte',
+      donePrefix: 'Erledigt ({n})',
+      inProgressTag: 'IN ARBEIT',
+      pendingTag: 'OFFEN',
+      moreSuffix: '+{n} weitere',
+      errorSection: '## Letzter ungelöster Fehler',
+      footer: 'Fahren Sie direkt mit den offenen Aufgaben auf Basis dieser Übergabe fort, ohne erledigte Arbeit zu wiederholen.'
+    },
+    'pt-BR': {
+      header: '# Resumo de transferência de sessão',
+      session: 'Sessão',
+      untitled: 'Sessão sem título',
+      context: 'Contexto',
+      progress: '{turns} turnos / {reqs} requisições',
+      goalSection: '## Último objetivo',
+      filesSection: '## Principais arquivos ativos',
+      tasksSection: '## Tarefas e próximos passos',
+      donePrefix: 'Concluídas ({n})',
+      inProgressTag: 'EM ANDAMENTO',
+      pendingTag: 'PRÓXIMO',
+      moreSuffix: '+{n} mais',
+      errorSection: '## Último erro não resolvido',
+      footer: 'Continue diretamente com as tarefas pendentes a partir deste estado sem repetir o trabalho concluído.'
+    },
+    it: {
+      header: '# Riepilogo passaggio di sessione',
+      session: 'Sessione',
+      untitled: 'Sessione senza titolo',
+      context: 'Contesto',
+      progress: '{turns} turni / {reqs} richieste',
+      goalSection: '## Ultimo obiettivo',
+      filesSection: '## File principali attivi',
+      tasksSection: '## Stato attività e prossimi passi',
+      donePrefix: 'Completate ({n})',
+      inProgressTag: 'IN CORSO',
+      pendingTag: 'PROSSIMO',
+      moreSuffix: '+{n} altri',
+      errorSection: '## Ultimo errore irrisolto',
+      footer: 'Prosegui direttamente con le attività in sospeso da questo stato senza ripetere il lavoro completato.'
+    },
+    ru: {
+      header: '# Сводка передачи сессии',
+      session: 'Сессия',
+      untitled: 'Сессия без названия',
+      context: 'Контекст',
+      progress: '{turns} ходов / {reqs} запросов',
+      goalSection: '## Последняя цель',
+      filesSection: '## Ключевые файлы',
+      tasksSection: '## Задачи и следующие шаги',
+      donePrefix: 'Выполнено ({n})',
+      inProgressTag: 'В РАБОТЕ',
+      pendingTag: 'ДАЛЕЕ',
+      moreSuffix: 'ещё +{n}',
+      errorSection: '## Последняя нерешённая ошибка',
+      footer: 'Продолжайте выполнение оставшихся задач с этого состояния без повторения завершённой работы.'
+    },
+    uk: {
+      header: '# Зведення передачі сесії',
+      session: 'Сесія',
+      untitled: 'Сесія без назви',
+      context: 'Контекст',
+      progress: '{turns} кроків / {reqs} запитів',
+      goalSection: '## Остання ціль',
+      filesSection: '## Ключові файли',
+      tasksSection: '## Завдання та наступні кроки',
+      donePrefix: 'Виконано ({n})',
+      inProgressTag: 'У РОБОТІ',
+      pendingTag: 'ДАЛІ',
+      moreSuffix: 'ще +{n}',
+      errorSection: '## Остання невирішена помилка',
+      footer: 'Продовжуйте виконання наступних завдань із цього стану без повторення вже виконаної роботи.'
+    },
+    ar: {
+      header: '# ملخص تسليم الجلسة الجديدة',
+      session: 'الجلسة',
+      untitled: 'جلسة بدون عنوان',
+      context: 'السياق',
+      progress: '{turns} جولات / {reqs} طلبات',
+      goalSection: '## الهدف الأخير',
+      filesSection: '## الملفات النشطة الرئيسية',
+      tasksSection: '## قائمة المهام والخطوات التالية',
+      donePrefix: 'مكتمل ({n})',
+      inProgressTag: 'قيد التنفيذ',
+      pendingTag: 'التالي',
+      moreSuffix: '+{n} أخرى',
+      errorSection: '## آخر خطأ غير محلول',
+      footer: 'تابع مباشرة تنفيذ المهام المتبقية بناءً على حالة التسليم هذه دون تكرار العمل المكتمل.'
+    },
+    hi: {
+      header: '# नया सत्र हैंडऑफ़ सारांश',
+      session: 'सत्र',
+      untitled: 'शीर्षकहीन सत्र',
+      context: 'संदर्भ उपयोग',
+      progress: '{turns} टर्न / {reqs} अनुरोध',
+      goalSection: '## नवीनतम लक्ष्य',
+      filesSection: '## प्रमुख सक्रिय फ़ाइलें',
+      tasksSection: '## कार्य सूची और अगले कदम',
+      donePrefix: 'पूर्ण ({n})',
+      inProgressTag: 'प्रगति पर',
+      pendingTag: 'अगला',
+      moreSuffix: '+{n} और',
+      errorSection: '## नवीनतम अनसुलझी त्रुटि',
+      footer: 'पूर्ण किए गए कार्य को दोहराए बिना इस हैंडऑफ़ स्थिति से सीधे शेष कार्यों को आगे बढ़ाएं।'
+    },
+    id: {
+      header: '# Ringkasan Serah Terima Sesi',
+      session: 'Sesi',
+      untitled: 'Sesi Tanpa Judul',
+      context: 'Konteks',
+      progress: '{turns} giliran / {reqs} permintaan',
+      goalSection: '## Tujuan Terakhir',
+      filesSection: '## File Aktif Utama',
+      tasksSection: '## Daftar Tugas & Langkah Berikutnya',
+      donePrefix: 'Selesai ({n})',
+      inProgressTag: 'BERJALAN',
+      pendingTag: 'BERIKUTNYA',
+      moreSuffix: '+{n} lainnya',
+      errorSection: '## Error Belum Terselesaikan Terakhir',
+      footer: 'Lanjutkan langsung tugas berikutnya dari status serah terima ini tanpa mengulangi pekerjaan yang selesai.'
+    },
+    vi: {
+      header: '# Tóm tắt bàn giao phiên mới',
+      session: 'Phiên',
+      untitled: 'Phiên chưa đặt tên',
+      context: 'Ngữ cảnh',
+      progress: '{turns} lượt / {reqs} yêu cầu',
+      goalSection: '## Mục tiêu gần nhất',
+      filesSection: '## Tệp hoạt động chính',
+      tasksSection: '## Danh sách tác vụ & bước tiếp theo',
+      donePrefix: 'Đã xong ({n})',
+      inProgressTag: 'ĐANG LÀM',
+      pendingTag: 'TIẾP THEO',
+      moreSuffix: '+{n} mục nữa',
+      errorSection: '## Lỗi chưa xử lý gần nhất',
+      footer: 'Tiếp tục trực tiếp các công việc còn lại từ trạng thái bàn giao này mà không lặp lại phần đã hoàn tất.'
+    },
+    th: {
+      header: '# สรุปการส่งต่อเซสชันใหม่',
+      session: 'เซสชัน',
+      untitled: 'เซสชันไม่มีชื่อ',
+      context: 'บริบท',
+      progress: '{turns} รอบ / {reqs} คำขอ',
+      goalSection: '## เป้าหมายล่าสุด',
+      filesSection: '## ไฟล์หลักที่ใช้งาน',
+      tasksSection: '## รายการงานและขั้นตอนถัดไป',
+      donePrefix: 'เสร็จแล้ว ({n})',
+      inProgressTag: 'กำลังทำ',
+      pendingTag: 'ถัดไป',
+      moreSuffix: 'อีก +{n}',
+      errorSection: '## ข้อผิดพลาดล่าสุดที่ยังไม่แก้ไข',
+      footer: 'ดำเนินการงานที่ค้างอยู่ต่อจากสถานะส่งต่อนี้ได้ทันทีโดยไม่ต้องทำซ้ำงานที่เสร็จแล้ว'
+    },
+    tr: {
+      header: '# Yeni Oturum Devir Özeti',
+      session: 'Oturum',
+      untitled: 'Başlıksız Oturum',
+      context: 'Bağlam',
+      progress: '{turns} tur / {reqs} istek',
+      goalSection: '## Son Hedef',
+      filesSection: '## Öne Çıkan Aktif Dosyalar',
+      tasksSection: '## Görev Listesi ve Sonraki Adımlar',
+      donePrefix: 'Tamamlanan ({n})',
+      inProgressTag: 'DEVAM EDİYOR',
+      pendingTag: 'SIRADAKİ',
+      moreSuffix: '+{n} daha',
+      errorSection: '## Son Çözülmemiş Hata',
+      footer: 'Tamamlanan işleri tekrarlamadan bu devir durumundan doğrudan kalan görevlerle devam edin.'
+    },
+    nl: {
+      header: '# Sessie-overdrachtssamenvatting',
+      session: 'Sessie',
+      untitled: 'Naamloze sessie',
+      context: 'Context',
+      progress: '{turns} beurten / {reqs} verzoeken',
+      goalSection: '## Laatste doel',
+      filesSection: '## Belangrijkste actieve bestanden',
+      tasksSection: '## Takenlijst & volgende stappen',
+      donePrefix: 'Voltooid ({n})',
+      inProgressTag: 'BEZIG',
+      pendingTag: 'VOLGENDE',
+      moreSuffix: '+{n} meer',
+      errorSection: '## Laatste onopgeloste fout',
+      footer: 'Ga direct verder met de openstaande taken vanuit deze overdracht zonder afgerond werk te herhalen.'
+    },
+    pl: {
+      header: '# Podsumowanie przekazania sesji',
+      session: 'Sesja',
+      untitled: 'Sesja bez tytułu',
+      context: 'Kontekst',
+      progress: '{turns} tur / {reqs} żądań',
+      goalSection: '## Ostatni cel',
+      filesSection: '## Kluczowe aktywne pliki',
+      tasksSection: '## Lista zadań i kolejne kroki',
+      donePrefix: 'Ukończone ({n})',
+      inProgressTag: 'W TOKU',
+      pendingTag: 'NASTĘPNE',
+      moreSuffix: '+{n} więcej',
+      errorSection: '## Ostatni nierozwiązany błąd',
+      footer: 'Kontynuuj bezpośrednio pozostałe zadania na podstawie tego stanu bez powtarzania ukończonej pracy.'
+    },
+    'nb-NO': {
+      header: '# Overleveringsnotat for ny økt',
+      session: 'Økt',
+      untitled: 'Økt uten tittel',
+      context: 'Kontekst',
+      progress: '{turns} runder / {reqs} forespørsler',
+      goalSection: '## Siste mål',
+      filesSection: '## Viktigste aktive filer',
+      tasksSection: '## Oppgaveliste og neste steg',
+      donePrefix: 'Fullført ({n})',
+      inProgressTag: 'PÅGÅR',
+      pendingTag: 'NESTE',
+      moreSuffix: '+{n} til',
+      errorSection: '## Siste uløste feil',
+      footer: 'Fortsett direkte med gjenstående oppgaver basert på denne overleveringen uten å gjenta fullført arbeid.'
+    },
+    'es-419': {
+      header: '# Resumen de transferencia de sesión',
+      session: 'Sesión',
+      untitled: 'Sesión sin título',
+      context: 'Contexto',
+      progress: '{turns} turnos / {reqs} solicitudes',
+      goalSection: '## Último objetivo',
+      filesSection: '## Archivos principales activos',
+      tasksSection: '## Lista de tareas y próximos pasos',
+      donePrefix: 'Completadas ({n})',
+      inProgressTag: 'EN CURSO',
+      pendingTag: 'SIGUIENTE',
+      moreSuffix: '+{n} más',
+      errorSection: '## Último error sin resolver',
+      footer: 'Continúa directamente con las tareas pendientes desde este estado de transferencia sin repetir el trabajo completado.'
+    },
+    bn: {
+      header: '# নতুন সেশন হ্যান্ডঅফ সারাংশ',
+      session: 'সেশন',
+      untitled: 'শিরোনামহীন সেশন',
+      context: 'কনটেক্সট',
+      progress: '{turns} ধাপ / {reqs} অনুরোধ',
+      goalSection: '## সর্বশেষ লক্ষ্য',
+      filesSection: '## প্রধান সক্রিয় ফাইলসমূহ',
+      tasksSection: '## কাজের তালিকা ও পরবর্তী ধাপ',
+      donePrefix: 'সম্পন্ন ({n})',
+      inProgressTag: 'চলমান',
+      pendingTag: 'পরবর্তী',
+      moreSuffix: 'আরও +{n}',
+      errorSection: '## সর্বশেষ অমীমাংসিত ত্রুটি',
+      footer: 'সম্পন্ন কাজ পুনরাবৃত্তি না করে এই হ্যান্ডঅফ অবস্থা থেকে সরাসরি বাকি কাজগুলো এগিয়ে নিন।'
+    },
+    cs: {
+      header: '# Souhrn předání relace',
+      session: 'Relace',
+      untitled: 'Nepojmenovaná relace',
+      context: 'Kontext',
+      progress: '{turns} kol / {reqs} požadavků',
+      goalSection: '## Poslední cíl',
+      filesSection: '## Hlavní aktivní soubory',
+      tasksSection: '## Seznam úkolů a další kroky',
+      donePrefix: 'Hotovo ({n})',
+      inProgressTag: 'PROBÍHÁ',
+      pendingTag: 'DALŠÍ',
+      moreSuffix: '+{n} dalších',
+      errorSection: '## Poslední nevyřešená chyba',
+      footer: 'Pokračujte přímo zbývajícími úkoly z tohoto stavu předání bez opakování dokončené práce.'
+    },
+    fi: {
+      header: '# Istunnon siirtoyhteenveto',
+      session: 'Istunto',
+      untitled: 'Nimetön istunto',
+      context: 'Konteksti',
+      progress: '{turns} vuoroa / {reqs} pyyntöä',
+      goalSection: '## Viimeisin tavoite',
+      filesSection: '## Tärkeimmät aktiiviset tiedostot',
+      tasksSection: '## Tehtävälista ja seuraavat vaiheet',
+      donePrefix: 'Valmis ({n})',
+      inProgressTag: 'MENEILLÄÄN',
+      pendingTag: 'SEURAAVA',
+      moreSuffix: '+{n} muuta',
+      errorSection: '## Viimeisin ratkaisematon virhe',
+      footer: 'Jatka suoraan avoimista tehtävistä tämän siirtotilan pohjalta toistamatta jo tehtyä työtä.'
+    },
+    fil: {
+      header: '# Buod ng Handoff ng Session',
+      session: 'Session',
+      untitled: 'Walang Pamagat na Session',
+      context: 'Konteksto',
+      progress: '{turns} turn / {reqs} kahilingan',
+      goalSection: '## Pinakahuling Layunin',
+      filesSection: '## Pangunahing Aktibong File',
+      tasksSection: '## Listahan ng Gawain at Susunod na Hakbang',
+      donePrefix: 'Tapos na ({n})',
+      inProgressTag: 'ISINASAGAWA',
+      pendingTag: 'SUSUNOD',
+      moreSuffix: '+{n} pa',
+      errorSection: '## Pinakahuling Hindi Nalutas na Error',
+      footer: 'Magpatuloy nang direkta sa mga nakabinbing gawain mula sa handoff na ito nang hindi inuulit ang tapos nang trabaho.'
+    },
+    kk: {
+      header: '# Жаңа сессияны тапсыру түйіндемесі',
+      session: 'Сессия',
+      untitled: 'Атаусыз сессия',
+      context: 'Мәнмәтін',
+      progress: '{turns} қадам / {reqs} сұрау',
+      goalSection: '## Соңғы мақсат',
+      filesSection: '## Негізгі белсенді файлдар',
+      tasksSection: '## Тапсырмалар тізімі және келесі қадамдар',
+      donePrefix: 'Аяқталды ({n})',
+      inProgressTag: 'ОРЫНДАЛУДА',
+      pendingTag: 'КЕЛЕСІ',
+      moreSuffix: 'тағы +{n}',
+      errorSection: '## Соңғы шешілмеген қате',
+      footer: 'Аяқталған жұмысты қайталамай, осы тапсыру күйінен тікелей қалған тапсырмаларды жалғастырыңыз.'
+    },
+    ms: {
+      header: '# Ringkasan Serahan Sesi',
+      session: 'Sesi',
+      untitled: 'Sesi Tanpa Tajuk',
+      context: 'Konteks',
+      progress: '{turns} pusingan / {reqs} permintaan',
+      goalSection: '## Matlamat Terkini',
+      filesSection: '## Fail Aktif Utama',
+      tasksSection: '## Senarai Tugas & Langkah Seterusnya',
+      donePrefix: 'Selesai ({n})',
+      inProgressTag: 'SEDANG BERJALAN',
+      pendingTag: 'SETERUSNYA',
+      moreSuffix: '+{n} lagi',
+      errorSection: '## Ralat Belum Selesai Terkini',
+      footer: 'Teruskan terus dengan tugasan tertangguh daripada keadaan serahan ini tanpa mengulangi kerja yang telah selesai.'
+    },
+    ro: {
+      header: '# Rezumat predare sesiune',
+      session: 'Sesiune',
+      untitled: 'Sesiune fără titlu',
+      context: 'Context',
+      progress: '{turns} runde / {reqs} cereri',
+      goalSection: '## Ultimul obiectiv',
+      filesSection: '## Fișiere active principale',
+      tasksSection: '## Lista de sarcini și pașii următori',
+      donePrefix: 'Finalizate ({n})',
+      inProgressTag: 'ÎN CURS',
+      pendingTag: 'URMĂTORUL',
+      moreSuffix: '+{n} în plus',
+      errorSection: '## Ultima eroare nerezolvată',
+      footer: 'Continuați direct cu sarcinile rămase pornind de la această stare fără a repeta munca finalizată.'
+    },
+    si: {
+      header: '# නව සැසි භාරදීමේ සාරාංශය',
+      session: 'සැසිය',
+      untitled: 'මාතෘකාවක් නොමැති සැසිය',
+      context: 'සන්දර්භය',
+      progress: 'වාර {turns} / ඉල්ලීම් {reqs}',
+      goalSection: '## නවතම ඉලක්කය',
+      filesSection: '## ප්‍රධාන සක්‍රීය ගොනු',
+      tasksSection: '## කාර්ය ලැයිස්තුව සහ ඊළඟ පියවර',
+      donePrefix: 'සම්පූර්ණයි ({n})',
+      inProgressTag: 'ක්‍රියාත්මකයි',
+      pendingTag: 'ඊළඟ',
+      moreSuffix: 'තවත් +{n}',
+      errorSection: '## නවතම නොවිසඳුණු දෝෂය',
+      footer: 'අවසන් කළ කාර්යයන් නැවත නොකර මෙම භාරදීමේ තත්ත්වයේ සිට ඉතිරි කාර්යයන් කෙලින්ම ඉදිරියට ගෙන යන්න.'
+    },
+    sv: {
+      header: '# Överlämningssammanfattning för session',
+      session: 'Session',
+      untitled: 'Namnlös session',
+      context: 'Kontext',
+      progress: '{turns} rundor / {reqs} anrop',
+      goalSection: '## Senaste mål',
+      filesSection: '## Viktigaste aktiva filer',
+      tasksSection: '## Uppgiftslista och nästa steg',
+      donePrefix: 'Klart ({n})',
+      inProgressTag: 'PÅGÅR',
+      pendingTag: 'NÄSTA',
+      moreSuffix: '+{n} till',
+      errorSection: '## Senaste olösta fel',
+      footer: 'Fortsätt direkt med återstående uppgifter från detta överlämningsläge utan att upprepa slutfört arbete.'
+    },
+    uz: {
+      header: '# Yangi sessiyani topshirish xulosasi',
+      session: 'Sessiya',
+      untitled: 'Nomsiz sessiya',
+      context: 'Kontekst',
+      progress: '{turns} qadam / {reqs} so\u2018rov',
+      goalSection: '## Oxirgi maqsad',
+      filesSection: '## Asosiy faol fayllar',
+      tasksSection: '## Vazifalar ro\u2018yxati va keyingi qadamlar',
+      donePrefix: 'Bajarildi ({n})',
+      inProgressTag: 'JARAYONDA',
+      pendingTag: 'KEYINGI',
+      moreSuffix: 'yana +{n}',
+      errorSection: '## Oxirgi hal qilinmagan xato',
+      footer: 'Bajarilgan ishlarni takrorlamasdan ushbu topshirish holatidan bevosita qolgan vazifalarni davom ettiring.'
+    }
+  });
+
+  const HANDOFF_LATAM_ES_REGIONS = new Set([
+    '419', 'ar', 'bo', 'cl', 'co', 'cr', 'cu', 'do', 'ec', 'gt',
+    'hn', 'mx', 'ni', 'pa', 'pe', 'pr', 'py', 'sv', 'uy', 've', 'us'
+  ]);
+
+  function normalizeHandoffLanguage(rawLang) {
+    const raw = String(rawLang || '').trim();
+    if (!raw) return 'zh-CN';
+    if (SESSION_HANDOFF_TEMPLATES[raw]) return raw;
+    const low = raw.toLowerCase().replace(/_/g, '-');
+    const exactKey = Object.keys(SESSION_HANDOFF_TEMPLATES).find((k) => k.toLowerCase() === low);
+    if (exactKey) return exactKey;
+    if (low === 'nb' || low === 'no' || low.startsWith('nb-') || low.startsWith('no-')) return 'nb-NO';
+    if (low === 'zh-tw' || low === 'zh-hk' || low === 'zh-mo' || low.includes('hant')) return 'zh-TW';
+    if (low === 'zh' || low.startsWith('zh-')) return 'zh-CN';
+    if (low === 'pt' || low.startsWith('pt-')) return 'pt-BR';
+    if (low.startsWith('es-')) {
+      const region = low.slice(3).split('-')[0];
+      return HANDOFF_LATAM_ES_REGIONS.has(region) ? 'es-419' : 'es';
+    }
+    if (low === 'tl' || low.startsWith('tl-') || low === 'fil' || low.startsWith('fil-')) return 'fil';
+    if (low === 'cz' || low === 'cs' || low.startsWith('cs-')) return 'cs';
+    if (low === 'in' || low.startsWith('in-')) return 'id';
+    const base = low.split('-')[0];
+    if (SESSION_HANDOFF_TEMPLATES[base]) return base;
+    return 'en';
+  }
+
+  function sanitizeHandoffText(rawText, maxLen = 200) {
+    if (rawText === null || rawText === undefined) return '';
+    let s = String(rawText);
+    const urMatch = s.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+    if (urMatch && urMatch[1]) {
+      s = urMatch[1];
+    }
+    s = s
+      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, ' ')
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, ' ')
+      .replace(/\b(?:Bearer\s+)?(?:ya29\.[A-Za-z0-9._-]+|sk-[A-Za-z0-9._-]{16,}|ghp_[A-Za-z0-9]{20,}|1\/\/[A-Za-z0-9._-]{20,})\b/g, '[REDACTED]')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!s) return '';
+    if (maxLen > 4 && s.length > maxLen) {
+      return s.slice(0, maxLen - 3).trimEnd() + '...';
+    }
+    return s;
+  }
+
+  function formatHandoffFilePath(rawPath, maxLen = 72) {
+    let p = String(rawPath || '').trim();
+    if (!p) return '';
+    p = p
+      .replace(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+[\\/]/i, '~/')
+      .replace(/^\/Users\/[^/]+\//, '~/')
+      .replace(/^\/home\/[^/]+\//, '~/')
+      .replace(/\\/g, '/');
+    if (p.length <= maxLen) return p;
+    const parts = p.split('/').filter(Boolean);
+    if (parts.length >= 3) {
+      const tail = `.../${parts.slice(-3).join('/')}`;
+      if (tail.length <= maxLen) return tail;
+    }
+    if (parts.length >= 2) {
+      const tail2 = `.../${parts.slice(-2).join('/')}`;
+      if (tail2.length <= maxLen) return tail2;
+    }
+    return '...' + p.slice(-(Math.max(12, maxLen - 3)));
+  }
+
+  function formatHandoffCompactTokens(val) {
+    const n = Math.max(0, Math.round(Number(val) || 0));
+    if (n >= 1000000) return `${(n / 1000000).toFixed(2).replace(/\.?0+$/, '')}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+    return String(n);
+  }
+
+  function buildSessionHandoffPrompt(inputLedger, options = {}) {
+    let ld = inputLedger && typeof inputLedger === 'object' ? inputLedger : {};
+    if (
+      !Array.isArray(ld.requests)
+      && !Array.isArray(ld.files)
+      && !Array.isArray(ld.fileActivities)
+      && (Array.isArray(ld.calls) || (ld.timeline && typeof ld.timeline === 'object'))
+    ) {
+      try { ld = buildFullSessionLedger(ld); } catch { }
+    }
+
+    const lang = normalizeHandoffLanguage(options?.lang);
+    const tpl = SESSION_HANDOFF_TEMPLATES[lang] || SESSION_HANDOFF_TEMPLATES.en;
+    const rawMaxChars = Number(options?.maxChars);
+    const maxChars = Number.isFinite(rawMaxChars) && rawMaxChars >= 160
+      ? Math.min(1800, Math.floor(rawMaxChars))
+      : 1800;
+
+    const requests = Array.isArray(ld.requests) ? ld.requests : [];
+    const prompts = Array.isArray(ld.prompts) ? ld.prompts : [];
+    const rawFiles = Array.isArray(ld.files)
+      ? ld.files
+      : (Array.isArray(ld.fileActivities) ? ld.fileActivities : []);
+    const commands = Array.isArray(ld.commands)
+      ? ld.commands
+      : (Array.isArray(ld.commandExecutions) ? ld.commandExecutions : []);
+
+    let latestGoalRaw = '';
+    if (prompts.length > 0) {
+      const sortedPrompts = [...prompts].sort((a, b) => (Number(b?.turnIndex) || 0) - (Number(a?.turnIndex) || 0));
+      for (const p of sortedPrompts) {
+        const cand = sanitizeHandoffText(p?.title || p?.userSummary || p?.preview || '', 400);
+        if (cand && !/^#\d+$/.test(cand)) {
+          latestGoalRaw = cand;
+          break;
+        }
+      }
+    }
+    if (!latestGoalRaw && typeof ld.lastUserPrompt === 'string') {
+      latestGoalRaw = sanitizeHandoffText(ld.lastUserPrompt, 400);
+    }
+
+    const rawTitle = sanitizeHandoffText(ld.sessionTitle || ld.title || '', 84)
+      || sanitizeHandoffText(latestGoalRaw, 64)
+      || sanitizeHandoffText(ld.route || '', 64)
+      || tpl.untitled;
+    const ctxUsed = Math.max(0, Math.round(Number(ld.contextUsed ?? requests[0]?.contextTokens ?? 0) || 0));
+    const ctxLimit = Math.max(0, Math.round(Number(ld.contextLimit ?? ld.contextBudget ?? 0) || 0));
+    const ctxPct = ctxLimit > 0 ? `${((ctxUsed / ctxLimit) * 100).toFixed(1)}%` : null;
+    const reqCount = requests.length || Math.max(0, Math.round(Number(ld.totals?.reqCount || 0)));
+    let turnCount = prompts.length;
+    if (!turnCount && requests.length > 0) {
+      const turnSet = new Set();
+      for (const r of requests) {
+        if (Number.isInteger(r?.turnIndex) && r.turnIndex > 0) turnSet.add(r.turnIndex);
+      }
+      turnCount = turnSet.size || (reqCount > 0 ? 1 : 0);
+    }
+    const latestModel = sanitizeHandoffText(requests[0]?.modelShort || requests[0]?.model || '', 36);
+
+    const normalizedFiles = [];
+    const seenPaths = new Set();
+    for (const f of rawFiles) {
+      if (!f || typeof f !== 'object') continue;
+      const rawPath = String(f.path || f.basename || '').trim();
+      if (!rawPath) continue;
+      const dedupeKey = rawPath.replace(/\\/g, '/').toLowerCase();
+      if (seenPaths.has(dedupeKey)) continue;
+      seenPaths.add(dedupeKey);
+      const readCount = Math.max(0, Math.round(Number(f.readCount || 0)));
+      const writeCount = Math.max(0, Math.round(Number(f.writeCount || 0)));
+      const addedLines = Math.max(0, Math.round(Number(f.addedLines || 0)));
+      const removedLines = Math.max(0, Math.round(Number(f.removedLines || 0)));
+      const isModified = writeCount > 0 || f.primaryKind === 'write' || addedLines > 0 || removedLines > 0;
+      const score = (writeCount * 3) + readCount + (isModified && writeCount === 0 ? 3 : 0);
+      normalizedFiles.push({
+        shortPath: formatHandoffFilePath(rawPath, 72),
+        readCount,
+        writeCount,
+        addedLines,
+        removedLines,
+        isModified,
+        score,
+        lastStepIndex: Number.isInteger(f.lastStepIndex) ? f.lastStepIndex : -1
+      });
+    }
+    normalizedFiles.sort((a, b) => (
+      (b.score - a.score)
+      || (b.writeCount - a.writeCount)
+      || ((b.addedLines + b.removedLines) - (a.addedLines + a.removedLines))
+      || (b.lastStepIndex - a.lastStepIndex)
+      || a.shortPath.localeCompare(b.shortPath)
+    ));
+
+    const rawTaskItems = Array.isArray(ld.taskProgress?.items) && ld.taskProgress.items.length
+      ? ld.taskProgress.items
+      : (Array.isArray(ld.taskList) ? ld.taskList : []);
+    const doneTasks = [];
+    const inProgressTasks = [];
+    const pendingTasks = [];
+    for (const tk of rawTaskItems) {
+      if (!tk || typeof tk !== 'object') continue;
+      const title = sanitizeHandoffText(tk.title || tk.summary || '', 96);
+      if (!title) continue;
+      const st = String(tk.status || '').toLowerCase();
+      if (st === 'skipped') continue;
+      if (st === 'completed' || st === 'done' || st === 'shipped') {
+        doneTasks.push(title);
+      } else if (st === 'in_progress' || st === 'running') {
+        inProgressTasks.push(title);
+      } else {
+        pendingTasks.push(title);
+      }
+    }
+
+    let unresolvedCmd = null;
+    if (commands.length > 0) {
+      const orderedCmds = [...commands].sort((a, b) => (
+        ((b?.stepIndex ?? -1) - (a?.stepIndex ?? -1))
+        || ((Number(b?.timestampMs || b?.timestamp || 0)) - (Number(a?.timestampMs || a?.timestamp || 0)))
+      ));
+      const succeededLaterCmds = new Set();
+      for (const c of orderedCmds) {
+        const st = normalizeFullPanelCommandStatus(c);
+        const cmdKey = String(c?.command || '').trim();
+        if (!cmdKey) continue;
+        if (st === 'completed') {
+          succeededLaterCmds.add(cmdKey);
+        } else if (st === 'failed' && !succeededLaterCmds.has(cmdKey)) {
+          unresolvedCmd = c;
+          break;
+        }
+      }
+    }
+
+    let unresolvedReq = null;
+    if (requests.length > 0) {
+      const orderedReqs = [...requests].sort((a, b) => (Number(b?.n) || 0) - (Number(a?.n) || 0));
+      const agentSucceededLater = new Set();
+      for (const r of orderedReqs) {
+        const ag = `${r?.agentRole || 'main'}:${r?.agentName || 'main'}`;
+        const failed = Boolean(r?.isFailed || String(r?.status || '').toLowerCase() === 'failed');
+        if (!failed && String(r?.status || '').toLowerCase() === 'completed') {
+          agentSucceededLater.add(ag);
+        } else if (failed && !agentSucceededLater.has(ag)) {
+          unresolvedReq = r;
+          break;
+        }
+      }
+    }
+
+    const fmtVars = (template, vars) => String(template || '').replace(/\{(\w+)\}/g, (_, k) => (
+      vars[k] !== undefined && vars[k] !== null ? String(vars[k]) : ''
+    ));
+
+    const budgetTiers = [
+      { fileCap: 8, goalCap: 220, cmdCap: 96, outCap: 130, inProgCap: 5, pendCap: 6, doneCap: 4, taskTitleCap: 84 },
+      { fileCap: 6, goalCap: 150, cmdCap: 72, outCap: 84, inProgCap: 4, pendCap: 4, doneCap: 3, taskTitleCap: 64 },
+      { fileCap: 4, goalCap: 100, cmdCap: 56, outCap: 56, inProgCap: 2, pendCap: 3, doneCap: 2, taskTitleCap: 48 },
+      { fileCap: 2, goalCap: 72, cmdCap: 44, outCap: 0, inProgCap: 1, pendCap: 2, doneCap: 1, taskTitleCap: 36 }
+    ];
+
+    const assembleWithTier = (tier) => {
+      const lines = [];
+      lines.push(tpl.header);
+      lines.push(`- ${tpl.session}: ${sanitizeHandoffText(rawTitle, 76)}`);
+      const ctxPart = ctxLimit > 0
+        ? `${formatHandoffCompactTokens(ctxUsed)} / ${formatHandoffCompactTokens(ctxLimit)} (${ctxPct})`
+        : formatHandoffCompactTokens(ctxUsed);
+      const progPart = fmtVars(tpl.progress, { turns: turnCount, reqs: reqCount });
+      lines.push(`- ${tpl.context}: ${ctxPart} · ${progPart}${latestModel ? ` · ${latestModel}` : ''}`);
+
+      if (latestGoalRaw && tier.goalCap > 0) {
+        lines.push('');
+        lines.push(tpl.goalSection);
+        lines.push(`- ${sanitizeHandoffText(latestGoalRaw, tier.goalCap)}`);
+      }
+
+      if (normalizedFiles.length > 0 && tier.fileCap > 0) {
+        lines.push('');
+        lines.push(tpl.filesSection);
+        const topFiles = normalizedFiles.slice(0, tier.fileCap);
+        for (const f of topFiles) {
+          const statusLabel = f.isModified
+            ? `modified (+${f.addedLines}/-${f.removedLines})`
+            : 'read-only';
+          lines.push(`- \`${f.shortPath}\` — ${statusLabel}`);
+        }
+      }
+
+      if (doneTasks.length > 0 || inProgressTasks.length > 0 || pendingTasks.length > 0) {
+        lines.push('');
+        lines.push(tpl.tasksSection);
+        if (doneTasks.length > 0 && tier.doneCap > 0) {
+          const shownDone = doneTasks.slice(0, tier.doneCap).map((s) => sanitizeHandoffText(s, 36));
+          const extraDone = doneTasks.length - shownDone.length;
+          const doneTail = extraDone > 0 ? ` (${fmtVars(tpl.moreSuffix, { n: extraDone })})` : '';
+          lines.push(`- [x] ${fmtVars(tpl.donePrefix, { n: doneTasks.length })}: ${shownDone.join(' · ')}${doneTail}`);
+        }
+        const shownInProg = inProgressTasks.slice(0, tier.inProgCap);
+        for (const tTitle of shownInProg) {
+          lines.push(`- [>] [${tpl.inProgressTag}] ${sanitizeHandoffText(tTitle, tier.taskTitleCap)}`);
+        }
+        const extraInProg = inProgressTasks.length - shownInProg.length;
+        if (extraInProg > 0) {
+          lines.push(`- [>] ... (${fmtVars(tpl.moreSuffix, { n: extraInProg })})`);
+        }
+        const shownPend = pendingTasks.slice(0, tier.pendCap);
+        for (const tTitle of shownPend) {
+          lines.push(`- [ ] [${tpl.pendingTag}] ${sanitizeHandoffText(tTitle, tier.taskTitleCap)}`);
+        }
+        const extraPend = pendingTasks.length - shownPend.length;
+        if (extraPend > 0) {
+          lines.push(`- [ ] ... (${fmtVars(tpl.moreSuffix, { n: extraPend })})`);
+        }
+      }
+
+      if (unresolvedCmd || unresolvedReq) {
+        lines.push('');
+        lines.push(tpl.errorSection);
+        if (unresolvedCmd) {
+          const cmdStr = sanitizeHandoffText(unresolvedCmd.command || unresolvedCmd.program || 'cmd', tier.cmdCap).replace(/`/g, "'");
+          const codeLabel = (unresolvedCmd.exitCode !== null && unresolvedCmd.exitCode !== undefined)
+            ? `exit ${unresolvedCmd.exitCode}`
+            : 'failed';
+          const outPrev = tier.outCap > 0
+            ? sanitizeHandoffText(unresolvedCmd.outputPreview || unresolvedCmd.error || '', tier.outCap)
+            : '';
+          lines.push(`- cmd (${codeLabel}): \`${cmdStr}\`${outPrev ? ` — ${outPrev}` : ''}`);
+        }
+        if (unresolvedReq) {
+          const rModel = sanitizeHandoffText(unresolvedReq.modelShort || unresolvedReq.model || 'model', 32);
+          const rErr = sanitizeHandoffText(unresolvedReq.error || unresolvedReq.errorMessage || 'request failed', 90);
+          lines.push(`- req #${unresolvedReq.n || '?'} (${rModel}): ${rErr}`);
+        }
+      }
+
+      lines.push('');
+      lines.push(tpl.footer);
+      return lines.join('\n');
+    };
+
+    let assembled = '';
+    for (const tier of budgetTiers) {
+      assembled = assembleWithTier(tier);
+      if (assembled.length <= maxChars) return assembled;
+    }
+    if (assembled.length > maxChars) {
+      return assembled.slice(0, Math.max(0, maxChars - 4)).trimEnd() + '\n...';
+    }
+    return assembled;
+  }
+
   const api = {
+    FULL_PANEL_CARD_IDS,
+    computeWeeklyQuotaPacing,
+    computePromptCacheWarmth,
+    buildSessionHandoffPrompt,
+    computeMidSessionCacheRewriteAlert,
+    computeHarnessBallastRatio,
+    FULL_PANEL_CONTEXT_CATEGORIES,
+    normalizeFullPanelCommandStatus,
+    normalizeFullPanelEventType,
+    computeCommandProgramStats,
+    buildFullSessionLedger,
+    computeFullSessionScopedStats,
+    detectRequestBillingSource,
+    ledgerBillingSource,
+    QUOTA_AUTOSTART_POOLS,
+    QUOTA_AUTOSTART_TAG,
+    QUOTA_AUTOSTART_TITLE,
+    isQuotaAutoStartProbeConversation,
+    isQuotaAutoStartProbeCall,
+    isQuotaAutoStartTrusted, isQuotaAutoStartWindowUnstarted, isQuotaAutoStartWindowActive,
+    selectQuotaAutoStartWindow, isQuotaAutoStartDisplayTarget,
+    summarizeQuotaAutoStartStatus,
+    MIN_SETTLED_STREAM_SEC,
+    MAX_REASONABLE_TPS,
+    SPEED_ANOMALY_HOVER_HINT,
+    getSpeedAnomalyHoverHint,
+    computeUnifiedDisplaySpeed,
+    getSpeedAnomalyLogs,
+    resetSpeedAnomalyLogsForTest,
+    VALID_AUTO_QUOTA_INTERVAL_MINUTES,
+    DEFAULT_AUTO_QUOTA_ENABLED,
+    DEFAULT_AUTO_QUOTA_INTERVAL_MIN,
+    MIN_AUTO_QUOTA_BG_INTERVAL_MIN,
+    DEFAULT_PER_TURN_QUOTA_STATS_ENABLED,
+    DEFAULT_DIRECT_BACKUP_QUOTA_QUERY_ENABLED,
+    PER_TURN_QUOTA_MIN_INTERVAL_MS,
+    PER_TURN_BASELINE_MAX_AGE_MS,
+    PER_TURN_AUTO_QUOTA_SOURCES,
+    CACHE_ONLY_AUTO_QUOTA_SOURCES,
+    normalizePredictionGeneration,
+    normalizeAutoQuotaSettings,
+    resolveAutoQuotaMinIntervalMs,
+    isPerTurnAutoQuotaSource,
+    isCacheOnlyAutoQuotaSource,
+    createAutoQuotaGate,
+    formatQuotaDataAgeText,
+    formatQuotaWindowDisplayTag,
+    resolveRequestTableSpeed,
+    compareRequestRowsByE2eSpeed,
+    resolveSessionSpeedByMode,
+    reconcileCompactionTerminalState,
+    compactionReleasePercent,
+    summarizeSessionCompactions,
+    resolveTurnFooterModelAttribution,
+    alignTurnFootersWithTurns,
+    summarizeCliReportedUsage,
+    buildUsageOverviewReconciliation,
+    extractOrchestratorTelemetry,
     summarize,
     classifyRequestError,
     resolveModelQuota,
     getModelPoolKey,
     getSharedQuotaGroupKey,
+    hasDedicatedHeliumQuotaGroup,
+    resolveEffectiveSharedQuotaGroupKey,
     normalizeModelLookupName,
     parseQuotaFraction,
     formatQuotaPercentText,
     formatQuotaResetMeta,
     classifyModelQuotaAvailability,
     isDecorativeBadgeTagTitle,
+    normalizeDecorativeBadgeTagTitle,
     selectPrimaryQuotaBucket,
     resolveQuotaWindowBucketPair,
     buildModelQuotaSnapshot,
@@ -12183,6 +19490,7 @@
     QUOTA_CAL_TTL_MS,
     computeBucketTokenEstimate,
     applyQuotaTokenEstimates,
+    estimateQuotaCapacityFromLedgerSamples,
     formatResetTimeZh,
     measure,
     add,
@@ -12202,7 +19510,13 @@
     mergeTimeIntervals,
     formatCompactDurationSec,
     summarizeTurnTiming,
+    calculateCacheHitStats,
+    summarizeCacheHitRecords,
     GEMINI_PRICING_TABLE,
+    MODEL_PLACEHOLDER_BIDIRECTIONAL_MAP,
+    STATIC_MODEL_MAX_CONTEXT_TOKENS,
+    resolvePlaceholderBidirectionalId,
+    resolveModelMaxContextTokens,
     setDynamicPricingCatalog,
     setCustomPricingCatalog,
     getDynamicPricingCatalog,
@@ -12215,6 +19529,9 @@
     SUBSCRIPTION_TIER_SPECS,
     SUBSCRIPTION_TIER_REGION_PRICES,
     SUBSCRIPTION_REGIONS_PRESET,
+    classifyEnterpriseOrTeamPlan,
+    normalizeEnterprisePool,
+    normalizeEnterpriseQuotaSnapshot,
     resolvePlanSpecKey,
     getPlanTierSpec,
     getRegionPlanReferencePrice,
@@ -12226,11 +19543,15 @@
     resolveStableModelId,
     resolveRequestedModelDisplay,
     UNATTRIBUTED_MODEL_KEY,
+    RAW_MODEL_BUCKET_PREFIX,
+    extractRawUnknownModelId,
     lookupModelDisplayLabel,
     resolveModelUsageBucket,
     getModelChartColor,
     summarizeModelUsageWindow,
     normalizeCallInputCacheTokens,
+    computeMainTrackFill,
+    computeCacheStructure,
     computeCacheReadStats,
     summarizeCacheReadStats,
     summarizeDailyMapCacheStats,
@@ -12251,6 +19572,8 @@
     calculateExperienceScore,
     evaluateGenerationExperience,
     EFFORT_WHITELIST,
+    MENU_EFFORT_ORDER,
+    sortEffortsCanonical,
     formatEffortLabel,
     detectModelVendor,
     groupModelProduct,
@@ -12258,6 +19581,9 @@
     isValidSpeedSample,
     resolveRequestRowSpeed,
     summarizeSessionSpeed,
+    normalizeSpeedDisplayMode,
+    resolveSpeedDisplayMetrics,
+    pickCallDisplayTps,
     computeMedian,
     summarizeSpeedByModel,
     parseSpeedDateRange,
@@ -12266,12 +19592,15 @@
     summarizeSessionRequestCosts,
     summarizeSessionHybridCost,
     summarizeApiCost,
+    summarizeSessionApiValue,
     calculateReferenceModelCost,
     resolveEffectivePlanStatus,
     parseUserPlanStatus,
     extractCallId,
     parseGeneratorCall,
+    readFailureOutcome,
     extractModelString,
+    formatLocalDateStr,
     normalizeTokenHistoryPayload,
     getLvlForRange,
     computeMixedScaleResponse,
@@ -12288,8 +19617,11 @@
     computeCumulativeStripSummary,
     getDailyModelCost,
     calculateIntervalCost,
+    calculateUnifiedIntervalCost,
     clearDailyCostCache,
+    getDailyCostCacheSizeForTest,
     parseSemver,
+    getNextReleaseVersion,
     compareVersions,
     filterReleases,
     findReleaseAsset,

@@ -8,7 +8,7 @@ Google Antigravity 桌面客戶端的外掛整合包，內建「對話上下文�
 | --- | --- |
 | 當前版本 | **v2.0.0** |
 | 已驗證客戶端 | Antigravity **2.35.1**、**2.35.2**（v1.9.0 Windows 實測；v2.0.0 尚未於實機重測；macOS / Linux 提供同邏輯指令碼） |
-| 內建元件 | [antigravity-context-viewer](https://github.com/elviscjn-cjn/antigravity-context-viewer) v0.9.3（預設安裝，面板繁體中文）· [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) v2.16.12（選用，預設不安裝） |
+| 內建元件 | [antigravity-context-viewer](https://github.com/elvisc06/antigravity-context-viewer) v1.1.85（預設安裝，面板繁體中文）· [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) v2.20.23（選用，預設不安裝） |
 | 執行環境 | 內建 Windows 免安裝 Python 執行環境；看板與 Powertools 使用 Antigravity 內建的 Node，不必另裝 |
 | 許可證 | [MIT](LICENSE)；看板見 [`context-viewer/LICENSE`](context-viewer/LICENSE)、Powertools 見 [`powertools/LICENSE`](powertools/LICENSE)（皆為 MIT） |
 
@@ -55,7 +55,7 @@ macOS / Linux 解壓後執行 `./install-macos.sh`（安裝）、`./launch-macos
 
 ## 對話上下文檢視器與 Token 用量看板
 
-外掛包內建 [elviscjn-cjn/antigravity-context-viewer](https://github.com/elviscjn-cjn/antigravity-context-viewer) v0.9.3（MIT）的看板，面板預設為繁體中文。安裝後 Antigravity 右上角頂欄會出現一排指標，點一下即可展開面板：
+外掛包內建 [elvisc06/antigravity-context-viewer](https://github.com/elvisc06/antigravity-context-viewer) v1.1.85（MIT）的看板，面板預設為繁體中文。安裝後 Antigravity 右上角頂欄會出現一排指標，點一下即可展開面板：
 
 | 功能 | 說明 |
 | --- | --- |
@@ -69,7 +69,7 @@ macOS / Linux 解壓後執行 `./install-macos.sh`（安裝）、`./launch-macos
 - **安裝 / 移除**：雙擊 **`安裝上下文看板.bat`** 安裝；不想要看板就雙擊 **`移除上下文看板.bat`**（會還原官方原版 `app.asar` 並關閉自動修復，不影響已安裝的 Powertools）。你的選擇會被記住，之後「修復並啟動.bat」與開機自動修復都照這個選擇處理。
 - **不必另外安裝 Node.js**：看板需要 Node.js 22.4 以上；電腦裡有就用系統的 Node，沒有就用 Antigravity 本身內建的 Node 執行。
 - **面板語言與內建漢化**：首次安裝會把看板面板設為繁體中文；之後你在面板裡改選的語言會被保留。上游 `context-viewer` 內建的「客戶端漢化」**預設關閉**，請保持關閉以免覆蓋官方介面翻譯。
-- **與上游的差異**：看板以按鈕標籤定位部分介面，上游只認英文與簡體，本外掛保留繁體標籤相容修補（傳送、麥克風、自訂、開啟 IDE 等）以相容官方繁中介面；未附上游未簽章的 `cli-window-helper.exe`，從看板啟動 CLI 時會改用一般命令提示字元視窗。詳見 [`context-viewer/UPSTREAM.md`](context-viewer/UPSTREAM.md)。
+- **與上游的差異**：看板以按鈕標籤定位部分介面，上游主要比對英文與簡體，本外掛保留繁體標籤相容修補（傳送、麥克風、自訂、開啟／安裝 IDE 等）以相容官方繁中介面；未附上游未簽章的 `cli-window-helper.exe`，從看板啟動 CLI 時會改用一般命令提示字元視窗。詳見 [`context-viewer/UPSTREAM.md`](context-viewer/UPSTREAM.md)。
 - **連線對象**：看板讀取本機對話紀錄計算用量。依程式碼中的網址，它會連線到 Google 官方 API（`cloudcode-pa.googleapis.com`，使用 Antigravity 現有的登入狀態查詢模型額度）、`models.dev` 與 GitHub（取得模型價格表、檢查看板更新）；本機 API 只監聽 `127.0.0.1`。
 - **進階選項預設關閉**：免 TUN 本地代理、系統提示詞檔位、上下文長度解鎖、多帳號自動切換等功能來自上游，預設全部關閉。「上下文長度解鎖」會修改 Antigravity 的 language server，「提示詞檔位」會改寫系統提示詞，開啟前請先看上游說明，風險自負。
 
@@ -77,7 +77,7 @@ macOS / Linux 解壓後執行 `./install-macos.sh`（安裝）、`./launch-macos
 
 ## 選用：Agy Powertools
 
-外掛包另附 [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) v2.16.12（MIT）的正式發布包，**預設不安裝**。它是 Antigravity 的原生外掛，提供緊湊排版與階段回報、會話分支與原位編輯訊息、全文搜尋歷史對話、輸入框旁的上下文 / 速度統計、左側邊欄「Powertools」用量與請求看板、檔案右鍵選單等功能（完整說明見[上游 README](https://github.com/WhiteBr1ck/agy-powertools/blob/main/docs/README_ZH_TW.md)）。
+外掛包另附 [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) v2.20.23（MIT）的正式發布包，**預設不安裝**。它是 Antigravity 的原生外掛，提供緊湊排版與階段回報、會話分支與原位編輯訊息、全文搜尋歷史對話、輸入框旁的上下文 / 速度統計、左側邊欄「Powertools」用量與請求看板、檔案右鍵選單等功能（完整說明見[上游 README](https://github.com/WhiteBr1ck/agy-powertools/blob/main/docs/README_ZH_TW.md)）。
 
 - **安裝**：雙擊 **`安裝 Powertools.bat`**。會安裝到 `~/.gemini/config/plugins/agy-powertools/`，第一次安裝時把它的介面語言設為繁體中文，然後重新啟動 Antigravity，左側邊欄出現「Powertools」。
 - **移除**：雙擊 **`移除 Powertools.bat`**。會先把它的設定另存到 `%USERPROFILE%\.antigravity-zh\powertools-settings.json`（Antigravity 會在外掛移除後清掉外掛資料），重新安裝時自動還原；捷徑也會還原。
@@ -194,7 +194,7 @@ runtime\python.exe install.py --status
 ```json
 {
   "app_version": "2.35.2",
-  "viewer_version": "0.9.3",
+  "viewer_version": "1.1.85",
   "injected_sha256": "…",
   "injected_at": "2026-12-26 12:00:00",
   "toolkit_version": "2.0.0"
@@ -339,8 +339,8 @@ antigravity-zh-tw-plugin/
 ├── asar.py                     # 純 Python asar 解包與打包
 ├── VERSION                     # 版本號
 ├── 使用說明.txt
-├── context-viewer/             # 上下文看板（上游 v0.9.3 執行檔案 + 繁體相容修補，勿手動修改）
-├── powertools/                 # 選用外掛 Agy Powertools（上游 v2.16.12 發布包原樣，勿手動修改）
+├── context-viewer/             # 上下文看板（上游 v1.1.85 執行檔案 + 繁體相容修補，勿手動修改）
+├── powertools/                 # 選用外掛 Agy Powertools（上游 v2.20.23 發布包原樣，勿手動修改）
 ├── tools/
 │   ├── vendor_context_viewer.py  # 從上游看板更新 context-viewer/ 並套用繁體相容修補
 │   ├── viewer_panel_lang.js      # 安裝時把看板面板語言設為繁體中文（不覆蓋使用者選擇）
@@ -354,7 +354,7 @@ antigravity-zh-tw-plugin/
 ### 跟進上游看板更新
 
 ```bat
-git clone https://github.com/elviscjn-cjn/antigravity-context-viewer.git ..\antigravity-context-viewer
+git clone https://github.com/elvisc06/antigravity-context-viewer.git ..\antigravity-context-viewer
 python tools\vendor_context_viewer.py ..\antigravity-context-viewer
 ```
 
@@ -372,7 +372,7 @@ python tools\vendor_powertools.py agy-powertools-vX.Y.Z.zip
 ## 免責宣告
 
 本專案與 Google 及 Antigravity 官方團隊無關，不包含 Antigravity 任何二進位內容。
-內建的上下文看板來自 [elviscjn-cjn/antigravity-context-viewer](https://github.com/elviscjn-cjn/antigravity-context-viewer)（MIT，作者 ELVISCHEN 與貢獻者，授權與第三方聲明見 `context-viewer/LICENSE`、`context-viewer/THIRD_PARTY_NOTICES.md`）。
+內建的上下文看板來自 [elvisc06/antigravity-context-viewer](https://github.com/elvisc06/antigravity-context-viewer)（MIT，作者 ELVISCHEN 與貢獻者，授權與第三方聲明見 `context-viewer/LICENSE`、`context-viewer/THIRD_PARTY_NOTICES.md`）。
 選用的 Agy Powertools 來自 [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools)（MIT，授權見 `powertools/LICENSE`、`powertools/lib/vendor/NOTICE.txt`）。
 修改 `app.asar` 可能違反官方服務條款，請自行評估使用風險。
 

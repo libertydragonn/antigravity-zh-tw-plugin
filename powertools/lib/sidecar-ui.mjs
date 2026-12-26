@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -37,6 +38,7 @@ function readJsonBody(req, maxBytes = 4096) {
 }
 
 import { getLocalePack, SUPPORTED_LANGUAGES } from './locales/index.mjs';
+import { createOfficePreviewRequestHandler } from './sidecar-office-ui.mjs';
 
 export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
   const initialLang = SUPPORTED_LANGUAGES.includes(language) ? language : 'zh-CN';
@@ -50,7 +52,9 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
     activeTitle: toZhTw('Powertools 运行正常'),
     activeDesc: toZhTw('原生输入框圆环、紧凑排版、原位消息编辑与左侧栏 Powertools 面板均已启用。'),
     disabledTitle: toZhTw('Powertools 当前已暂停'),
-    disabledDesc: toZhTw('可在左侧栏 Powertools 设置页中重新开启总开关。'),
+    disabledDesc: '重新啟用後即可恢復 Powertools 功能。',
+    reenable: '重新啟用 Powertools',
+    reenableFailed: '無法重新啟用 Powertools，請重試。',
     sshTitle: toZhTw('当前处于 SSH 远端模式'),
     sshDesc: toZhTw('远端主机上没有本地 Antigravity 桌面调试接口，远端服务无法直接接管本地客户端界面。请在本地桌面端安装 Powertools，开启本地客户端后即可自动增强远程 SSH 窗口并实时同步远端会话统计。'),
     relaunch: toZhTw('立即重启启用'),
@@ -245,6 +249,7 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
     </label>
     <div class="cmd-box" id="compat-box" hidden></div>
     <div class="actions" id="primary-actions" hidden>
+      <button type="button" id="reenable-btn" hidden></button>
       <button type="button" id="relaunch-btn" hidden></button>
       <button type="button" id="copy-cmd-btn" class="secondary" hidden></button>
       <button type="button" id="copy-diag-btn" class="secondary" hidden></button>
@@ -276,6 +281,7 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
       const compatBox = document.getElementById('compat-box');
       const primaryActions = document.getElementById('primary-actions');
       const btn = document.getElementById('relaunch-btn');
+      const reenableBtn = document.getElementById('reenable-btn');
       const copyBtn = document.getElementById('copy-cmd-btn');
       const copyDiagBtn = document.getElementById('copy-diag-btn');
       const cmdBox = document.getElementById('cmd-box');
@@ -299,6 +305,7 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
       let nextUpdateRequest = 0;
       let lastAppliedUpdateRequest = 0;
       let statusPollInFlight = 0;
+      let lastAppliedStatusRequest = 0;
       let availableUpdate = null;
       let lastUpdateActionAt = 0;
       let relaunchTimer = null;
@@ -306,6 +313,11 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
       let relaunchNoticeForProxy = false;
       let lastProxyMismatch = false;
       let updatePollTimer = null;
+      const statusPollInterval = 3000;
+      const updatePollInterval = 900;
+      // Both endpoints allow about 18 seconds of failed polls before pausing.
+      const statusPollErrorLimit = 6;
+      const updatePollErrorLimit = 7;
 
       const copy = {
         'zh-CN': {
@@ -316,7 +328,9 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
           activeTitle: 'Powertools 运行正常',
           activeDesc: '原生输入框圆环、紧凑排版、原位消息编辑与左侧栏 Powertools 面板均已启用。',
           disabledTitle: 'Powertools 当前已暂停',
-          disabledDesc: '可在左侧栏 Powertools 设置页中重新开启总开关。',
+          disabledDesc: '重新启用后即可恢复 Powertools 功能。',
+          reenable: '重新启用 Powertools',
+          reenableFailed: '无法重新启用 Powertools，请重试。',
           sshTitle: '当前处于 SSH 远端模式',
           sshDesc: '远端主机上没有本地 Antigravity 桌面调试接口，远端服务无法直接接管本地客户端界面。请在本地桌面端安装 Powertools，开启本地客户端后即可自动增强远程 SSH 窗口并实时同步远端会话统计。',
           relaunch: '立即重启启用',
@@ -371,7 +385,9 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
           activeTitle: 'Powertools is active',
           activeDesc: 'Context ring, compact layout, in-place message editing, and the sidebar Powertools dashboard are running.',
           disabledTitle: 'Powertools is paused',
-          disabledDesc: 'Re-enable Powertools anytime from the Powertools settings page.',
+          disabledDesc: 'Re-enable Powertools to restore its features.',
+          reenable: 'Re-enable Powertools',
+          reenableFailed: 'Could not re-enable Powertools. Try again.',
           sshTitle: 'Running in SSH Remote mode',
           sshDesc: 'No local Antigravity desktop debugging interface is available on the remote SSH host. Install Powertools on your local desktop to automatically enhance SSH windows and sync remote session telemetry over OpenSSH.',
           relaunch: 'Restart to Enable',
@@ -380,7 +396,7 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
           relaunching: 'Restarting Antigravity…',
           relaunchSent: 'Relaunch triggered. Closing and reopening Antigravity, please wait…',
           relaunchTimeout: 'Relaunch timed out. Please quit Antigravity completely (including system tray) and reopen from your shortcut, or run the command below.',
-          relaunchBlocked: 'Automatic restart did not start or was blocked by security software. Please quit Antigravity completely (including system tray) and reopen it manually, or run the command below.',
+          relaunchBlocked: 'Antigravity could not restart automatically. Your security software may have blocked it. Quit Antigravity completely, including from the system tray, then reopen it or run the command below.',
           relaunchFailed: 'Automatic restart failed. Please quit Antigravity completely and reopen it manually, or run the command below.',
           macAutoRelaunchTitle: 'Auto-relaunch on cold start (macOS)',
           macAutoRelaunchDesc: 'Automatically relaunches the original Antigravity app once with the debug flag on cold start (with loop protection and no duplicate app icon). Turn off to relaunch manually above.',
@@ -433,7 +449,7 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
       }
 
       function syncPrimaryActions() {
-        primaryActions.hidden = btn.hidden && copyBtn.hidden && copyDiagBtn.hidden;
+        primaryActions.hidden = reenableBtn.hidden && btn.hidden && copyBtn.hidden && copyDiagBtn.hidden;
       }
 
       function showManualCommand() {
@@ -478,11 +494,25 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
 
       function isVersionAtLeast(cur, target) {
         if (!cur || !target) return false;
-        const parse = v => String(v).trim().replace(/^v/i, '').split('-')[0].split('.').map(Number);
+        const parse = v => String(v).trim().match(/^v?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$/i);
         const a = parse(cur), b = parse(target);
-        if (a.length < 3 || b.length < 3 || a.some(Number.isNaN) || b.some(Number.isNaN)) return cur === target;
-        for (let i = 0; i < 3; i++) {
-          if (a[i] !== b[i]) return a[i] > b[i];
+        if (!a || !b) return cur === target;
+        for (let i = 1; i <= 3; i++) {
+          const left = Number(a[i]), right = Number(b[i]);
+          if (left !== right) return left > right;
+        }
+        if (!a[4] && !b[4]) return true;
+        if (!a[4]) return true;
+        if (!b[4]) return false;
+        const left = a[4].split('.'), right = b[4].split('.');
+        for (let i = 0; i < Math.max(left.length, right.length); i++) {
+          if (left[i] === undefined) return false;
+          if (right[i] === undefined) return true;
+          if (left[i] === right[i]) continue;
+          const ln = /^\\d+$/.test(left[i]), rn = /^\\d+$/.test(right[i]);
+          if (ln && rn) return Number(left[i]) > Number(right[i]);
+          if (ln !== rn) return !ln;
+          return left[i] > right[i];
         }
         return true;
       }
@@ -509,7 +539,7 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
           updateFeedback.textContent = '';
           updateFeedback.hidden = true;
           renderUpdateControls();
-          if (fromUpdatePoll && !statusPollInFlight) void poll();
+          if (fromUpdatePoll && !statusPollInFlight) void poll(true);
           return;
         }
         if (!baseMsg) return;
@@ -529,6 +559,56 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
         renderUpdateControls();
       }
 
+      function applyCheckResult(data) {
+        const t = copy[currentLang];
+        availableUpdate = data;
+        updateFeedback.hidden = false;
+        if (data.status === 'available') updateFeedback.textContent = t.available(data.version || '');
+        else if (data.status === 'current') updateFeedback.textContent = lastCompatError ? t.upToDateCompat : t.upToDate;
+        else if (data.status === 'rate-limited') updateFeedback.textContent = t.rateLimited;
+        else if (data.status === 'no-release') updateFeedback.textContent = t.noRelease;
+        else updateFeedback.textContent = t.checkFailed;
+      }
+
+      function startUpdatePolling(immediate = false) {
+        clearInterval(updatePollTimer);
+        let errors = 0;
+        let skippedTicks = 0;
+        let inFlight = false;
+        const timer = setInterval(pollProgress, updatePollInterval);
+        updatePollTimer = timer;
+        if (immediate) void pollProgress();
+
+        async function pollProgress() {
+          if (document.hidden || inFlight || updatePollTimer !== timer) return;
+          if (skippedTicks > 0) {
+            skippedTicks--;
+            return;
+          }
+          const requestId = ++nextUpdateRequest;
+          inFlight = true;
+          try {
+            const res = await fetch(authUrl('/api/update/status'), { headers: authHeaders(false) });
+            if (!res.ok) throw new Error();
+            const data = await res.json();
+            if (updatePollTimer !== timer) return;
+            errors = 0;
+            applyUpdateProgress(data, requestId, { fromUpdatePoll: true });
+          } catch {
+            if (updatePollTimer !== timer) return;
+            errors++;
+            if (errors >= updatePollErrorLimit) {
+              clearInterval(timer);
+              updatePollTimer = null;
+            } else {
+              skippedTicks = 2 ** Math.min(errors - 1, 2) - 1;
+            }
+          } finally {
+            inFlight = false;
+          }
+        }
+      }
+
       async function checkUpdates() {
         if (checkingUpdate || updateInProgress(updatePhase)) return;
         checkingUpdate = true;
@@ -541,14 +621,12 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
           const res = await fetch(authUrl('/api/update/check'), { method: 'POST', headers: authHeaders(true), body: '{}' });
           const data = await res.json().catch(() => ({}));
           if (updatePhase !== 'idle') return;
+          if (data?.code === 'RATE_LIMITED' || data?.status === 'rate-limited' || res.status === 429) {
+            applyCheckResult({ ...data, status: 'rate-limited' });
+            return;
+          }
           if (!res.ok) throw new Error(data.error || 'failed');
-          availableUpdate = data;
-          updateFeedback.hidden = false;
-          if (data.status === 'available') updateFeedback.textContent = t.available(data.version || '');
-          else if (data.status === 'current') updateFeedback.textContent = lastCompatError ? t.upToDateCompat : t.upToDate;
-          else if (data.status === 'rate-limited') updateFeedback.textContent = t.rateLimited;
-          else if (data.status === 'no-release') updateFeedback.textContent = t.noRelease;
-          else updateFeedback.textContent = t.checkFailed;
+          applyCheckResult(data);
         } catch {
           if (updatePhase !== 'idle') return;
           availableUpdate = null;
@@ -575,23 +653,46 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
             body: JSON.stringify({ version: availableUpdate.version })
           });
           const data = await res.json().catch(() => ({}));
+          if (data?.code === 'VERSION_CHANGED' || /版本信息已变化/.test(String(data?.error || ''))) {
+            updatePhase = 'idle';
+            lastAppliedUpdateRequest = ++nextUpdateRequest;
+            if (data.latest && typeof data.latest === 'object') {
+              applyCheckResult(data.latest);
+              renderUpdateControls();
+            } else {
+              renderUpdateControls();
+              await checkUpdates();
+            }
+            return;
+          }
+          if (data?.code === 'RATE_LIMITED' || data?.status === 'rate-limited' || res.status === 429) {
+            updatePhase = 'failed';
+            lastAppliedUpdateRequest = ++nextUpdateRequest;
+            updateFeedback.hidden = false;
+            updateFeedback.textContent = t.rateLimited;
+            renderUpdateControls();
+            return;
+          }
           if (!res.ok) throw new Error(data.error || 'failed');
           if (data.status !== 'idle' && !Object.hasOwn(t.progress, data.status)) throw new Error('failed');
           applyUpdateProgress(data);
-          if (!updateInProgress(updatePhase)) return;
-          clearInterval(updatePollTimer);
-          updatePollTimer = setInterval(async () => {
-            const requestId = ++nextUpdateRequest;
-            try {
-              const sr = await fetch(authUrl('/api/update/status'), { headers: authHeaders(false) });
-              if (sr.ok) applyUpdateProgress(await sr.json(), requestId, { fromUpdatePoll: true });
-            } catch {}
-          }, 900);
+          if (updateInProgress(updatePhase)) startUpdatePolling();
         } catch (err) {
+          if (/版本信息已变化/.test(String(err?.message || ''))) {
+            updatePhase = 'idle';
+            lastAppliedUpdateRequest = ++nextUpdateRequest;
+            renderUpdateControls();
+            await checkUpdates();
+            return;
+          }
           updatePhase = 'failed';
           lastAppliedUpdateRequest = ++nextUpdateRequest;
           updateFeedback.hidden = false;
-          updateFeedback.textContent = err && err.message && err.message !== 'failed' ? err.message : t.progress.failed;
+          if (err?.code === 'RATE_LIMITED' || /检查次数过多/.test(String(err?.message || ''))) {
+            updateFeedback.textContent = t.rateLimited;
+          } else {
+            updateFeedback.textContent = err && err.message && err.message !== 'failed' ? err.message : t.progress.failed;
+          }
           renderUpdateControls();
         }
       }
@@ -613,6 +714,8 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
         const t = copy[currentLang];
         const healthy = Boolean(data.healthy);
         const enabled = data.enabled !== false;
+        reenableBtn.hidden = enabled;
+        reenableBtn.textContent = t.reenable;
         const isCompatFail = enabled && !healthy && Boolean(lastCompatError);
         dot.dataset.healthy = String(healthy);
         dot.dataset.state = isCompatFail ? 'incompatible' : (healthy ? 'healthy' : 'warning');
@@ -701,15 +804,41 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
         renderUpdateControls();
       }
 
-      async function poll() {
+      let consecutivePollErrors = 0;
+      let lastStatusPollResult = 0;
+      async function poll(force = false) {
+        if (!force && (document.hidden || consecutivePollErrors >= statusPollErrorLimit)) return;
         const requestId = ++nextUpdateRequest;
         statusPollInFlight++;
         try {
           const res = await fetch(authUrl('/api/status'), { headers: authHeaders(false) });
-          if (res.ok) applyStatus(await res.json(), requestId);
-        } catch {} finally {
+          if (!res.ok) throw new Error();
+          const data = await res.json();
+          if (requestId > lastStatusPollResult) {
+            lastStatusPollResult = requestId;
+            consecutivePollErrors = 0;
+          }
+          if (requestId < lastAppliedStatusRequest) return;
+          lastAppliedStatusRequest = requestId;
+          applyStatus(data, requestId);
+        } catch {
+          if (requestId > lastStatusPollResult) {
+            lastStatusPollResult = requestId;
+            consecutivePollErrors++;
+          }
+        } finally {
           statusPollInFlight--;
         }
+      }
+
+      function resumePolling(refresh = false) {
+        const statusWasPaused = consecutivePollErrors >= statusPollErrorLimit;
+        consecutivePollErrors = 0;
+        lastStatusPollResult = nextUpdateRequest;
+        if (updatePhase !== 'submitting' && updateInProgress(updatePhase) && (refresh || !updatePollTimer)) {
+          startUpdatePolling(true);
+        }
+        if (refresh || statusWasPaused) void poll(true);
       }
 
       copyBtn.addEventListener('click', async () => {
@@ -731,9 +860,10 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
         } catch {}
       });
 
-      checkBtn.addEventListener('click', () => { void checkUpdates(); });
-      installBtn.addEventListener('click', () => { void installUpdate(); });
+      checkBtn.addEventListener('click', () => { resumePolling(); void checkUpdates(); });
+      installBtn.addEventListener('click', () => { resumePolling(); void installUpdate(); });
       macAutoToggle.addEventListener('change', async () => {
+        resumePolling();
         const next = Boolean(macAutoToggle.checked);
         macAutoToggle.disabled = true;
         try {
@@ -746,8 +876,28 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
         }
       });
 
+      reenableBtn.addEventListener('click', async () => {
+        if (reenableBtn.disabled) return;
+        resumePolling();
+        reenableBtn.disabled = true;
+        feedback.hidden = true;
+        try {
+          const res = await fetch(authUrl('/api/settings'), { method: 'POST', headers: authHeaders(true), body: JSON.stringify({ enabled: true }) });
+          if (!res.ok) throw new Error();
+          lastAppliedStatusRequest = nextUpdateRequest + 1;
+          consecutivePollErrors = 0;
+          await poll(true);
+        } catch {
+          feedback.textContent = copy[currentLang].reenableFailed;
+          feedback.hidden = false;
+        } finally {
+          reenableBtn.disabled = false;
+        }
+      });
+
       btn.addEventListener('click', async () => {
         if (busy) return;
+        resumePolling();
         busy = true;
         keepRelaunchNotice = false;
         relaunchNoticeForProxy = lastProxyMismatch;
@@ -798,8 +948,13 @@ export function renderAuxPaneHtml({ version = '', language = 'zh-CN' } = {}) {
       });
 
       applyStatus({ healthy: false, enabled: true, language: currentLang });
-      void poll();
-      setInterval(poll, 3000);
+      function refreshVisiblePolling() {
+        if (!document.hidden) resumePolling(true);
+      }
+      document.addEventListener('visibilitychange', refreshVisiblePolling);
+      window.addEventListener('focus', refreshVisiblePolling);
+      void poll(true);
+      setInterval(() => poll(), statusPollInterval);
     })();
   </script>
 </body>
@@ -816,20 +971,40 @@ export function startSidecarWebUi({
   onCheckUpdate,
   onInstallUpdate,
   onUpdateStatus,
+  getAllowedWorkspaceRoots = () => [],
+  isOfficePreviewEnabled = () => false,
+  handleLocalHtmlPreviewRequest,
+  openFile,
   env = process.env
 } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return Promise.resolve(async () => {});
   }
   const preloadJs = findPreloadJs(env);
+  const cleanToken = typeof token === 'string' ? token.trim() : '';
   const authorized = (req, url) => {
     if (url.pathname === '/preload.js') return true;
-    if (!token) return true;
-    return (req.headers['x-sidecar-token'] || url.searchParams.get('token')) === token;
+    if (!cleanToken) return false;
+    const rawHeader = req.headers['x-sidecar-token'];
+    const provided = String((Array.isArray(rawHeader) ? rawHeader[0] : rawHeader) || url.searchParams.get('token') || '');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    const expectedBuf = Buffer.from(cleanToken, 'utf8');
+    if (providedBuf.length !== expectedBuf.length) return false;
+    return timingSafeEqual(providedBuf, expectedBuf);
   };
+  const handleOfficePreviewRequest = createOfficePreviewRequestHandler({
+    authorize: authorized,
+    getAllowedWorkspaceRoots,
+    isOfficePreviewEnabled,
+    getLanguage: async () => ((await getStatus?.())?.language || 'zh-CN'),
+    version,
+    openFile
+  });
 
   const server = createServer(async (req, res) => {
+    if (handleLocalHtmlPreviewRequest?.(req, res)) return;
     const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    if (await handleOfficePreviewRequest(req, res, url)) return;
     if (req.method !== 'GET' && !authorized(req, url)) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'unauthorized' }));
@@ -879,6 +1054,11 @@ export function startSidecarWebUi({
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(result));
       } catch (error) {
+        if (error?.code === 'RATE_LIMITED') {
+          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, status: 'rate-limited', code: 'RATE_LIMITED', error: error.message }));
+          return;
+        }
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: error.message }));
       }
@@ -891,6 +1071,16 @@ export function startSidecarWebUi({
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(result || { status: 'preparing' }));
       } catch (error) {
+        if (error?.code === 'VERSION_CHANGED' && error.latestRelease) {
+          res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, status: 'failed', code: 'VERSION_CHANGED', latest: error.latestRelease, error: error.message }));
+          return;
+        }
+        if (error?.code === 'RATE_LIMITED') {
+          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, status: 'rate-limited', code: 'RATE_LIMITED', error: error.message }));
+          return;
+        }
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: error.message }));
       }
@@ -899,14 +1089,17 @@ export function startSidecarWebUi({
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       try {
         const body = await readJsonBody(req);
-        if (!body || typeof body.macAutoRelaunch !== 'boolean') {
+        const entries = body && typeof body === 'object' && !Array.isArray(body) ? Object.entries(body) : [];
+        if (!entries.length || entries.some(([key, value]) =>
+          (key !== 'enabled' && key !== 'macAutoRelaunch') || typeof value !== 'boolean')) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: 'invalid settings patch' }));
           return;
         }
-        const saved = await onSetSettings?.({ macAutoRelaunch: body.macAutoRelaunch });
+        const saved = await onSetSettings?.(body);
+        const applied = Object.fromEntries(entries.map(([key, value]) => [key, saved?.[key] ?? value]));
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: true, macAutoRelaunch: saved?.macAutoRelaunch ?? body.macAutoRelaunch }));
+        res.end(JSON.stringify({ ok: true, ...applied }));
       } catch (error) {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: error.message }));
@@ -931,7 +1124,9 @@ export function startSidecarWebUi({
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
-      resolve(() => new Promise(done => server.close(() => done())));
+      const close = () => new Promise(done => server.close(() => done()));
+      close.origin = `http://127.0.0.1:${server.address().port}`;
+      resolve(close);
     });
   });
 }

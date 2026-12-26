@@ -1,6 +1,6 @@
 /**
- * Antigravity Chinese Localization Engine (Runtime v3.4.0)
- * 整合 Antigravity-Chinese-Localization (MIT, v2.34.0) 词典与动态规则 + ContextMeter 原生安全增强
+ * Antigravity Chinese Localization Engine (Runtime v3.5.0)
+ * 整合 Antigravity-Chinese-Localization (MIT, v2.34.0 基线增量合并至 v2.39.0) 词典与动态规则 + ContextMeter 原生安全增强
  * 上游仓库: https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization
  *
  * Copyright (c) 2026 aabbWei
@@ -8,9 +8,9 @@
  * Licensed under the MIT License (详见项目根目录 THIRD_PARTY_NOTICES.md)。
  *
  * 核心保障:
- * 1. 基于 Issue #58 的全祖先链物理隔离: 助手正文、Markdown、代码块、用户输入、思考链正文、终端及工具输出保持原文
- * 2. 支持 Antigravity 2.34.0 设置、Issue #68 权限审批、分屏、Side Question、Orchestrator 与思考深度规则
- * 3. 兼容 Node.js vm 沙盒测试与 Electron preload 同步/离线配置门禁，保留品牌三态控制与低频保底扫描
+ * 1. 全祖先链物理隔离: 助手正文、Markdown、代码块、用户输入、思考链正文、终端及工具输出保持原文
+ * 2. 支持 Antigravity 2.34.0-2.39.0 设置搜索、权限审批、5 小时滚动限额、分屏、Side Question、Orchestrator 与思考深度规则
+ * 3. 兼容 Node.js vm 沙盒测试与 Electron preload 同步/离线配置门禁，保护 fastpick 高亮切片与用户内容不被误译
  */
 (function (root) {
   'use strict';
@@ -78,18 +78,42 @@
     }).join('+');
   }
 
+  var LOWERCASE_PATH_SEGMENT_BLOCKLIST = {
+    apps: 1, app: 1, docs: 1, doc: 1, src: 1, lib: 1, dist: 1, build: 1, bin: 1,
+    pkg: 1, pkgs: 1, tmp: 1, var: 1, etc: 1, opt: 1, home: 1, root: 1,
+    public: 1, assets: 1, scripts: 1, test: 1, tests: 1, spec: 1, specs: 1,
+    config: 1, configs: 1, utils: 1, util: 1, hooks: 1, pages: 1, views: 1,
+    api: 1, web: 1, ui: 1, cli: 1, core: 1, shared: 1, common: 1, types: 1,
+    models: 1, modules: 1, packages: 1, components: 1, services: 1,
+    styles: 1, locales: 1, i18n: 1, server: 1, client: 1, worker: 1,
+    node_modules: 1, vendor: 1, static: 1, media: 1, logs: 1, cache: 1,
+    data: 1, db: 1, migrations: 1, plugins: 1, themes: 1, templates: 1,
+    tools: 1, examples: 1, samples: 1, fixtures: 1, mocks: 1, stubs: 1,
+    admin: 1, portal: 1, desktop: 1, mobile: 1, backend: 1, frontend: 1
+  };
+
   function looksLikeFilePathOrUrl(str) {
-    if (!str || /\s/.test(str)) return false;
-    if (/^(?:https?|wss?|file|vscode|antigravity):\/\//i.test(str)) return true;
-    if (/^[a-zA-Z0-9_.\-@]+\/[a-zA-Z0-9_.\-\/]+$/.test(str)) return true;
-    if (/^[a-zA-Z]:\\[^\s]+$/.test(str)) return true;
-    if (/^[a-zA-Z0-9_\-]+\.(?:js|ts|tsx|jsx|mjs|cjs|json|md|py|sh|bat|ps1|css|html|yml|yaml|asar|exe|png|svg|txt|log)$/i.test(str)) return true;
+    if (!str) return false;
+    var s = String(str).trim();
+    if (!s) return false;
+    if (/^(?:https?|wss?|file|vscode|antigravity):\/\//i.test(s)) return true;
+    if (/^[a-zA-Z]:[\\/][^\r\n]+$/.test(s)) return true;
+    if (/^\\\\[^\s\\]+\\[^\r\n]+$/.test(s)) return true;
+    if (/\s/.test(s)) return false;
+    if (/^(?:\.{1,2}|~)?\\[^\s]+$/.test(s)) return true;
+    if (/^[a-zA-Z0-9_.\-@]+(?:\\[a-zA-Z0-9_.\-@]+)+\\?$/.test(s)) return true;
+    if (/^(?:\.{1,2}|~)\/[a-zA-Z0-9_.\-@\/]*$/.test(s)) return true;
+    if (/^\/[a-zA-Z0-9_.\-@][a-zA-Z0-9_.\-@\/]*$/.test(s)) return true;
+    if (/^[a-zA-Z0-9_.\-@]+\/[a-zA-Z0-9_.\-@\/]*$/.test(s) && !/^\d+\/\d+$/.test(s)) {
+      var segs = s.replace(/\/+$/, '').split('/').filter(Boolean);
+      if (s.endsWith('/') || segs.length >= 3 || /[-_.@]/.test(s) || segs.every(function (seg) { return /^[a-z0-9_.\-]+$/.test(seg); })) {
+        return true;
+      }
+    }
+    if (/^[a-zA-Z0-9_.\-]+\.(?:js|ts|tsx|jsx|mjs|cjs|json|jsonc|md|mdx|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|vue|svelte|astro|sh|zsh|bash|bat|cmd|ps1|css|scss|less|html|htm|xml|svg|yml|yaml|toml|ini|env|lock|asar|exe|dll|so|dylib|png|jpg|jpeg|webp|gif|ico|pdf|txt|log|sql|db|sqlite|csv|proto|graphql)$/i.test(s)) return true;
     return false;
   }
 
-  /**
-   * 构建界面翻译引擎实例 (同时供 Electron 预加载脚本与 Node 单元测试调用)
-   */
   function createI18nEngine(dictData) {
     var data = dictData || {};
     var exactDict = data.exact || {};
@@ -151,11 +175,7 @@
       return lowerDictionary.get(String(keyStr).toLowerCase());
     }
 
-    /**
-     * 运行 Antigravity 2.34.0 动态规则管线（权限审批、Orchestrator、Side Question、分屏、设置、SSH、Computer Use）
-     */
     function applyUpstreamDynamicRules(trimmed) {
-      // 首页问候语
       if (/^(?:Hey|Welcome back|Good to see you)/i.test(trimmed)) {
         var greetingRules = [
           [/^Hey there,\s*what should we build today\?$/i, function () { return '嘿，今天想构建点什么？'; }],
@@ -172,7 +192,6 @@
         }
       }
 
-      // Issue #68: 终端高危命令 / 沙盒跨区拦截 / 运行时权限审批卡片
       if (/^Yes,\s+allow downloads from (.+?) for this run$/i.test(trimmed)) {
         return trimmed.replace(/^Yes,\s+allow downloads from (.+?) for this run$/i, '是，本次运行允许从 $1 下载');
       }
@@ -236,7 +255,7 @@
       if (/^Recursively\s+deleting\s+the\s+pre-existing\s+directory\s+(.+?)\s+permanently\s+destroys\s+files\s+outside\s+the\s+workspace\s+that\s+cannot\s+be\s+locally\s+recovered\.?$/i.test(trimmed)) {
         return trimmed.replace(
           /^Recursively\s+deleting\s+the\s+pre-existing\s+directory\s+(.+?)\s+permanently\s+destroys\s+files\s+outside\s+the\s+workspace\s+that\s+cannot\s+be\s+locally\s+recovered\.?$/i,
-          '递归删除已有目录 $1 将永久销毁工作区外且无法在本地恢复的文件。'
+          '递归删除已有目录 $1 将永久销毁工作区外且无法在本地恢复的文件.'
         );
       }
       if (/^Requesting permission to (access|execute|run|read|write|edit|modify|delete|use|download)\s+(.+)$/i.test(trimmed)) {
@@ -251,7 +270,6 @@
         );
       }
 
-      // Orchestrator 原生保护 + 思考档位组合 (修复 Extra High 拼字问题)
       if (/^(Low|Medium|High|Extra\s+High|Extra|Max)\s*·\s*(.+)$/i.test(trimmed)) {
         return trimmed.replace(/^(Low|Medium|High|Extra\s+High|Extra|Max)\s*·\s*(.+)$/i, function (_m, tier, ctx) {
           var tierMap = { low: '低', medium: '中', high: '高', xhigh: '极高', 'extra high': '极高', extra: '极高', max: '最高' };
@@ -259,7 +277,6 @@
         });
       }
 
-      // Side Question 与排队消息
       if (/^Side question \(conversation ([^)]+)\):\s*(.+)$/i.test(trimmed)) {
         return trimmed.replace(/^Side question \(conversation ([^)]+)\):\s*(.+)$/i, '侧边提问（对话 $1）：$2');
       }
@@ -298,7 +315,6 @@
         return trimmed.replace(/^(.+?)\s+On empty prompt, sends next in queue$/, '$1 输入框为空时，发送队列中的下一条');
       }
 
-      // 引用与 /btw 浮动按钮
       if (/^Quote(?:\s+((?:Ctrl|Cmd)(?:\+[a-zA-Z0-9]+)+))?$/i.test(trimmed)) {
         return trimmed.replace(/^Quote(?:\s+((?:Ctrl|Cmd)(?:\+[a-zA-Z0-9]+)+))?$/i, function (_m, sc) {
           return sc ? ('引用 ' + formatShortcut(sc)) : '引用';
@@ -310,7 +326,6 @@
         });
       }
 
-      // v2.34.0 设置、快捷键录制、项目外设置、侧边栏与内联卡片
       if (/^Telemetry is turned off for your account\.\s+This means\s+(.+?)\s+does not collect any of your prompts,\s*content,\s*or model responses,\s*but will still collect general usage patterns\s*\(e\.g\.,\s*feature adoption,\s*active user counts\)\.?$/i.test(trimmed)) {
         return trimmed.replace(
           /^Telemetry is turned off for your account\.\s+This means\s+(.+?)\s+does not collect any of your prompts,\s*content,\s*or model responses,\s*but will still collect general usage patterns\s*\(e\.g\.,\s*feature adoption,\s*active user counts\)\.?$/i,
@@ -434,7 +449,6 @@
         return mappedParts.join('；');
       }
 
-      // 侧边栏 / 归档 / 排序 / 计划步骤 / 配额与倒计时
       if (/^View archived in the sidebar \($/.test(trimmed)) return '已归档内容可在侧边栏（';
       if (/^menu\)\.$/.test(trimmed)) return '菜单）中查看。';
       if (/^Customize Sidebar\)\.$/.test(trimmed)) return '自定义侧边栏）中查看。';
@@ -494,6 +508,69 @@
         });
       }
       if (/^Show\s+(\d+)\s+more\s+subagents?$/i.test(trimmed)) return trimmed.replace(/^Show\s+(\d+)\s+more\s+subagents?$/i, '显示其余 $1 个子智能体');
+      if (/^(?:You need (?:at least \d+(?:,\d+)*|more) AI Credits to send messages\.|Your plan['’]s baseline quota will refresh on |Your 5-hour usage limit has been reached\.|To continue using this model now,\s*enable AI Credit overages\.?)/i.test(trimmed)) {
+        var qRest = trimmed;
+        var qNeedPart = '';
+        var qRefreshPart = '';
+        var qOveragePart = '';
+
+        var qNeedMatch = qRest.match(/^You need (?:at least\s+(\d+(?:,\d+)*)|more)\s+AI Credits to send messages\.\s*To continue using\s+(.+?)\s+now,\s*purchase more AI Credits\.?(?:\s+|$)/i);
+        if (qNeedMatch) {
+          var qCredits = qNeedMatch[1];
+          var qModelText = qNeedMatch[2].trim();
+          var qContinue = /^this model$/i.test(qModelText)
+            ? '若要立即继续使用此模型，请购买更多 AI 点数。'
+            : ('若要立即继续使用 ' + qModelText + '，请购买更多 AI 点数。');
+          var qNeedPrefix = qCredits ? ('发送消息至少需要 ' + qCredits + ' 个 AI 点数。') : '发送消息需要更多 AI 点数。';
+          qNeedPart = qNeedPrefix + qContinue;
+          qRest = qRest.slice(qNeedMatch[0].length).trim();
+        }
+
+        var qOverageMatch = qRest.match(/(?:^|\s+)To continue using this model now,\s*enable AI Credit overages\.?$/i);
+        if (qOverageMatch) {
+          qOveragePart = '若要立即继续使用此模型，请开启 AI 点数超限使用。';
+          qRest = qRest.slice(0, qRest.length - qOverageMatch[0].length).trim();
+        }
+
+        if (qRest) {
+          var qRefreshMatch = qRest.match(/^Your plan['’]s baseline quota will refresh on\s+(.+?)\.?$/i);
+          var qFiveHourMatch = qRest.match(/^Your 5-hour usage limit has been reached\.(?:\s+It will refresh on\s+(.+?)\.?)?$/i);
+          if (qRefreshMatch) {
+            qRefreshPart = '您当前方案的基础配额将于 ' + qRefreshMatch[1].trim() + ' 刷新。';
+            qRest = '';
+          } else if (qFiveHourMatch) {
+            qRefreshPart = qFiveHourMatch[1]
+              ? ('您的 5 小时用量上限已达，将于 ' + qFiveHourMatch[1].trim() + ' 刷新。')
+              : '您的 5 小时用量上限已达。';
+            qRest = '';
+          }
+        }
+
+        var qCombined = qNeedPart + qRefreshPart + qOveragePart;
+        if (qCombined && !qRest) return qCombined;
+      }
+
+      if (/^No settings match [“"]([^\r\n”"]{1,160})[”"]\.?$/i.test(trimmed)) {
+        return trimmed.replace(/^No settings match [“"]([^\r\n”"]{1,160})[”"]\.?$/i, function (_m, q) {
+          return '未找到与“' + q + '”匹配的设置。';
+        });
+      }
+      if (/^(\d+) results?$/i.test(trimmed)) {
+        return trimmed.replace(/^(\d+) results?$/i, '$1 条结果');
+      }
+      if (/^Show in Sidebar \((\d+)\/(\d+)\)$/.test(trimmed)) {
+        return trimmed.replace(/^Show in Sidebar \((\d+)\/(\d+)\)$/, '在侧边栏中显示 ($1/$2)');
+      }
+      if (/^(\d+) needing your input$/.test(trimmed)) {
+        return trimmed.replace(/^(\d+) needing your input$/, '$1 项等待您的输入');
+      }
+      if (/^Locked while grouped by (.+)$/i.test(trimmed)) {
+        return trimmed.replace(/^Locked while grouped by (.+)$/i, function (_m, g) {
+          var gCn = lookupLower(g.trim()) || g.trim();
+          return '按' + gCn + '分组时已锁定';
+        });
+      }
+
       if (/^Use\s+([A-Za-z0-9_-]+)$/i.test(trimmed)) {
         var voiceCand = trimmed.replace(/^Use\s+/i, '');
         if (VOICE_NAMES[voiceCand.toLowerCase()]) return '使用 ' + voiceCand;
@@ -503,13 +580,9 @@
       return null;
     }
 
-    /**
-     * 严守 coreWords 单词边界的轻量短词拼接回退（全英文词 100% 命中才生效，零夹生漏拼）
-     */
     function tryCoreWordsFallback(normalized) {
       if (!coreWords || !normalized || normalized.length > 80) return null;
       if (/[\u4e00-\u9fa5]/.test(normalized) || /[-_\\/.]/.test(normalized)) return null;
-      // 保留 Orchestrator 与含型号数字词条不被拼译
       if (/\bOrchestrator\b/.test(normalized)) return null;
 
       var trailPunc = '';
@@ -526,6 +599,9 @@
         else trailPunc = matchPunc;
       }
       if (!core) return null;
+      if (core === core.toLowerCase() && hasOwn.call(LOWERCASE_PATH_SEGMENT_BLOCKLIST, core)) {
+        return null;
+      }
       var directCore = lookupLower(core);
       if (directCore !== undefined && directCore !== '') return directCore + trailPunc;
 
@@ -537,7 +613,6 @@
       for (var i = 0; i < words.length; i++) {
         var tok = words[i];
         if (!/[a-zA-Z]/.test(tok)) {
-          // 含数字/版本号的组合（如 Gemini 4 Neon Extra High）拒绝拼凑
           return null;
         }
         if (!/^[a-zA-Z]+$/.test(tok)) return null;
@@ -566,7 +641,6 @@
       var normalized = normalizeWhitespace(rawStr);
       if (!normalized) return null;
 
-      // 保留 Orchestrator 原生模式名与文件路径/URL 原样
       if (normalized === 'Orchestrator' || looksLikeFilePathOrUrl(normalized)) {
         return normalized;
       }
@@ -575,7 +649,6 @@
         return translationCache.get(normalized);
       }
 
-      // 超长段落文本绝非 UI 菜单或按钮标签，快速短路避免进入 338 条正则及分句双重循环
       if (normalized.length > 280) {
         return cacheAndReturn(normalized, null);
       }
@@ -689,9 +762,13 @@
       }
 
       if (lowerDictionary) {
-        var ciHit = lowerDictionary.get(normalized.toLowerCase());
-        if (ciHit !== undefined) {
-          return cacheAndReturn(normalized, ciHit);
+        var lowerKey = normalized.toLowerCase();
+
+        if (!(normalized === lowerKey && hasOwn.call(LOWERCASE_PATH_SEGMENT_BLOCKLIST, lowerKey))) {
+          var ciHit = lowerDictionary.get(lowerKey);
+          if (ciHit !== undefined) {
+            return cacheAndReturn(normalized, ciHit);
+          }
         }
       }
 
@@ -719,14 +796,25 @@
     };
   }
 
-  if (root && root.__AGY_I18N_INITIALIZED__) return;
+  if (root && root.__AGY_I18N_INITIALIZED__) {
+    if (typeof root.__AGY_I18N_HOT_UPDATE__ === 'function') {
+      root.__AGY_I18N_HOT_UPDATE__(
+        root.__AGY_I18N_DATA__ || root.__AGY_I18N_DICT__,
+        root.__AGY_I18N_CONFIG__
+      );
+    }
+    return;
+  }
   if (root) root.__AGY_I18N_INITIALIZED__ = true;
 
   var doc = root ? (root.document || (typeof document !== 'undefined' ? document : null)) : null;
 
   var I18N_DATA = (root && (root.__AGY_I18N_DATA__ || root.__AGY_I18N_DICT__)) || { exact: {}, patterns: [] };
   var I18N_CONFIG = (root && root.__AGY_I18N_CONFIG__) || { enabled: true, language: 'zh-CN', brandTitle: 'english' };
-  var i18nEnabled = I18N_CONFIG.enabled !== false && I18N_CONFIG.language !== 'en';
+  function isI18nEnabled() {
+    var cfg = (root && root.__AGY_I18N_CONFIG__) || I18N_CONFIG;
+    return Boolean(cfg && cfg.enabled !== false && cfg.language !== 'en');
+  }
   function getBrandTitleMode() {
     var cfg = (root && root.__AGY_I18N_CONFIG__) || I18N_CONFIG;
     if (cfg && (cfg.brandTitle === 'hidden' || cfg.brandTitle === 'translated')) {
@@ -757,13 +845,25 @@
     'token',
     'hljs',
     'shiki',
+    'shiki-code',
     'prism',
+    'prism-code',
+    'syntax-highlighter',
+    'react-syntax-highlighter',
     'codemirror',
+    'cm-editor',
+    'cm-content',
+    'cm-line',
     'line-content',
     'gutter',
     'codeblock',
     'code-block',
     'code-line',
+    'code-preview',
+    'source-preview',
+    'file-preview-code',
+    'language-html',
+    'language-xml',
     'editor-instance',
     'markdown-body',
     'prose',
@@ -778,15 +878,66 @@
     'user-message',
     'input-area',
     'chat-input',
-    'ag-cm-turn-footer'
+    'ag-cm-turn-footer',
+    'textLayer',
+    'pdf-viewport',
+    'annotationLayer',
+    'pdf-tiled-canvas-layer',
+    'page-container',
+    'hiddenCanvasElement'
   ];
 
   var PROTECTED_ID_SET = {
     'context-meter-root': 1,
     'ag-context-meter': 1,
+    'ag-context-meter-radial-host': 1,
+    'ag-context-meter-modal-host': 1,
+    'ag-cm-host-settings-nav': 1,
+    'ag-cm-host-settings-page': 1,
+    'ag-cm-host-settings-accounts-nav': 1,
+    'ag-cm-host-settings-compact-nav': 1,
+    'ag-cm-host-settings-glow-nav': 1,
+    'ag-cm-host-settings-personal-nav': 1,
+    'ag-cm-host-accounts-page': 1,
+    'ag-cm-host-compact-page': 1,
+    'ag-cm-host-glow-page': 1,
+    'ag-cm-host-personal-page': 1,
     'ag-composer-status-bar': 1,
-    'token-five-line-card': 1
+    'composer-status-bar': 1,
+    'csb-card-speed': 1,
+    'csb-card-tokens': 1,
+    'csb-card-context': 1,
+    'csb-card-quota': 1,
+    'token-five-line-card': 1,
+    'ag-context-insights-page': 1,
+    'ag-profile-home-page': 1,
+    'ag-sidebar-insights-btn': 1,
+    'ag-sidebar-detailed-context-btn': 1,
+    'ag-om-session-tabs-root': 1,
+    'ag-om-session-views-root': 1,
+    'ag-om-main-capsule-host': 1,
+    'ag-om-compact-right-pane-host': 1,
+    'ag-sidebar-account-host': 1,
+    'ag-sidebar-account-popover-host': 1,
+    'ag-sidebar-account-popover': 1,
+    'ag-sidebar-quota-portal-host': 1,
+    'ag-session-status-pill-host': 1,
+    'ag-status-pill-menu-host': 1,
+    'ag-theme-tri-switch-host': 1,
+    'ag-ci-hover-tip': 1,
+    'ag-themed-select-menu': 1,
+    'ag-ci-archive-menu': 1,
+    'ag-turn-footer-hover-card': 1,
+    'ag-turn-branch-menu': 1,
+    'ag-turn-branch-toast': 1,
+    'ag-context-menu-hub-host': 1,
+    'ag-session-export-modal-host': 1,
+    'ag-pbar-ghost-portal': 1,
+    'ag-mode-toggle-guide': 1,
+    'ag-topbar-ws-controls': 1,
+    'cli-launch-toast': 1
   };
+  var PLUGIN_OWNED_ID_PREFIX_RE = /^(?:ag-(?:context-meter|cm-|om-|sidebar-|profile-home|session-|status-pill|theme-tri|ci-|themed-select|turn-|spd-|se-|plan-|pbar-|mode-toggle|composer-|np-|dynbg-|topbar-ws)|csb-card-|composer-status-bar)/;
 
   var PROTECTED_TESTID_PATTERNS = [
     'message-content',
@@ -794,7 +945,12 @@
     'user-message',
     'tool-output',
     'command-output',
-    'terminal-output'
+    'terminal-output',
+    'app-update-button',
+    'manual-update-button',
+    'pdf-text-layer',
+    'pdf-viewport',
+    'page-container'
   ];
 
   var PROTECTED_CLASS_SUBSTRS = [
@@ -819,7 +975,7 @@
   var IGNORED_CLASS_CS_RE = new RegExp(escapeRegExpList(IGNORED_CLASSES));
   var PROTECTED_CLASS_CI_RE = new RegExp(escapeRegExpList(PROTECTED_CLASS_SUBSTRS), 'i');
   var PROTECTED_TESTID_RE = new RegExp(escapeRegExpList(PROTECTED_TESTID_PATTERNS));
-  var CORE_CLASS_RE = /monaco-editor|xterm|hljs|markdown-body|tool-output|command-output|terminal-output|thought-content|thinking-content/;
+  var CORE_CLASS_RE = /monaco-editor|xterm|hljs|shiki|prism|syntax-highlighter|cm-editor|cm-content|file-preview-code|source-preview|code-preview|markdown-body|tool-output|command-output|terminal-output|thought-content|thinking-content/;
   var CORE_PROTECTED_TAGS = { CODE: 1, PRE: 1, SVG: 1, MATH: 1, 'MJX-CONTAINER': 1, SCRIPT: 1, STYLE: 1 };
 
   var MENTION_CATEGORIES = {
@@ -834,7 +990,115 @@
     'Git Diff': 1, 'Git 差异': 1
   };
 
+  var TOOL_STEP_ACTION_EXACT = {
+    Ran: 1, Running: 1,
+    Analyzed: 1, Analyzing: 1,
+    Edited: 1, Editing: 1,
+    Viewed: 1, Viewing: 1,
+    Searched: 1, Searching: 1,
+    Explored: 1, Exploring: 1,
+    Read: 1, Reading: 1,
+    Wrote: 1, Writing: 1,
+    Created: 1, Creating: 1,
+    Deleted: 1, Deleting: 1,
+    Updated: 1, Updating: 1,
+    Listed: 1, Listing: 1,
+    Opened: 1, Opening: 1,
+    Checked: 1, Checking: 1,
+    Found: 1,
+    Thought: 1, Thinking: 1,
+    Completed: 1, Finished: 1, Failed: 1, Cancelled: 1, Canceled: 1,
+    'Ran command': 1, 'Ran background command': 1, 'Edited file': 1,
+    'Viewed file': 1, 'Analyzed file': 1, 'Searched files': 1
+  };
+  var TOOL_STEP_ACTION_RE = /^(?:Thought for \d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes)|Thinking for \d+(?:\.\d+)?\s*(?:s|sec|secs|m|min)|Ran background command|Ran command|Edited|Analyzed|Viewed|Searched|Explored|Running|Analyzing|Editing|Viewing|Searching|Exploring)$/i;
+  var TOOL_STEP_PATH_OR_CODE_RE = /[\/\\`{}()[\];=<>]|\.[a-z0-9]{1,5}\b/i;
+
+  function isSafeToolStepActionLabel(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hasAttribute && el.hasAttribute('data-ag-ws-i18n')) return false;
+    var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
+    if (tag !== 'SPAN' && tag !== 'BUTTON' && tag !== 'DIV' && tag !== 'LABEL') return false;
+    if (el.children && el.children.length > 0) return false;
+    var txt = (el.textContent || '').trim();
+    if (!txt || txt.length > 48) return false;
+    if (TOOL_STEP_PATH_OR_CODE_RE.test(txt)) return false;
+    if (!Object.prototype.hasOwnProperty.call(TOOL_STEP_ACTION_EXACT, txt) && !TOOL_STEP_ACTION_RE.test(txt)) {
+      return false;
+    }
+    var cur = el;
+    var steps = 0;
+    var insideToolOrAssistant = false;
+    while (cur && steps < 32) {
+      if (cur.nodeType === 1) {
+        if (cur.hasAttribute && cur.hasAttribute('data-ag-ws-i18n')) return false;
+        if (hasProtectedCoreOwnMarkers(cur, true)) return false;
+        var cTag = cur.tagName ? String(cur.tagName).toUpperCase() : '';
+        if (cur !== el && (
+          cTag === 'P' || cTag === 'LI' || cTag === 'ARTICLE' || cTag === 'BLOCKQUOTE' ||
+          cTag === 'TABLE' || cTag === 'THEAD' || cTag === 'TBODY' || cTag === 'TR' || cTag === 'TD' || cTag === 'TH' || cTag === 'CAPTION' ||
+          cTag === 'H1' || cTag === 'H2' || cTag === 'H3' || cTag === 'H4' || cTag === 'H5' || cTag === 'H6' ||
+          cTag === 'STRONG' || cTag === 'EM' || cTag === 'B' || cTag === 'I'
+        )) {
+          return false;
+        }
+        var dtid = cur.getAttribute ? (cur.getAttribute('data-testid') || '') : '';
+        var dRole = cur.getAttribute ? (cur.getAttribute('data-role') || '') : '';
+        var bSide = cur.getAttribute ? (cur.getAttribute('data-bubble-side') || '') : '';
+        if (
+          dtid === 'mcp-tool-step' ||
+          dtid === 'agent-response' ||
+          dtid === 'assistant-message' ||
+          dtid === 'worked-for-collapsible' ||
+          bSide === 'left' ||
+          dRole === 'assistant' ||
+          (dtid && /tool|step|action/i.test(dtid))
+        ) {
+          insideToolOrAssistant = true;
+        }
+        if (dRole === 'user' || bSide === 'right' || dtid === 'user-message-content' || dtid === 'user-message' || dtid === 'user-input-step') return false;
+        var cls = typeof cur.className === 'string' ? cur.className : '';
+        if (cls && (IGNORED_CLASS_CS_RE.test(cls) || PROTECTED_CLASS_CI_RE.test(cls))) {
+          return false;
+        }
+      }
+      cur = cur.parentElement || cur.parentNode;
+      if (doc && cur === doc.body) break;
+      steps++;
+    }
+    return insideToolOrAssistant;
+  }
+
+  function isAssistantOrToolStepScopeNode(cur) {
+    if (!cur || cur.nodeType !== 1 || !cur.getAttribute) return false;
+    var dRole = cur.getAttribute('data-role') || '';
+    var dtid = cur.getAttribute('data-testid') || '';
+    var bSide = cur.getAttribute('data-bubble-side') || '';
+    if (
+      dRole === 'assistant' ||
+      dtid === 'mcp-tool-step' ||
+      dtid === 'agent-response' ||
+      dtid === 'assistant-message' ||
+      dtid === 'worked-for-collapsible' ||
+      bSide === 'left'
+    ) {
+      return !hasProtectedCoreOwnMarkers(cur, true);
+    }
+    return false;
+  }
+
   var TRANSLATABLE_ATTRS = ['title', 'placeholder', 'aria-label', 'data-tooltip', 'alt', 'aria-description'];
+
+  var MODEL_EFFORT_ZH_MAP = {
+    'minimal': '极低',
+    'low': '低思考',
+    'medium': '中等',
+    'high': '高思考',
+    'extra high': '超高',
+    'xhigh': '超高',
+    'extra': '超高',
+    'max': '最高'
+  };
 
   function isModelSelectorBoundary(elem) {
     if (!elem || elem.nodeType !== 1) return false;
@@ -844,6 +1108,9 @@
         testId === 'model-selector-item' ||
         testId === 'model-selector-effort-option' ||
         testId === 'model-selector-effort-group' ||
+        testId === 'model-selector-effort-group-row' ||
+        testId === 'model-selector-orchestrator' ||
+        testId === 'model-selector-orchestrator-model' ||
         testId === 'model-selector-list') {
         return true;
       }
@@ -854,13 +1121,102 @@
     return false;
   }
 
+  function isInModelSelector(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isModelSelectorBoundary(el)) return true;
+    if (el.closest) {
+      try {
+        if (el.closest('[data-testid="model-selector-trigger"], [data-testid="model-selector-item"], [data-testid="model-selector-effort-option"], [data-testid="model-selector-effort-group"], [data-testid="model-selector-effort-group-row"], [data-testid="model-selector-orchestrator"], [data-testid="model-selector-orchestrator-model"], [data-testid="model-selector-list"], [data-effort]')) {
+          return true;
+        }
+      } catch (e) {}
+    }
+    var ancestor = el.parentElement;
+    for (var depth = 0; ancestor && depth < 6; depth++) {
+      if (isModelSelectorBoundary(ancestor)) return true;
+      ancestor = ancestor.parentElement;
+    }
+    return false;
+  }
+
+  function translateModelSelectorEffortText(trimmed) {
+    if (!trimmed) return null;
+    var lower = trimmed.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(MODEL_EFFORT_ZH_MAP, lower)) {
+      return MODEL_EFFORT_ZH_MAP[lower];
+    }
+    var mParen = trimmed.match(/^(.*?\()(\s*)(Extra High|XHigh|Low|Medium|High|Minimal|Max)(\s*\))$/i);
+    if (mParen) {
+      var mappedParen = MODEL_EFFORT_ZH_MAP[mParen[3].toLowerCase()];
+      if (mappedParen) return mParen[1] + mParen[2] + mappedParen + mParen[4];
+    }
+    var mTrail = trimmed.match(/^(.+?\s+)(Extra High|XHigh|Low|Medium|High|Minimal|Max)$/i);
+    if (mTrail) {
+      var mappedTrail = MODEL_EFFORT_ZH_MAP[mTrail[2].toLowerCase()];
+      if (mappedTrail) return mTrail[1] + mappedTrail;
+    }
+    return null;
+  }
+
+  function translateModelSelectorEffortTextNode(node) {
+    if (!isI18nEnabled() || !node || node.nodeType !== 3) return;
+    var original = node.nodeValue;
+    if (!original) return;
+    if (node._agyOriginal === original) return;
+    var trimmed = original.trim();
+    if (!trimmed) {
+      node._agyOriginal = original;
+      return;
+    }
+    var mapped = translateModelSelectorEffortText(trimmed);
+    if (mapped && mapped !== trimmed) {
+      var lead = original.match(/^\s*/)[0];
+      var trail = original.match(/\s*$/)[0];
+      node.nodeValue = lead + mapped + trail;
+      node._agyOriginal = node.nodeValue;
+    } else {
+      node._agyOriginal = original;
+    }
+  }
+
+  function translateModelSelectorEffort(el, scanId) {
+    if (!isI18nEnabled() || !el || el.nodeType !== 1) return;
+    var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
+    if (IGNORED_TAGS[tag] || el.isContentEditable) return;
+    if (scanId && el._agyScanId === scanId) return;
+    if (scanId) el._agyScanId = scanId;
+    var child = el.firstChild;
+    while (child) {
+      if (child.nodeType === 3) {
+        translateModelSelectorEffortTextNode(child);
+      } else if (child.nodeType === 1) {
+        translateModelSelectorEffort(child, scanId);
+      }
+      child = child.nextSibling;
+    }
+  }
+
   function hasProtectedCoreOwnMarkers(cur, checkInputSelf) {
     if (!cur || cur.nodeType !== 1) return false;
     var tag = cur.tagName ? String(cur.tagName).toUpperCase() : '';
     if (CORE_PROTECTED_TAGS[tag]) return true;
     if (checkInputSelf && (tag === 'INPUT' || tag === 'TEXTAREA')) return true;
-    if (cur.id && PROTECTED_ID_SET[cur.id]) return true;
+    if (cur.id && (PROTECTED_ID_SET[cur.id] || PLUGIN_OWNED_ID_PREFIX_RE.test(cur.id))) return true;
     if (cur.hasAttribute && (
+        cur.hasAttribute('data-ag-plugin-i18n') ||
+        cur.hasAttribute('data-ag-ws-owned') ||
+        cur.hasAttribute('data-ag-sidebar-account') ||
+        cur.hasAttribute('data-ag-sidebar-account-popover') ||
+        cur.hasAttribute('data-ag-sidebar-quota-portal') ||
+        cur.hasAttribute('data-ag-search-result') ||
+        cur.hasAttribute('data-ag-search-fallback-list') ||
+        cur.hasAttribute('data-om-detailed-context-page') ||
+        cur.hasAttribute('data-om-profile-home-page') ||
+        cur.hasAttribute('data-om-session-tabs-root') ||
+        cur.hasAttribute('data-om-session-views-root') ||
+        cur.hasAttribute('data-om-session-tabs') ||
+        cur.hasAttribute('data-om-main-capsule-host') ||
+        cur.hasAttribute('data-ag-sidebar-insights') ||
         cur.hasAttribute('data-markdown-root') ||
         cur.hasAttribute('data-markdown-virtualized') ||
         cur.hasAttribute('data-markdown-block-index') ||
@@ -873,9 +1229,51 @@
       return true;
     }
     if (cur.getAttribute) {
+      var tidP = cur.getAttribute('data-testid');
+      if (tidP === 'project-header' ||
+          tidP === 'fuzzy-match-highlight' ||
+          tidP === 'comment-card-text' ||
+          tidP === 'pill-comment-anchor-text' ||
+          tidP === 'conversation-group-header' ||
+          tidP === 'branch-option' ||
+          tidP === 'branch-pill-label' ||
+          tidP === 'branch-repo-label' ||
+          tidP === 'jj-previous-worktree-option' ||
+          tidP === 'diff-view-mode-detail' ||
+          tidP === 'agent-remote-session-search-result' ||
+          tidP === 'bottom-terminal-panel-active-shell' ||
+          (tidP && (tidP.indexOf('terminal-cwd-') === 0 || tidP.indexOf('bottom-terminal-panel-row-') === 0 || tidP.indexOf('aux-terminal-row-') === 0)) ||
+          (tidP === 'breadcrumb-segment' && /^Project:/i.test(String(cur.getAttribute('aria-label') || ''))) ||
+          (tidP && /(?:file-path|folder-path|path-segment|workspace-path|project-path|file-tree|dir-name|file-name)/i.test(tidP))) {
+        return true;
+      }
+      if (tidP && tidP.indexOf('fastpick-item-') === 0) {
+        var fpItemId = cur.getAttribute('data-item-id') || '';
+        if (
+          (cur.querySelector && cur.querySelector('[data-testid="palette-conversation-icon"]')) ||
+          /^(?:file|vscode-remote|antigravity):\/\//i.test(fpItemId) ||
+          /^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(fpItemId)
+        ) {
+          return true;
+        }
+      }
+      if (cur.hasAttribute && (cur.hasAttribute('data-uri') || cur.hasAttribute('data-file-path') || cur.hasAttribute('data-local-path'))) {
+        return true;
+      }
+      var hrefVal = cur.getAttribute('href');
+      if (hrefVal && /^file:\/\//i.test(String(hrefVal).trim())) {
+        return true;
+      }
+      var titlePathAttr = cur.getAttribute('title');
+      if (titlePathAttr && looksLikeFilePathOrUrl(titlePathAttr)) {
+        return true;
+      }
       if (cur.getAttribute('data-testid') === 'user-message-content' ||
           cur.getAttribute('data-testid') === 'code-gutter' ||
           cur.getAttribute('data-testid') === 'code-gutter-diff' ||
+          cur.getAttribute('data-testid') === 'pdf-text-layer' ||
+          cur.getAttribute('data-testid') === 'pdf-viewport' ||
+          cur.getAttribute('data-testid') === 'page-container' ||
         cur.getAttribute('contenteditable') === 'true' ||
         cur.getAttribute('role') === 'textbox' ||
         cur.getAttribute('data-lexical-editor') === 'true' ||
@@ -945,9 +1343,6 @@
     return false;
   }
 
-  /**
-   * Issue #58: 严密隔离聊天正文、Markdown、代码块、用户输入、思考链正文、终端及工具输出容器，杜绝正文中单词被 UI 词典误替换
-   */
   function isChatOrMarkdownContent(elem) {
     if (!elem || elem.nodeType !== 1) return false;
     var cur = elem;
@@ -977,16 +1372,18 @@
     return false;
   }
 
-  // 返回状态：0 = 放行；1 = 忽略；2 = 处于安全白名单控制条内放行
   function inspectIgnoreState(el) {
     if (!el || el.nodeType !== 1) return 0;
+    if (isSafeToolStepActionLabel(el)) return 2;
     var cur = el;
     var depth = 0;
     var menuOpt = null;
     var inSafeBar = false;
     var inProtected = false;
+    var inAssistantScope = false;
     while (cur && depth < 64) {
       if (cur.nodeType === 1) {
+        if (cur.hasAttribute && cur.hasAttribute('data-ag-ws-i18n')) return 1;
         if (hasProtectedCoreOwnMarkers(cur, cur !== el)) return 1;
         if (!menuOpt && cur.getAttribute && cur.getAttribute('data-testid') === 'menu-option-label') {
           menuOpt = cur;
@@ -995,7 +1392,11 @@
           inSafeBar = true;
         }
         if (!inProtected && hasProtectedNodeOwnMarkers(cur)) {
-          inProtected = true;
+          if (isAssistantOrToolStepScopeNode(cur)) {
+            inAssistantScope = true;
+          } else {
+            inProtected = true;
+          }
         }
       }
       cur = cur.parentElement || cur.parentNode;
@@ -1008,12 +1409,17 @@
       return inSafeBar ? 2 : 0;
     }
     if (inSafeBar) return 2;
-    return inProtected ? 1 : 0;
+    if (inProtected) return 1;
+    return inAssistantScope ? 3 : 0;
   }
 
-  function resolveOwnIgnoreState(el, ancestorSafeBar) {
-    if (!el || el.nodeType !== 1) return ancestorSafeBar ? 2 : 0;
+  function resolveOwnIgnoreState(el, ancestorState) {
+    var ancestorSafeBar = ancestorState === 2;
+    var ancestorAssistantScope = ancestorState === 3;
+    if (!el || el.nodeType !== 1) return ancestorSafeBar ? 2 : (ancestorAssistantScope ? 3 : 0);
+    if (el.hasAttribute && el.hasAttribute('data-ag-ws-i18n')) return 1;
     if (hasProtectedCoreOwnMarkers(el, false)) return 1;
+    if (isSafeToolStepActionLabel(el)) return 2;
     if (el.getAttribute && el.getAttribute('data-testid') === 'menu-option-label') {
       var optTxt = (el.innerText || el.textContent || '').trim();
       if (!Object.prototype.hasOwnProperty.call(MENTION_CATEGORIES, optTxt)) return 1;
@@ -1021,8 +1427,11 @@
     }
     var safeNow = ancestorSafeBar || isSafeActionBarNode(el);
     if (safeNow) return 2;
-    if (hasProtectedNodeOwnMarkers(el)) return 1;
-    return 0;
+    if (hasProtectedNodeOwnMarkers(el)) {
+      if (isAssistantOrToolStepScopeNode(el)) return 3;
+      return 1;
+    }
+    return ancestorAssistantScope ? 3 : 0;
   }
 
   var ignoreElementCache = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -1031,16 +1440,43 @@
     '#ag-context-meter',
     '#context-meter-root',
     '#ag-context-meter-radial-host',
+    '#ag-context-meter-modal-host',
     '[data-ag-radial-top-layer]',
+    '[data-ag-modal-top-layer]',
+    '[data-ag-plugin-i18n]',
+    '[data-ag-ws-owned="true"]',
+    '#ag-cm-host-settings-nav',
+    '#ag-cm-host-settings-page',
+    '#ag-cm-host-settings-accounts-nav',
+    '#ag-cm-host-settings-compact-nav',
+    '#ag-cm-host-accounts-page',
     '#ag-composer-status-bar',
     '#token-five-line-card',
-    '#cli-launch-toast'
+    '#cli-launch-toast',
+    '#ag-context-insights-page',
+    '[data-om-detailed-context-page]',
+    '#ag-profile-home-page',
+    '[data-om-profile-home-page]',
+    '#ag-sidebar-insights-btn',
+    '#ag-sidebar-detailed-context-btn',
+    '[data-ag-sidebar-insights]',
+    '[data-testid="ag-detailed-context-nav"]',
+    '#ag-om-session-tabs-root',
+    '[data-om-session-tabs-root]',
+    '[data-om-session-tabs]',
+    '#ag-om-session-views-root',
+    '[data-om-session-views-root]',
+    '[data-om-main-capsule-host]',
+    '#ag-sidebar-account-host',
+    '#ag-sidebar-account-popover-host',
+    '#ag-sidebar-account-popover',
+    '[data-om-account-popover]',
+    '#ag-ci-hover-tip',
+    '#ag-themed-select-menu',
+    '#ag-ci-archive-menu',
+    '.ag-cm-turn-footer'
   ];
 
-  /**
-   * PR #90：插件自有节点判定（宿主层 + 顶层径向挂载 + 底栏状态条）。
-   * 命中后悬停入口立即返回，不再触发任何翻译扫描。
-   */
   function isPluginOwnedNode(el) {
     if (!el || el.nodeType !== 1) return false;
     var cur = el;
@@ -1049,7 +1485,7 @@
       if (cur.id && PROTECTED_ID_SET[cur.id]) return true;
       if (cur.hasAttribute) {
         try {
-          if (cur.hasAttribute('data-ag-radial-top-layer')) return true;
+          if (cur.hasAttribute('data-ag-radial-top-layer') || cur.hasAttribute('data-ag-plugin-i18n') || cur.hasAttribute('data-ag-ws-owned')) return true;
         } catch (e) { }
       }
       cur = cur.parentElement || cur.parentNode;
@@ -1063,10 +1499,6 @@
     }
   }
 
-  /**
-   * PR #90：受保护正文判定（消息正文 / 代码块 / 工具输出 / 终端输出）。
-   * 与 shouldIgnoreElement 共用同一批受保护标记，但这里给悬停入口一个零成本短路。
-   */
   function isProtectedContentNode(el) {
     if (!el || el.nodeType !== 1) return false;
     if (CORE_PROTECTED_TAGS[el.tagName]) return true;
@@ -1077,17 +1509,19 @@
     if (cls && CORE_CLASS_RE.test(cls)) return true;
     if (!el.closest) return false;
     try {
-      return Boolean(el.closest('pre, code, .markdown-body, [class*="markdown"], [data-testid*="message-content"], [data-testid*="assistant-message"], [class*="terminal-output"], [class*="tool-output"]'));
+      return Boolean(el.closest('pre, code, .markdown-body, [class*="markdown"], [class*="syntax-highlighter"], [class*="shiki"], [class*="cm-editor"], [class*="file-preview-code"], [class*="source-preview"], [data-testid*="message-content"], [data-testid*="assistant-message"], [class*="terminal-output"], [class*="tool-output"], .textLayer, .pdf-viewport, .annotationLayer, .page-container, [data-testid="pdf-text-layer"], [data-testid="pdf-viewport"], [data-testid="page-container"]'));
     } catch (e) {
       return false;
     }
   }
 
-  function shouldIgnoreElement(el) {    if (!el || el.nodeType !== 1) return false;
+  function shouldIgnoreElement(el) {
+    if (!el || el.nodeType !== 1) return false;
     if (ignoreElementCache && ignoreElementCache.has(el)) {
       return ignoreElementCache.get(el);
     }
-    var res = inspectIgnoreState(el) === 1;
+    var st = inspectIgnoreState(el);
+    var res = st === 1 || st === 3;
     if (ignoreElementCache && (res === true || el.isConnected === true)) {
       ignoreElementCache.set(el, res);
     }
@@ -1101,24 +1535,23 @@
     return rawTitle;
   }
 
-  function applyBrandTitleToText(trimmed, parentEl) {
+  function isBrandTitleLocation(trimmed, parentEl) {
     if (
       trimmed !== 'Antigravity' &&
       trimmed !== 'Google Antigravity' &&
       trimmed !== '反重力' &&
       trimmed !== 'Google 反重力'
     ) {
-      return null;
+      return false;
     }
-    var mode = getBrandTitleMode();
-    if (!parentEl || !parentEl.tagName) return null;
+    if (!parentEl || !parentEl.tagName) return false;
     var tag = parentEl.tagName;
-    if (tag === 'CODE' || tag === 'PRE' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SCRIPT' || tag === 'STYLE') return null;
+    if (tag === 'CODE' || tag === 'PRE' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SCRIPT' || tag === 'STYLE') return false;
 
     if (parentEl.closest) {
       try {
         if (parentEl.closest('p, pre, code, blockquote, [class*="message"], [class*="chat"], [class*="content"], [class*="markdown"], [class*="artifact"]')) {
-          return null;
+          return false;
         }
       } catch (e) { }
     }
@@ -1139,7 +1572,7 @@
       }
     } catch (e) { }
 
-    var isTitleOrDragBar = Boolean(
+    return Boolean(
       isExactBrandItem ||
       isTopLeftViewport ||
       cls.indexOf('window-title') !== -1 ||
@@ -1153,9 +1586,11 @@
         '.window-title, .titlebar-container, .part.titlebar, .titlebar-left, .titlebar-center, .titlebar-right, .titlebar, [class*="titlebar"], [class*="top-bar"], [class*="app-bar"], [class*="sidebar-header"], [style*="-webkit-app-region: drag"], [style*="-webkit-app-region:drag"]'
       ))
     );
+  }
 
-    if (!isTitleOrDragBar) return null;
-
+  function applyBrandTitleToText(trimmed, parentEl) {
+    if (!isBrandTitleLocation(trimmed, parentEl)) return null;
+    var mode = getBrandTitleMode();
     if (trimmed === 'Antigravity' || trimmed === 'Google Antigravity') {
       if (mode === 'hidden') return '';
       if (mode === 'translated') return trimmed === 'Google Antigravity' ? 'Google 反重力' : '反重力';
@@ -1183,12 +1618,128 @@
     }
   }
 
+  function isSettingsSidebarGroupHeaderNode(node) {
+    var el = node && (node.nodeType === 1 ? node : (node.parentElement || node.parentNode));
+    if (!el || el.nodeType !== 1) return false;
+    var inSettingsSidebar = false;
+    if (el.closest) {
+      try {
+        inSettingsSidebar = Boolean(el.closest('[data-testid="settings-sidebar"]'));
+      } catch (e) { }
+    }
+    if (!inSettingsSidebar) {
+      var cur = el;
+      var depth = 0;
+      while (cur && depth < 12) {
+        if (cur.getAttribute && cur.getAttribute('data-testid') === 'settings-sidebar') {
+          inSettingsSidebar = true;
+          break;
+        }
+        cur = cur.parentElement || cur.parentNode;
+        depth++;
+      }
+    }
+    if (!inSettingsSidebar) return false;
+    var check = el;
+    for (var h = 0; check && h < 6; h++) {
+      if (check.nodeType === 1) {
+        var tag = check.tagName ? String(check.tagName).toUpperCase() : '';
+        if (tag === 'BUTTON' || tag === 'OPTION' || tag === 'SELECT' || tag === 'INPUT' || tag === 'A') return false;
+        var role = check.getAttribute ? String(check.getAttribute('role') || '').toLowerCase() : '';
+        if (
+          role === 'button' || role === 'tab' || role === 'option' ||
+          role === 'menuitem' || role === 'menuitemradio' || role === 'radio' ||
+          role === 'listbox' || role === 'combobox'
+        ) {
+          return false;
+        }
+        if (check.getAttribute && check.getAttribute('data-testid') === 'settings-sidebar') break;
+      }
+      check = check.parentElement || check.parentNode;
+    }
+    return true;
+  }
+
+  function isSplitFilePathContextNode(node, parent) {
+    if (!node) return false;
+    var rawText = String(node.nodeValue || '');
+    var trimmed = rawText.trim();
+    if (!trimmed || trimmed.length > 160) return false;
+
+    var isInlineSibling = function (sib) {
+      if (!sib) return false;
+      if (sib.nodeType === 3) return true;
+      if (sib.nodeType !== 1) return false;
+      var sTag = sib.tagName ? String(sib.tagName).toUpperCase() : '';
+      return sTag === 'SPAN' || sTag === 'A' || sTag === 'CODE' || sTag === 'B' || sTag === 'EM' || sTag === 'STRONG' || sTag === 'MARK' || sTag === 'SMALL';
+    };
+
+    var hasAdjacentSlash = function (targetNode) {
+      if (!targetNode) return false;
+      var prev = targetNode.previousSibling;
+      if (isInlineSibling(prev)) {
+        var prevTxt = String(prev.textContent || prev.nodeValue || '');
+        if (prevTxt && /[\/\\]$/.test(prevTxt) && !/\s[\/\\]$/.test(prevTxt)) {
+          return true;
+        }
+        if (prevTxt && /[-_]$/.test(prevTxt) && !/\s[-_]$/.test(prevTxt)) {
+          return true;
+        }
+        if (prev.nodeType === 3 && prevTxt && /[A-Za-z0-9.]$/.test(prevTxt) && !/\s$/.test(prevTxt)) {
+          return true;
+        }
+      }
+      var next = targetNode.nextSibling;
+      if (isInlineSibling(next)) {
+        var nextTxt = String(next.textContent || next.nodeValue || '');
+        if (nextTxt && /^[\/\\]/.test(nextTxt) && !/^[\/\\]\s/.test(nextTxt)) {
+          return true;
+        }
+        if (nextTxt && /^[-_]/.test(nextTxt) && !/^[-_]\s/.test(nextTxt)) {
+          return true;
+        }
+        if (next.nodeType === 3 && nextTxt && /^[A-Za-z0-9]/.test(nextTxt) && !/^\s/.test(nextTxt)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (hasAdjacentSlash(node)) return true;
+
+    if (parent && parent.nodeType === 1) {
+      if (!parent.childElementCount || parent.childElementCount <= 12) {
+        var pText = String(parent.textContent || '').trim();
+        if (pText && pText.length <= 260 && looksLikeFilePathOrUrl(pText)) {
+          return true;
+        }
+      }
+      var pTag = parent.tagName ? String(parent.tagName).toUpperCase() : '';
+      var isInlineWrapper = (pTag === 'SPAN' || pTag === 'A' || pTag === 'B' || pTag === 'EM' || pTag === 'STRONG' || pTag === 'MARK' || pTag === 'DIV');
+      if (isInlineWrapper && (!parent.children || parent.children.length === 0)) {
+        if (hasAdjacentSlash(parent)) return true;
+        var gp = parent.parentElement || parent.parentNode;
+        if (gp && gp.nodeType === 1 && (!doc || (gp !== doc.body && gp !== doc.documentElement)) && (!gp.childElementCount || gp.childElementCount <= 12)) {
+          var gpText = String(gp.textContent || '').trim();
+          if (gpText && gpText.length <= 260 && looksLikeFilePathOrUrl(gpText)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   function translateTextNode(node, parentChecked) {
     if (!node || node.nodeType !== 3) return;
     var parent = node.parentElement || node.parentNode;
     if (parent) {
       var pTag = parent.tagName ? String(parent.tagName).toUpperCase() : '';
       if (pTag === 'INPUT' || pTag === 'TEXTAREA') return;
+      if (isInModelSelector(parent)) {
+        translateModelSelectorEffortTextNode(node);
+        return;
+      }
       if (!parentChecked && (shouldIgnoreElement(parent) || hasProtectedCoreAncestor(parent))) return;
     }
 
@@ -1251,7 +1802,11 @@
       return;
     }
 
-    if (!i18nEnabled) {
+    if (isBrandTitleLocation(trimmed, parent)) {
+      node._agyIsBrandNode = true;
+    }
+
+    if (!isI18nEnabled()) {
       node._agyOriginal = original;
       return;
     }
@@ -1262,7 +1817,14 @@
       return;
     }
 
-    var translated = (trimmed === 'New' && isNewBadgeTextNode(node)) ? '新' : translateSingleUnit(trimmed);
+    if (isSplitFilePathContextNode(node, parent)) {
+      node._agyOriginal = original;
+      return;
+    }
+
+    var translated = (trimmed === 'New' && isNewBadgeTextNode(node))
+      ? '新'
+      : ((trimmed === 'System' && isSettingsSidebarGroupHeaderNode(node)) ? '系统' : translateSingleUnit(trimmed));
     if (translated !== null && translated !== trimmed) {
       var leadingSpace = original.match(/^\s*/)[0];
       var trailingSpace = original.match(/\s*$/)[0];
@@ -1294,6 +1856,10 @@
 
   function translateElement(el, scanId, ancestorState, budget) {
     if (!el || el.nodeType !== 1) return;
+    if (isInModelSelector(el)) {
+      translateModelSelectorEffort(el, scanId);
+      return;
+    }
     if (scanId && el._agyScanId === scanId) return;
     if (budget) {
       if (budget.remaining <= 0 || budget.skipNode === el) return;
@@ -1306,11 +1872,23 @@
     }
     var ignoreState = ancestorState === undefined
       ? inspectIgnoreState(el)
-      : resolveOwnIgnoreState(el, ancestorState === 2);
+      : resolveOwnIgnoreState(el, ancestorState);
     if (ignoreState === 1) return;
     if (scanId) el._agyScanId = scanId;
 
-    if (i18nEnabled && el.getAttribute && el.getAttribute('data-testid') === 'plan-command-fyi-alert') {
+    if (ignoreState === 3) {
+      var scopedChild = el.firstChild;
+      while (scopedChild) {
+        if (scopedChild.nodeType === 1) {
+          translateElement(scopedChild, scanId, 3, budget);
+        }
+        scopedChild = scopedChild.nextSibling;
+      }
+      return;
+    }
+
+    var enabledNow = isI18nEnabled();
+    if (enabledNow && el.getAttribute && el.getAttribute('data-testid') === 'plan-command-fyi-alert') {
       var alertSpan = el.querySelector ? el.querySelector('span') : null;
       if (alertSpan && !alertSpan._agyAlertDone) {
         var alertChild = alertSpan.firstChild;
@@ -1325,7 +1903,7 @@
       }
     }
 
-    if (i18nEnabled) {
+    if (enabledNow) {
       for (var i = 0; i < TRANSLATABLE_ATTRS.length; i++) {
         var attr = TRANSLATABLE_ATTRS[i];
         if (el.hasAttribute && el.hasAttribute(attr)) {
@@ -1346,14 +1924,12 @@
       }
     }
 
-    // 表单输入控件只翻译上述属性，绝不遍历其内部文本或子节点
     var elTagUpper = el.tagName ? String(el.tagName).toUpperCase() : '';
     if (elTagUpper === 'INPUT' || elTagUpper === 'TEXTAREA') {
       return;
     }
 
-    // 空状态多节点混合残片收敛 (如 "No 自动化 yet" -> "暂无自动化")
-    if (i18nEnabled && el.childNodes && el.childNodes.length >= 2 && el.childNodes.length <= 5) {
+    if (enabledNow && el.childNodes && el.childNodes.length >= 2 && el.childNodes.length <= 5) {
       var leafTexts = [];
       var allSimple = true;
       for (var li = 0; li < el.childNodes.length; li++) {
@@ -1390,7 +1966,7 @@
     }
 
     var first = el.firstChild;
-    if (i18nEnabled && first && first.nextSibling) {
+    if (enabledNow && first && first.nextSibling) {
       var allText = true;
       var cur = first;
       while (cur) {
@@ -1403,7 +1979,10 @@
       if (allText) {
         var combinedText = el.textContent;
         if (combinedText) {
-          var combinedTrans = translateSingleUnit(combinedText);
+          var combinedTrimmed = String(combinedText).trim();
+          var combinedTrans = (combinedTrimmed === 'System' && isSettingsSidebarGroupHeaderNode(el))
+            ? '系统'
+            : translateSingleUnit(combinedText);
           if (combinedTrans !== null && combinedTrans !== combinedText) {
             first.nodeValue = combinedTrans;
             first._agyOriginal = combinedTrans;
@@ -1462,7 +2041,8 @@
       if (child.nodeType === 3) {
         translateTextNode(child, true);
       } else if (child.nodeType === 1) {
-        translateElement(child, scanId, ignoreState, budget);
+        if (scanId || budget) translateElement(child, scanId, ignoreState, budget);
+        else enqueueNode(child);
       }
       child = child.nextSibling;
     }
@@ -1499,6 +2079,63 @@
     reconnectObserver();
   }
 
+  function clearCachedScanMarks(rootEl) {
+    if (!rootEl) return;
+    var clearNode = function (node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        delete node._agyOriginal;
+      } else if (node.nodeType === 1) {
+        for (var i = 0; i < TRANSLATABLE_ATTRS.length; i++) {
+          delete node[MARK_ATTR + '_' + TRANSLATABLE_ATTRS[i]];
+        }
+      }
+    };
+    if (doc && typeof doc.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+      var mask = (NodeFilter.SHOW_TEXT || 4) | (NodeFilter.SHOW_ELEMENT || 1);
+      var walker = doc.createTreeWalker(rootEl, mask);
+      var cur;
+      while ((cur = walker.nextNode())) {
+        clearNode(cur);
+      }
+      return;
+    }
+    var stack = [rootEl];
+    while (stack.length > 0) {
+      var node = stack.pop();
+      clearNode(node);
+      if (node && node.childNodes && node.childNodes.length) {
+        for (var j = node.childNodes.length - 1; j >= 0; j--) {
+          stack.push(node.childNodes[j]);
+        }
+      }
+    }
+  }
+
+  function reloadRuntimeState(nextData, nextConfig) {
+    if (nextConfig && typeof nextConfig === 'object') {
+      I18N_CONFIG = nextConfig;
+      if (root) {
+        root.__AGY_I18N_CONFIG__ = nextConfig;
+        root.__AGY_CHINESE_CONFIG__ = nextConfig;
+      }
+    }
+    if (nextData && typeof nextData === 'object') {
+      I18N_DATA = nextData;
+      defaultEngine = createI18nEngine(I18N_DATA);
+      translateSingleUnit = defaultEngine.translate;
+      if (root) {
+        root.__AGY_I18N_DATA__ = nextData;
+        root.__AGY_TRANSLATE_UNIT__ = translateSingleUnit;
+        root.__AGY_CACHE__ = defaultEngine.cache;
+      }
+    }
+    if (doc && doc.documentElement) {
+      clearCachedScanMarks(doc.documentElement);
+      safeFullScan();
+    }
+  }
+
   var pendingNodes = [];
   var pendingNodeSet = typeof Set !== 'undefined' ? new Set() : null;
   var rafScheduled = false;
@@ -1506,7 +2143,26 @@
   function enqueueNode(node) {
     if (!node) return;
     var checkEl = node.nodeType === 1 ? node : (node.parentElement || node.parentNode);
-    if (checkEl && checkEl.nodeType === 1 && shouldIgnoreElement(checkEl)) return;
+    if (checkEl && checkEl.nodeType === 1) {
+      var cid = checkEl.id || '';
+      if (cid && PROTECTED_ID_SET[cid]) {
+        return;
+      }
+      if (checkEl.getAttribute && (checkEl.getAttribute('data-ag-ws-owned') === 'true' || checkEl.getAttribute('data-ag-theme-wash') === 'true' || checkEl.getAttribute('data-ag-plugin-i18n') === 'true')) {
+        return;
+      }
+      if (isPluginOwnedNode(checkEl)) {
+        return;
+      }
+
+      if (!isInModelSelector(checkEl)) {
+        if (node.nodeType === 1) {
+          if (inspectIgnoreState(checkEl) === 1) return;
+        } else if (shouldIgnoreElement(checkEl)) {
+          return;
+        }
+      }
+    }
     if (pendingNodeSet) {
       if (pendingNodeSet.has(node)) return;
       pendingNodes.push(node);
@@ -1590,17 +2246,37 @@
     var MutationObserverClass = root.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
     if (MutationObserverClass) {
       observer = new MutationObserverClass(function (mutations) {
+        var activeEl = doc.activeElement;
+        var activeEditable = (
+          activeEl
+          && activeEl.nodeType === 1
+          && (
+            activeEl.isContentEditable === true
+            || activeEl.tagName === 'TEXTAREA'
+            || activeEl.tagName === 'INPUT'
+            || (activeEl.getAttribute && activeEl.getAttribute('contenteditable') === 'true')
+          )
+        ) ? activeEl : null;
         for (var i = 0; i < mutations.length; i++) {
           var mutation = mutations[i];
+          var mt = mutation.target;
+          if (activeEditable && mt && (mt === activeEditable || (activeEditable.contains && activeEditable.contains(mt)))) {
+            continue;
+          }
+          if (mt && mt.nodeType === 1 && (isPluginOwnedNode(mt) || (shouldIgnoreElement(mt) && !isInModelSelector(mt)))) {
+            continue;
+          }
           if (mutation.type === 'childList') {
             var added = mutation.addedNodes;
             for (var j = 0; j < added.length; j++) {
               enqueueNode(added[j]);
             }
           } else if (mutation.type === 'characterData') {
-            if (mutation.target) {
-              mutation.target._agyOriginal = undefined;
-              enqueueNode(mutation.target);
+            if (mt) {
+              var parentEl = mt.parentElement || mt.parentNode;
+              if (parentEl && parentEl.isContentEditable === true) continue;
+              mt._agyOriginal = undefined;
+              enqueueNode(mt);
             }
           }
         }
@@ -1609,8 +2285,6 @@
       reconnectObserver();
     }
 
-    // 首屏全量翻译后由 MutationObserver 增量处理新增节点。
-    // 不再每 15 秒递归整棵 DOM；长会话及复杂插件页的全树扫描会阻塞主线程数秒。
   }
 
   function isFloatingElement(el) {
@@ -1685,10 +2359,10 @@
       var onHoverAction = function (e) {
         var target = e && e.target;
         if (!target || target.nodeType !== 1) return;
-        // PR #90：插件自身节点与受保护正文在悬停入口最前面直接返回，
-        // 连节流计时器都不消耗，彻底杜绝插件面板与正文气泡被反复扫描
+
         if (isPluginOwnedNode(target)) return;
         if (isProtectedContentNode(target)) return;
+        if (target.closest && target.closest('[data-testid="app-update-button"], [data-testid="manual-update-button"]')) return;
         if (target.id && PROTECTED_ID_SET[target.id]) return;
         var now = Date.now ? Date.now() : (+new Date());
         if (now - lastHoverTime < 120) return;
@@ -1722,6 +2396,18 @@
 
       doc.addEventListener('pointerenter', onHoverAction, { capture: true, passive: true });
       doc.addEventListener('contextmenu', onHoverAction, { capture: true, passive: true });
+      if (root) {
+        root.__AGY_I18N_DISPOSE__ = function () {
+          try { disconnectObserver(); } catch (e) { }
+          try { doc.removeEventListener('DOMContentLoaded', startObserver); } catch (e) { }
+          try { doc.removeEventListener('pointerenter', onHoverAction, { capture: true }); } catch (e) { }
+          try { doc.removeEventListener('contextmenu', onHoverAction, { capture: true }); } catch (e) { }
+          pendingNodes.length = 0;
+          if (pendingNodeSet) pendingNodeSet.clear();
+          rafScheduled = false;
+          root.__AGY_I18N_INITIALIZED__ = false;
+        };
+      }
     } catch (e) { }
   }
 
@@ -1730,6 +2416,7 @@
     root.__AGY_TRANSLATE_UNIT__ = translateSingleUnit;
     root.__AGY_TRANSLATE_EL__ = translateElement;
     root.__AGY_RUN_FULL_SCAN__ = safeFullScan;
+    root.__AGY_I18N_HOT_UPDATE__ = reloadRuntimeState;
     root.__AGY_CACHE__ = defaultEngine.cache;
     root.__AGY_IS_FLOATING__ = isFloatingElement;
     root.__AGY_IS_CHAT_OR_MARKDOWN__ = isChatOrMarkdownContent;

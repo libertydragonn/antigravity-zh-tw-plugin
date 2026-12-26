@@ -1,20 +1,10 @@
 'use strict';
-// Preserve Electron ASAR support in the host process.
-
-/**
- * Antigravity 内核提示词精简、防幻觉护栏与中文会话标题模块 (meter-enhance.js)
- *
- * 贡献来源与致敬：
- * 核心 Go embed.FS 系统提示词槽位解析、0~4 档提示词精简架构、v2.29+ applyEdits 校验绕过、
- * 以及等长 ASCII 中文标题补丁来自 GitHub PR #4 贡献者 Jia131313。
- * 本模块在融合时将上下文窗口修改统一委托给 meter-context-unlock.js，避免双补丁器互相覆盖，
- * 并针对 Antigravity 真实工具契约与工程纪律对 Tier 3 / Tier 4 防幻觉载荷做了适配。
- */
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFile, execFileSync } = require('child_process');
+const crypto = require('crypto');
+const { execFile, execFileSync, spawn } = require('child_process');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 const contextUnlock = require('./meter-context-unlock');
 const { loadModulesConfig, saveModulesConfig } = require('./modules-config');
@@ -32,11 +22,6 @@ const {
 const { performance } = require('perf_hooks');
 const ORIG_ENHANCE_FS_READ_SYNC = fs.readFileSync;
 const ORIG_ENHANCE_FS_READ_ASYNC = fs.promises.readFile;
-
-// ============================================================================
-// 提示词载荷定义（严格控制在 Desktop / CLI / IDE 最小槽位字节上限内）
-// 兼容旧版最小容量限制：guidelines <= 691B, function_call <= 605B, communication_style <= 2034B
-// ============================================================================
 
 const TIER3_GUIDELINES = [
   'Follow these core engineering mandates at all times:',
@@ -108,7 +93,6 @@ const BLOAT_SLOTS = [
   'system_prompts/plugins.tmpl'
 ];
 
-// 各档位保留 / 清空 / 替换透明清单（供 UI 展示与测试核验）
 const PROMPT_TIER_META = {
   0: {
     tier: 0,
@@ -162,7 +146,6 @@ const PROMPT_TIER_META = {
   }
 };
 
-// 会话与章节自动中文命名等长特征表（来自 PR #4 / agy-chinese-title-patch，100% 严格 ASCII 字节等长双向可逆）
 const CHINESE_TITLE_RULES = [
   {
     id: 'conversation_title',
@@ -224,7 +207,7 @@ function normalizeChineseTitleMode(input) {
 
 const standalonePathCache = new Map();
 
-function resolveStandaloneAgyPath(localAppData, homeDir, platform = process.platform) {
+function resolveStandaloneAgyPath(localAppData, homeDir, platform = process.platform, options = {}) {
   const home = homeDir || os.homedir();
   if (platform === 'darwin') {
     const macCandidates = [
@@ -237,6 +220,31 @@ function resolveStandaloneAgyPath(localAppData, homeDir, platform = process.plat
       if (fs.existsSync(c)) return c;
     }
     return macCandidates[0];
+  }
+  if (platform === 'linux') {
+    const linuxCandidates = [
+      path.join(home, '.local', 'bin', 'agy'),
+      path.join(home, '.gemini', 'bin', 'agy')
+    ];
+    if (!options.isolated && !process.env.NODE_TEST_CONTEXT) {
+      linuxCandidates.push('/usr/local/bin/agy', '/usr/bin/agy');
+    }
+    for (const c of linuxCandidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    if (!options.isolated && !process.env.NODE_TEST_CONTEXT && process.platform === 'linux') {
+      try {
+        const out = execFileSync('which', ['agy'], {
+          encoding: 'utf8',
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true
+        });
+        const first = String(out || '').split(/\r?\n/).map(s => s.trim()).find(Boolean);
+        if (first && fs.existsSync(first)) return first;
+      } catch {}
+    }
+    return linuxCandidates[0];
   }
 
   const candidates = [
@@ -272,6 +280,33 @@ function resolveStandaloneAgyPath(localAppData, homeDir, platform = process.plat
   return candidates[0];
 }
 
+function resolveEnhanceStateDir(options = {}) {
+  if (!options || typeof options !== 'object') return null;
+  if (typeof options.stateDir === 'string' && options.stateDir.trim()) {
+    return options.stateDir.trim();
+  }
+  if (typeof options.agDir === 'string' && options.agDir.trim()) {
+    return options.agDir.trim();
+  }
+  return null;
+}
+
+function normalizeEnhanceStateOptions(options = {}) {
+  if (!options || typeof options !== 'object') return {};
+  const stateDir = resolveEnhanceStateDir(options);
+  if (!stateDir || options.stateDir === stateDir) return options;
+  return { ...options, stateDir };
+}
+
+function normalizeBinaryCacheKey(targetPath, platform = process.platform) {
+  if (!targetPath || typeof targetPath !== 'string') return '';
+  const resolved = path.resolve(targetPath);
+  const effectivePlatform = platform || process.platform;
+  return (effectivePlatform === 'win32' || effectivePlatform === 'darwin')
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
 function resolveTargetBinaries(options = {}) {
   if (Array.isArray(options.targets)) {
     return options.targets.map((t) => ({
@@ -281,32 +316,77 @@ function resolveTargetBinaries(options = {}) {
     }));
   }
 
-  // 测试/隔离环境若未显式传入 targets 且未成对指定隔离目录，拒绝探测真实系统目录与 where.exe
+  const platform = options.platform || process.platform;
+  const effectiveStateDir = resolveEnhanceStateDir(options);
   const hasIsolationSignal = Boolean(
     options.backupDir ||
     options.enhanceBackupDir ||
-    options.stateDir ||
+    effectiveStateDir ||
     options.skipProcessCheck ||
     process.env.NODE_TEST_CONTEXT
   );
-  if (hasIsolationSignal && !(options.homeDir && options.localAppData)) {
+  const hasIsolatedRoot = platform === 'win32'
+    ? Boolean(options.homeDir && options.localAppData)
+    : Boolean(options.homeDir);
+  if (hasIsolationSignal && !hasIsolatedRoot) {
     return [];
   }
 
-  const platform = options.platform || process.platform;
   const home = options.homeDir || os.homedir();
 
   if (platform === 'darwin') {
-    const macDesktopCandidates = [
+    const macDesktopCandidates = [];
+    if (!options.homeDir && process.versions && process.versions.electron && process.resourcesPath) {
+      macDesktopCandidates.push(path.join(process.resourcesPath, 'bin', 'language_server'));
+    }
+    macDesktopCandidates.push(
       '/Applications/Antigravity.app/Contents/Resources/bin/language_server',
       path.join(home, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'bin', 'language_server'),
       '/Applications/Antigravity IDE.app/Contents/Resources/bin/language_server',
       path.join(home, 'Applications', 'Antigravity IDE.app', 'Contents', 'Resources', 'bin', 'language_server'),
       '/Applications/Google Antigravity.app/Contents/Resources/bin/language_server',
       path.join(home, 'Applications', 'Google Antigravity.app', 'Contents', 'Resources', 'bin', 'language_server')
-    ];
+    );
     const desktopPath = macDesktopCandidates.find((p) => fs.existsSync(p)) || macDesktopCandidates[0];
     const cliPath = resolveStandaloneAgyPath('', home, 'darwin');
+    const targets = [
+      { id: 'desktop', label: 'Antigravity 桌面端内核 (language_server)', path: desktopPath }
+    ];
+    if (cliPath && fs.existsSync(cliPath)) {
+      targets.push({ id: 'cli', label: 'Antigravity 独立 CLI 内核 (agy)', path: cliPath });
+    }
+    return targets;
+  }
+
+  if (platform === 'linux') {
+    const { resolveAsarTarget, deriveHostResourcesDirFromAsar, collectLinuxOptSubpaths } = require('./asar-engine');
+    const linuxCandidates = [];
+    try {
+      const resolvedAsar = resolveAsarTarget(options.asarPath || null, {
+        stateDir: effectiveStateDir || undefined,
+        platform: 'linux',
+        homeDir: home,
+        disableSystemProbe: hasIsolationSignal,
+        useRecordedManifest: !hasIsolationSignal
+      });
+      if (resolvedAsar?.ok && resolvedAsar.asarPath) {
+        const resDir = deriveHostResourcesDirFromAsar(resolvedAsar.asarPath)?.resourcesDir;
+        if (resDir) linuxCandidates.push(path.join(resDir, 'bin', 'language_server'));
+      }
+    } catch {}
+    linuxCandidates.push(
+      ...collectLinuxOptSubpaths(['resources', 'bin', 'language_server'], { homeDir: home }),
+      path.join(home, '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server')
+    );
+    if (!hasIsolationSignal || options.allowSystemPathsInTest === true) {
+      linuxCandidates.push(
+        '/opt/antigravity/resources/bin/language_server',
+        '/opt/Antigravity/resources/bin/language_server',
+        '/usr/lib/antigravity/resources/bin/language_server'
+      );
+    }
+    const desktopPath = linuxCandidates.find((p) => fs.existsSync(p)) || linuxCandidates[0];
+    const cliPath = resolveStandaloneAgyPath('', home, 'linux', { isolated: hasIsolationSignal });
     const targets = [
       { id: 'desktop', label: 'Antigravity 桌面端内核 (language_server)', path: desktopPath }
     ];
@@ -322,9 +402,27 @@ function resolveTargetBinaries(options = {}) {
 
   const localAppData = options.localAppData || process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
 
-  const desktopPath = path.join(localAppData, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
+  let customResDir = null;
+  if (!hasIsolationSignal || options.asarPath) {
+    try {
+      const { resolveAsarTarget, deriveHostResourcesDirFromAsar } = require('./asar-engine');
+      const resolvedAsar = resolveAsarTarget(options.asarPath || null, { stateDir: effectiveStateDir || undefined, disableSystemProbe: hasIsolationSignal });
+      if (resolvedAsar?.ok && resolvedAsar.asarPath) {
+        customResDir = deriveHostResourcesDirFromAsar(resolvedAsar.asarPath)?.resourcesDir || null;
+      }
+    } catch {}
+  }
+
+  const customDesktopPath = customResDir ? path.join(customResDir, 'bin', 'language_server.exe') : null;
+  const customIdeExtPath = customResDir ? path.join(customResDir, 'app', 'extensions', 'antigravity', 'bin', 'language_server_windows_x64.exe') : null;
+
+  const desktopPath = (customDesktopPath && fs.existsSync(customDesktopPath))
+    ? customDesktopPath
+    : path.join(localAppData, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
   const standalonePath = resolveStandaloneAgyPath(localAppData, home, 'win32');
-  const ideExtPath = path.join(localAppData, 'Programs', 'antigravity', 'resources', 'app', 'extensions', 'antigravity', 'bin', 'language_server_windows_x64.exe');
+  const ideExtPath = (customIdeExtPath && fs.existsSync(customIdeExtPath))
+    ? customIdeExtPath
+    : path.join(localAppData, 'Programs', 'antigravity', 'resources', 'app', 'extensions', 'antigravity', 'bin', 'language_server_windows_x64.exe');
 
   const targets = [
     { id: 'desktop', label: 'Antigravity 桌面端内核 (language_server)', path: desktopPath },
@@ -336,12 +434,7 @@ function resolveTargetBinaries(options = {}) {
   return targets;
 }
 
-// ============================================================================
-// Go embed.FS 系统提示词槽位解析 (PE64)
-// ============================================================================
-
 function computeActiveBytes(rawStr) {
-  // writePaddedTemplate 仅在尾部写入空白 Go 注释 "{{- /*   */ -}}"，官方 identity.tmpl 首尾含非空白 LINT.IfChange 注释不可误判为已剥离
   const match = rawStr.match(/\{\{- \/\*\s*\*\/ -\}\}\s*$/);
   if (match && typeof match.index === 'number') {
     const activeBytes = Buffer.byteLength(rawStr.slice(0, match.index), 'utf8');
@@ -350,9 +443,6 @@ function computeActiveBytes(rawStr) {
   return { activeBytes: Buffer.byteLength(rawStr, 'utf8'), isStripped: false };
 }
 
-/**
- * 提取 PE64 构建指纹与只读数据区段偏移范围（避免对 .text 等代码节反复全文件扫描）
- */
 function parsePeSectionSummary(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 0x40) return null;
   if (isMachO64Buffer(buf)) {
@@ -380,6 +470,9 @@ function parsePeSectionSummary(buf) {
   const optSize = buf.readUInt16LE(peOffset + 20);
   const optStart = peOffset + 24;
   if (optSize < 64 || optStart + optSize > buf.length) {
+    return null;
+  }
+  if (buf.readUInt16LE(optStart) !== 0x20b) {
     return null;
   }
   const sizeOfImage = buf.readUInt32LE(optStart + 56);
@@ -412,7 +505,6 @@ function getPeDataSearchRanges(buf) {
   if (!pe || !pe.sections.length) {
     return [{ start: 0, end: buf.length }];
   }
-  // 标题字符串常量位于非代码可读区段（优先 .rdata/.data/.rodata），排除可执行 .text 代码段可减少 60%+ 扫描
   const preferred = [];
   for (const s of pe.sections) {
     if (s.rawSize <= 0 || s.rawPtr <= 0 || s.rawPtr >= buf.length) continue;
@@ -433,8 +525,8 @@ function parsePeEmbedTemplates(buf) {
     if (!macho || !macho.arch) {
       throw new Error('不是有效的 64 位 Mach-O 可执行文件（或头部/段偏移损坏）');
     }
-    if (macho.arch !== 'arm64') {
-      throw new Error(`暂未开放对 Intel Mac (Mach-O ${macho.arch}) 的内核修改，当前 macOS 仅完成 Apple Silicon (arm64) 验证`);
+    if (macho.arch !== 'arm64' && macho.arch !== 'x86-64') {
+      throw new Error(`暂未开放对该 Mach-O 架构 (${macho.arch}) 的内核修改，当前 macOS 仅完成 arm64 / x86-64 验证`);
     }
     fileOffsetToVA = macho.fileOffsetToVA;
     vaToFileOffset = macho.vaToFileOffset;
@@ -455,6 +547,10 @@ function parsePeEmbedTemplates(buf) {
     const optStart = peOffset + 24;
     if (optSize < 32 || optStart + optSize > buf.length) {
       throw new Error('PE Optional Header 损坏');
+    }
+    const optMagic = buf.readUInt16LE(optStart);
+    if (optMagic !== 0x20b) {
+      throw new Error(`当前仅支持 PE32+ (0x20b) 二进制文件，实际 Optional Header Magic=0x${optMagic.toString(16)}`);
     }
     const imageBase = buf.readBigUInt64LE(optStart + 24);
     const sectionTableStart = optStart + optSize;
@@ -604,7 +700,6 @@ function applyPromptTierToBuffer(buf, bakBuf, tierNum, dirtyRanges = null) {
   const curTemplates = parsePeEmbedTemplates(buf);
   const bakTemplates = parsePeEmbedTemplates(bakBuf);
 
-  // 先从备份还原全部系统提示词槽位，确保任意档位切换无残留（相等切片跳过复制）
   for (const [name, bakSlot] of bakTemplates.entries()) {
     const curSlot = curTemplates.get(name);
     if (curSlot && bakSlot.dataOffset === curSlot.dataOffset && bakSlot.dataLength === curSlot.dataLength && bakSlot.dataLength > 0) {
@@ -619,7 +714,6 @@ function applyPromptTierToBuffer(buf, bakBuf, tierNum, dirtyRanges = null) {
     }
   }
 
-  // 兼容 v2.29+ genericsystemprompt.applyEdits 启动子串强校验（v2.31+ 已移除该校验则自动跳过）
   const applyEditsPrefix = Buffer.from('488b71104889742458488b711848897424384889d1', 'hex');
   const applyEditsTailStock = Buffer.from('4883f8010f8474ffffff', 'hex');
   const applyEditsTailBypass = Buffer.from('4883f801e975ffffff90', 'hex');
@@ -683,7 +777,6 @@ function applyPromptTierToBuffer(buf, bakBuf, tierNum, dirtyRanges = null) {
     }
   }
 
-  // 强制校验 identity.tmpl 完整性
   const idSlot = curTemplates.get('system_prompts/identity.tmpl');
   if (!idSlot) {
     throw new Error('安全校验失败：缺少 identity.tmpl 槽位');
@@ -729,10 +822,6 @@ function isSamePeBuild(bufA, bufB) {
     return false;
   }
 }
-
-// ============================================================================
-// 自动中文标题等长识别与替换
-// ============================================================================
 
 function findInRanges(buf, needleBuf, ranges) {
   for (const r of ranges) {
@@ -834,10 +923,6 @@ function applyChineseTitlePatchToBuffer(buf, enableZh, dirtyRanges = null) {
   return matched;
 }
 
-// ============================================================================
-// 增量原位写入与 Windows 运行期安全替换（备份外置在 stateDir 中）
-// ============================================================================
-
 function mergeDirtyRanges(dirtyRanges, totalLen) {
   if (!Array.isArray(dirtyRanges) || dirtyRanges.length === 0) return [];
   const norm = dirtyRanges
@@ -934,6 +1019,66 @@ function countChangedBytes(oldBuf, newBuf, precomputedDiffs = null) {
   return diff;
 }
 
+function createUniqueSuffix() {
+  return `${process.pid}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function writeBufferFsyncSync(filePath, buf) {
+  const fd = fs.openSync(filePath, 'wx');
+  try {
+    let written = 0;
+    while (written < buf.length) {
+      const n = fs.writeSync(fd, buf, written, buf.length - written, written);
+      if (n <= 0) break;
+      written += n;
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function writeBufferFsyncAsync(filePath, buf) {
+  const fh = await fs.promises.open(filePath, 'wx');
+  try {
+    let written = 0;
+    while (written < buf.length) {
+      const res = await fh.write(buf, written, buf.length - written, written);
+      if (!res || res.bytesWritten <= 0) break;
+      written += res.bytesWritten;
+    }
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+
+function writeFileAtomicFsyncSync(targetPath, buf) {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.tmp_${createUniqueSuffix()}`;
+  try {
+    writeBufferFsyncSync(tmpPath, buf);
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+async function writeFileAtomicFsyncAsync(targetPath, buf) {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.tmp_${createUniqueSuffix()}`;
+  try {
+    await writeBufferFsyncAsync(tmpPath, buf);
+    await fs.promises.rename(tmpPath, targetPath);
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) await fs.promises.unlink(tmpPath); } catch {}
+    throw err;
+  }
+}
+
 function writeBinarySafely(targetPath, oldBuf, newBuf, dirtyRanges = null, writeOpts = {}) {
   let diffs = null;
   if (Array.isArray(dirtyRanges) && oldBuf.length === newBuf.length) {
@@ -963,15 +1108,13 @@ function writeBinarySafely(targetPath, oldBuf, newBuf, dirtyRanges = null, write
     }
   }
 
-  const stalePath = `${targetPath}.old_run`;
-  const tmpNewPath = `${targetPath}.new_${process.pid}`;
-  try {
-    if (fs.existsSync(stalePath)) fs.unlinkSync(stalePath);
-  } catch {}
+  const swapSuffix = createUniqueSuffix();
+  const stalePath = `${targetPath}.old_run_${swapSuffix}`;
+  const tmpNewPath = `${targetPath}.new_${swapSuffix}`;
 
   let renamedOld = false;
   try {
-    fs.writeFileSync(tmpNewPath, newBuf);
+    writeBufferFsyncSync(tmpNewPath, newBuf);
     fs.renameSync(targetPath, stalePath);
     renamedOld = true;
     fs.renameSync(tmpNewPath, targetPath);
@@ -1057,15 +1200,13 @@ async function writeBinarySafelyAsync(targetPath, oldBuf, newBuf, dirtyRanges = 
     }
   }
 
-  const stalePath = `${targetPath}.old_run`;
-  const tmpNewPath = `${targetPath}.new_${process.pid}`;
-  try {
-    if (fs.existsSync(stalePath)) await fs.promises.unlink(stalePath);
-  } catch {}
+  const swapSuffix = createUniqueSuffix();
+  const stalePath = `${targetPath}.old_run_${swapSuffix}`;
+  const tmpNewPath = `${targetPath}.new_${swapSuffix}`;
 
   let renamedOld = false;
   try {
-    await fs.promises.writeFile(tmpNewPath, newBuf);
+    await writeBufferFsyncAsync(tmpNewPath, newBuf);
     await fs.promises.rename(targetPath, stalePath);
     renamedOld = true;
     await fs.promises.rename(tmpNewPath, targetPath);
@@ -1086,12 +1227,169 @@ async function writeBinarySafelyAsync(targetPath, oldBuf, newBuf, dirtyRanges = 
   }
 }
 
-let lsProcCache = { ts: 0, running: false, startTimeMs: null };
+const LS_PROC_CACHE_MAX = 32;
+const lsProcCache = new Map();
+
+function buildLsProcCacheKey(targets, options = {}) {
+  if (!Array.isArray(targets) || targets.length === 0) return '__empty__';
+  const platform = options?.platform || process.platform;
+  return targets
+    .map((t) => normalizeBinaryCacheKey(String(t?.path || ''), platform))
+    .filter(Boolean)
+    .sort()
+    .join('|') || '__empty__';
+}
+
+function setLsProcCacheEntry(cacheKey, entry) {
+  if (lsProcCache.has(cacheKey)) {
+    lsProcCache.delete(cacheKey);
+  } else if (lsProcCache.size >= LS_PROC_CACHE_MAX) {
+    const oldest = lsProcCache.keys().next().value;
+    if (oldest !== undefined) lsProcCache.delete(oldest);
+  }
+  lsProcCache.set(cacheKey, entry);
+}
+
+function extractLinuxCommandExecutable(rawArgs) {
+  const s = String(rawArgs || '').trim();
+  if (!s) return '';
+  const beforeFlags = s.split(/\s+--/)[0].trim();
+  const quotedMatch = beforeFlags.match(/^(?:"([^"]+)"|'([^']+)')/);
+  if (quotedMatch) return (quotedMatch[1] || quotedMatch[2] || '').trim();
+  const knownBinMatch = beforeFlags.match(/^(.*?\/(?:resources\/bin\/language_server|extensions\/antigravity\/bin\/language_server(?:_linux_[a-z0-9]+)?|bin\/agy))(?:\s|$)/i);
+  if (knownBinMatch?.[1]) return knownBinMatch[1].trim();
+  return beforeFlags.split(/\s+/)[0].trim();
+}
+
+function parseLinuxPsOutput(stdout, options = {}) {
+  const procs = [];
+  const lineRe = /^\s*(\d+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/;
+  const readlinkFn = typeof options._readlinkSync === 'function'
+    ? options._readlinkSync
+    : ((process.platform === 'linux' && options.disableProcExe !== true)
+      ? (p) => fs.readlinkSync(p)
+      : null);
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const m = line.match(lineRe);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) continue;
+    const parsedTime = Date.parse(m[2]);
+    let cmdPath = extractLinuxCommandExecutable(m[3]);
+    if (readlinkFn) {
+      try {
+        const realExe = String(readlinkFn(`/proc/${pid}/exe`) || '').trim().replace(/ \(deleted\)$/, '');
+        if (realExe && realExe.startsWith('/')) cmdPath = realExe;
+      } catch { }
+    }
+    if (cmdPath) {
+      procs.push({
+        pid,
+        startTimeMs: Number.isFinite(parsedTime) ? parsedTime : null,
+        path: cmdPath
+      });
+    }
+  }
+  return procs;
+}
+
+function isLinuxCliBinaryPath(rawPath) {
+  if (!rawPath) return false;
+  try {
+    const resolved = path.posix.resolve(String(rawPath).replace(/\\/g, '/'));
+    return path.posix.basename(resolved).toLowerCase() === 'agy';
+  } catch {
+    return false;
+  }
+}
+
+function isExactLinuxLanguageServerProcess(procPathOrCmd, knownTargetPaths = [], includeCli = false) {
+  const raw = extractLinuxCommandExecutable(procPathOrCmd);
+  if (!raw) return false;
+  let resolved;
+  try {
+    resolved = path.posix.resolve(raw.replace(/\\/g, '/'));
+  } catch {
+    return false;
+  }
+  if (!includeCli && isLinuxCliBinaryPath(resolved)) {
+    return false;
+  }
+  if (Array.isArray(knownTargetPaths) && knownTargetPaths.length > 0) {
+    for (const kt of knownTargetPaths) {
+      if (kt && path.posix.resolve(String(kt).replace(/\\/g, '/')) === resolved) return true;
+    }
+  }
+  const low = resolved.toLowerCase();
+  if (
+    (low.endsWith('/resources/bin/language_server') && /\/[^/]*antigravity[^/]*\/resources\/bin\/language_server$/.test(low)) ||
+    low.endsWith('/resources/app/extensions/antigravity/bin/language_server') ||
+    low.endsWith('/resources/app/extensions/antigravity/bin/language_server_linux_x64') ||
+    low.endsWith('/resources/app/extensions/antigravity/bin/language_server_linux_arm64')
+  ) {
+    return true;
+  }
+  if (includeCli) {
+    return (
+      /\/(?:\.local|\.gemini)\/bin\/agy$/i.test(resolved) ||
+      resolved === '/usr/local/bin/agy' ||
+      resolved === '/usr/bin/agy'
+    );
+  }
+  return false;
+}
+
+function listLinuxProcessesSync() {
+  if (process.platform !== 'linux') return [];
+  try {
+    const out = execFileSync('ps', ['-eo', 'pid=,lstart=,args='], {
+      encoding: 'utf8',
+      timeout: 3000,
+      env: { ...process.env, LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true
+    });
+    return parseLinuxPsOutput(out);
+  } catch {
+    return [];
+  }
+}
+
+function listLinuxProcessesAsync() {
+  if (process.platform !== 'linux') return Promise.resolve([]);
+  return new Promise((resolve) => {
+    execFile('ps', ['-eo', 'pid=,lstart=,args='], {
+      encoding: 'utf8',
+      timeout: 3000,
+      env: { ...process.env, LC_ALL: 'C' },
+      windowsHide: true
+    }, (err, stdout) => {
+      if (err) return resolve([]);
+      resolve(parseLinuxPsOutput(stdout));
+    });
+  });
+}
+
+function collectKnownLinuxTargetPaths(options = {}) {
+  const includeCli = options?.includeCli !== false;
+  try {
+    return resolveTargetBinaries({ ...options, platform: 'linux' })
+      .filter((t) => t && t.path && (includeCli || (t.id !== 'cli' && !isLinuxCliBinaryPath(t.path))))
+      .map((t) => t.path);
+  } catch {
+    return [];
+  }
+}
 
 function checkLanguageServerRunning() {
   if (process.platform === 'darwin') {
     const procs = listMacProcessesSync();
-    return procs.some((p) => isExactMacLanguageServerProcess(p.path));
+    return procs.some((p) => isExactMacLanguageServerProcess(p.path) || isMacLanguageServerBinaryPath(p.path));
+  }
+  if (process.platform === 'linux') {
+    const procs = listLinuxProcessesSync();
+    const knownPaths = collectKnownLinuxTargetPaths({ includeCli: true });
+    return procs.some((p) => isExactLinuxLanguageServerProcess(p.path, knownPaths, true));
   }
   if (process.platform !== 'win32') return false;
   try {
@@ -1112,21 +1410,34 @@ function checkLanguageServerRunning() {
 }
 
 async function checkLanguageServerRunningAsync(options = {}) {
-  if ((process.platform !== 'win32' && process.platform !== 'darwin') || options.skipProcessCheck) {
+  if ((process.platform !== 'win32' && process.platform !== 'darwin' && process.platform !== 'linux') || options.skipProcessCheck) {
     return { running: false, startTimeMs: null };
   }
-  const now = Date.now();
-  if (options.forceRefresh !== true && now - lsProcCache.ts < 1500) {
-    return { running: lsProcCache.running, startTimeMs: lsProcCache.startTimeMs };
-  }
   const targets = resolveTargetBinaries(options).filter((t) => fs.existsSync(t.path));
+  const cacheKey = buildLsProcCacheKey(targets, options);
+  const now = Date.now();
+  const cached = lsProcCache.get(cacheKey);
+  if (options.forceRefresh !== true && cached && now - cached.ts < 1500) {
+    return { running: cached.running, startTimeMs: cached.startTimeMs };
+  }
   let running = false;
   let earliestStartMs = null;
   if (process.platform === 'darwin') {
     const procs = await listMacProcessesAsync();
-    const targetPaths = new Set(targets.map((t) => path.resolve(t.path)));
+    const targetPaths = new Set(targets.map((t) => normalizeMacPath(t.path).toLowerCase()));
     for (const p of procs) {
-      if (targetPaths.has(path.resolve(p.path))) {
+      if (targetPaths.has(normalizeMacPath(p.path).toLowerCase())) {
+        running = true;
+        if (p.startTimeMs && (!earliestStartMs || p.startTimeMs < earliestStartMs)) {
+          earliestStartMs = p.startTimeMs;
+        }
+      }
+    }
+  } else if (process.platform === 'linux') {
+    const procs = await listLinuxProcessesAsync();
+    const knownPaths = targets.map((t) => t.path);
+    for (const p of procs) {
+      if (isExactLinuxLanguageServerProcess(p.path, knownPaths, true)) {
         running = true;
         if (p.startTimeMs && (!earliestStartMs || p.startTimeMs < earliestStartMs)) {
           earliestStartMs = p.startTimeMs;
@@ -1146,17 +1457,13 @@ async function checkLanguageServerRunningAsync(options = {}) {
       } catch {}
     }
   }
-  lsProcCache = { ts: Date.now(), running, startTimeMs: earliestStartMs };
+  setLsProcCacheEntry(cacheKey, { ts: Date.now(), running, startTimeMs: earliestStartMs });
   return { running, startTimeMs: earliestStartMs };
 }
 
-/**
- * PR #43 / Issue #42：Windows 端语言服务重启必须精确匹配目标可执行文件路径 / PID。
- * 旧实现按映像名直接 taskkill，会把用户其他安装路径（甚至其他产品）的同名进程一起杀掉。
- */
 const WINDOWS_LS_IMAGES = ['language_server.exe', 'language_server_windows_x64.exe', 'agy.exe'];
 
-function resolveAntigravityRoots() {
+function resolveAntigravityRoots(options = {}) {
   const roots = new Set();
   const add = (p) => {
     if (typeof p !== 'string' || !p.trim()) return;
@@ -1164,14 +1471,29 @@ function resolveAntigravityRoots() {
   };
   add(process.env.AG_APP_DIR);
   add(process.env.AG_HOST_DIR);
-  const localAppData = process.env.LOCALAPPDATA;
+  if (options && typeof options.hostDir === 'string') add(options.hostDir);
+  try {
+    const execBase = path.basename(process.execPath || '').toLowerCase();
+    if (execBase.includes('antigravity')) {
+      add(path.dirname(process.execPath));
+    }
+  } catch {}
+  try {
+    const resolvedTargets = resolveTargetBinaries({ ...options, platform: 'win32' });
+    for (const t of resolvedTargets) {
+      if (t && typeof t.path === 'string' && t.path.trim()) {
+        add(path.dirname(t.path));
+      }
+    }
+  } catch {}
+  const localAppData = (options && options.localAppData) || process.env.LOCALAPPDATA;
   if (localAppData) {
     add(path.join(localAppData, 'Programs', 'antigravity'));
     add(path.join(localAppData, 'Programs', 'Antigravity IDE'));
     add(path.join(localAppData, 'antigravity'));
     add(path.join(localAppData, 'Antigravity Tools'));
   }
-  const home = process.env.USERPROFILE || process.env.HOME;
+  const home = (options && options.homeDir) || process.env.USERPROFILE || process.env.HOME;
   if (home) {
     add(path.join(home, '.gemini', 'antigravity'));
     add(path.join(home, 'AppData', 'Local', 'Programs', 'antigravity'));
@@ -1189,31 +1511,339 @@ function isPathUnderRoots(exePath, roots) {
   });
 }
 
-/** 收集当前进程的所有祖先 PID，重启时绝不误杀自己所在的终端或宿主链 */
-function collectAncestorPids() {
+function parsePosixPidParentMap(stdout) {
+  const parentByPid = new Map();
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s*$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    if (Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) && ppid >= 0) {
+      parentByPid.set(pid, ppid);
+    }
+  }
+  return parentByPid;
+}
+
+function collectAncestorPids(platform = process.platform, options = {}) {
   const ancestors = new Set();
-  let pid = process.ppid;
+  if (options && options._ancestorPids) {
+    for (const rawPid of options._ancestorPids) {
+      const n = Number(rawPid);
+      if (Number.isInteger(n) && n > 0) ancestors.add(n);
+    }
+  }
+
+  let darwinParentMap = null;
+  if (platform === 'darwin') {
+    darwinParentMap = new Map();
+    if (Array.isArray(options?._procs)) {
+      for (const proc of options._procs) {
+        const pidNum = Number(proc?.pid);
+        const ppidNum = Number(proc?.ppid ?? proc?.parentPid);
+        if (Number.isInteger(pidNum) && pidNum > 0 && Number.isInteger(ppidNum) && ppidNum >= 0) {
+          darwinParentMap.set(pidNum, ppidNum);
+        }
+      }
+    }
+    if (typeof options?._getParentPid !== 'function' && (process.platform === 'darwin' || typeof options?._execFileSync === 'function')) {
+      try {
+        const runExec = typeof options?._execFileSync === 'function' ? options._execFileSync : execFileSync;
+        const out = runExec('ps', ['-axo', 'pid=,ppid='], {
+          encoding: 'utf8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true
+        });
+        for (const [k, v] of parsePosixPidParentMap(out).entries()) {
+          darwinParentMap.set(k, v);
+        }
+      } catch {}
+    }
+  }
+
+  const selfPid = Number.isInteger(Number(options?.selfPid)) && Number(options.selfPid) > 0
+    ? Number(options.selfPid)
+    : process.pid;
+  let pid = Number.isInteger(Number(options?.selfPpid)) && Number(options.selfPpid) > 0
+    ? Number(options.selfPpid)
+    : ((platform === 'darwin' && darwinParentMap && darwinParentMap.has(selfPid))
+      ? darwinParentMap.get(selfPid)
+      : process.ppid);
   let guard = 0;
-  while (pid && pid > 0 && guard < 8) {
+  while (pid && pid > 0 && guard < 16) {
     ancestors.add(pid);
     let next = 0;
     try {
-      const out = execFileSync('powershell.exe', [
-        '-NoProfile', '-Command',
-        `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ParentProcessId`
-      ], { encoding: 'utf8', timeout: 4000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-      next = Number(String(out || '').trim()) || 0;
+      if (typeof options?._getParentPid === 'function') {
+        next = Number(options._getParentPid(pid)) || 0;
+      } else if (platform === 'darwin') {
+        next = (darwinParentMap && darwinParentMap.get(pid)) || 0;
+      } else if (platform === 'linux') {
+        if (process.platform === 'linux') {
+          const statRaw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+          const closeIdx = statRaw.lastIndexOf(')');
+          if (closeIdx > 0) {
+            const fields = statRaw.slice(closeIdx + 2).trim().split(/\s+/);
+            next = Number(fields[1]) || 0;
+          }
+        }
+      } else if (platform === 'win32' && process.platform === 'win32') {
+        const out = execFileSync('powershell.exe', [
+          '-NoProfile', '-Command',
+          `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ParentProcessId`
+        ], { encoding: 'utf8', timeout: 4000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+        next = Number(String(out || '').trim()) || 0;
+      }
     } catch { next = 0; }
-    if (!next || ancestors.has(next)) break;
+    if (!next || next <= 1 || ancestors.has(next)) break;
     pid = next;
     guard++;
   }
   return ancestors;
 }
 
-function queryWindowsProcessesSync(names) {
+function normalizeMacPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  const cleaned = rawPath.trim().replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\//.test(cleaned)) {
+    const drive = cleaned.slice(0, 2);
+    const rest = path.posix.resolve(cleaned.slice(2));
+    const joined = `${drive}${rest}`;
+    return joined.length > 3 ? joined.replace(/\/+$/, '') : joined;
+  }
+  const resolved = path.posix.resolve(cleaned);
+  return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+}
+
+function extractMacAppBundleRoot(rawPath) {
+  const norm = normalizeMacPath(rawPath);
+  if (!norm) return '';
+  const m = norm.match(/^(.*?\.app)(?:\/Contents(?:\/.*)?|\/)?$/i);
+  return m ? m[1] : '';
+}
+
+function isMacCliBinaryPath(rawPath) {
+  const norm = normalizeMacPath(rawPath);
+  if (!norm) return false;
+  return path.posix.basename(norm).toLowerCase() === 'agy';
+}
+
+function isMacLanguageServerBinaryPath(rawPath) {
+  const norm = normalizeMacPath(rawPath);
+  if (!norm) return false;
+  const low = norm.toLowerCase();
+  const base = path.posix.basename(low);
+  if (base === 'language_server') {
+    return (
+      low.endsWith('/contents/resources/bin/language_server') ||
+      low.endsWith('/contents/resources/app/extensions/antigravity/bin/language_server') ||
+      low.endsWith('/resources/bin/language_server')
+    );
+  }
+  if (/^language_server_(?:macos|darwin)(?:_[a-z0-9]+)?$/.test(base)) {
+    return (
+      low.includes('/contents/resources/app/extensions/antigravity/bin/') ||
+      low.includes('/contents/resources/bin/') ||
+      low.includes('/resources/app/extensions/antigravity/bin/') ||
+      low.includes('/resources/bin/')
+    );
+  }
+  return false;
+}
+
+function isMacPathUnderRoot(procNormPath, rootNormPath) {
+  if (!procNormPath || !rootNormPath) return false;
+  const p = procNormPath.toLowerCase();
+  const r = rootNormPath.toLowerCase();
+  return p === r || p.startsWith(`${r}/`);
+}
+
+function resolveMacTargetScope(options = {}) {
+  const rootsSet = new Set();
+  const exactLsPaths = new Set();
+  const exactCliPaths = new Set();
+  const includeCli = options?.includeCli !== false;
+
+  const addRoot = (rawPath) => {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return;
+    const bundleRoot = extractMacAppBundleRoot(rawPath);
+    const norm = bundleRoot || normalizeMacPath(rawPath);
+    if (norm) rootsSet.add(norm);
+  };
+
+  const addTargetPath = (rawPath, explicitId = null) => {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return;
+    const norm = normalizeMacPath(rawPath);
+    if (!norm) return;
+    if (explicitId === 'cli' || isMacCliBinaryPath(norm)) {
+      if (includeCli) exactCliPaths.add(norm.toLowerCase());
+      return;
+    }
+    exactLsPaths.add(norm.toLowerCase());
+    const bundleRoot = extractMacAppBundleRoot(norm);
+    if (bundleRoot) {
+      rootsSet.add(bundleRoot);
+    } else {
+      const parentDir = path.posix.dirname(norm);
+      if (parentDir && parentDir !== '/') rootsSet.add(parentDir);
+    }
+  };
+
+  let hasExplicitScope = false;
+
+  if (Array.isArray(options.targets) && options.targets.length > 0) {
+    hasExplicitScope = true;
+    for (const t of options.targets) {
+      if (t && typeof t.path === 'string' && t.path.trim()) {
+        addTargetPath(t.path, t.id || null);
+      }
+    }
+  }
+  if (Array.isArray(options.knownPaths) && options.knownPaths.length > 0) {
+    hasExplicitScope = true;
+    for (const p of options.knownPaths) {
+      addTargetPath(p);
+    }
+  }
+  for (const key of ['hostDir', 'appBundlePath', 'installRoot', 'asarPath']) {
+    if (typeof options[key] === 'string' && options[key].trim()) {
+      hasExplicitScope = true;
+      addRoot(options[key]);
+    }
+  }
+
+  if (includeCli && typeof options.homeDir === 'string' && options.homeDir.trim()) {
+    const normHome = normalizeMacPath(options.homeDir);
+    if (normHome) {
+      exactCliPaths.add(`${normHome}/.local/bin/agy`.toLowerCase());
+      exactCliPaths.add(`${normHome}/.gemini/bin/agy`.toLowerCase());
+    }
+  }
+
+  if (!hasExplicitScope) {
+    addRoot(process.env.AG_APP_DIR);
+    addRoot(process.env.AG_HOST_DIR);
+    try {
+      const execNorm = normalizeMacPath(process.execPath || '');
+      if (execNorm && /antigravity/i.test(execNorm)) {
+        const execBundle = extractMacAppBundleRoot(execNorm);
+        if (execBundle) addRoot(execBundle);
+      }
+    } catch {}
+    try {
+      const resolvedTargets = resolveTargetBinaries({ ...options, platform: 'darwin' });
+      for (const t of resolvedTargets) {
+        if (t && typeof t.path === 'string' && t.path.trim()) {
+          addTargetPath(t.path, t.id || null);
+        }
+      }
+    } catch {}
+    const hasIsolationSignal = Boolean(
+      options.backupDir ||
+      options.enhanceBackupDir ||
+      resolveEnhanceStateDir(options) ||
+      options.skipProcessCheck ||
+      process.env.NODE_TEST_CONTEXT
+    );
+    if (rootsSet.size === 0 && !hasIsolationSignal) {
+      const home = options.homeDir || os.homedir();
+      for (const candidate of [
+        '/Applications/Antigravity.app',
+        path.posix.join(normalizeMacPath(home), 'Applications', 'Antigravity.app'),
+        '/Applications/Antigravity IDE.app',
+        path.posix.join(normalizeMacPath(home), 'Applications', 'Antigravity IDE.app'),
+        '/Applications/Google Antigravity.app',
+        path.posix.join(normalizeMacPath(home), 'Applications', 'Google Antigravity.app')
+      ]) {
+        addRoot(candidate);
+      }
+    }
+    if (includeCli && !hasIsolationSignal) {
+      const home = normalizeMacPath(options.homeDir || os.homedir());
+      if (home) {
+        exactCliPaths.add(`${home}/.local/bin/agy`.toLowerCase());
+        exactCliPaths.add(`${home}/.gemini/bin/agy`.toLowerCase());
+      }
+      exactCliPaths.add('/opt/homebrew/bin/agy');
+      exactCliPaths.add('/usr/local/bin/agy');
+    }
+  }
+
+  return {
+    roots: [...rootsSet],
+    exactLsPaths,
+    exactCliPaths,
+    hasExplicitScope
+  };
+}
+
+function isExactMacTargetProcess(procPath, scope, includeCli = false) {
+  const norm = normalizeMacPath(procPath);
+  if (!norm) return false;
+  const low = norm.toLowerCase();
+  if (isMacCliBinaryPath(norm)) {
+    if (!includeCli) return false;
+    if (scope && scope.exactCliPaths && scope.exactCliPaths.has(low)) return true;
+    if (scope && Array.isArray(scope.roots) && scope.roots.some((r) => isMacPathUnderRoot(norm, r))) {
+      return true;
+    }
+    if (!scope || !scope.hasExplicitScope) {
+      return (
+        /\/(?:\.local|\.gemini)\/bin\/agy$/i.test(norm) ||
+        low === '/opt/homebrew/bin/agy' ||
+        low === '/usr/local/bin/agy'
+      );
+    }
+    return false;
+  }
+
+  const isKnownLsBinary = isMacLanguageServerBinaryPath(norm)
+    || isExactMacLanguageServerProcess(norm)
+    || Boolean(scope && scope.exactLsPaths && scope.exactLsPaths.has(low));
+  if (!isKnownLsBinary) return false;
+
+  if (scope && (scope.roots.length > 0 || scope.exactLsPaths.size > 0)) {
+    if (scope.exactLsPaths.has(low)) return true;
+    return scope.roots.some((r) => isMacPathUnderRoot(norm, r));
+  }
+  return !scope?.hasExplicitScope;
+}
+
+function killMatchedMacProcesses(procs, options = {}) {
+  const includeCli = options?.includeCli !== false;
+  const selfPid = Number.isInteger(Number(options?.selfPid)) && Number(options.selfPid) > 0
+    ? Number(options.selfPid)
+    : process.pid;
+  const ancestors = collectAncestorPids('darwin', { ...options, _procs: procs });
+  const scope = resolveMacTargetScope({ ...options, includeCli });
+  const explicitPids = Array.isArray(options?.targetPids) && options.targetPids.length > 0
+    ? new Set(options.targetPids.map(Number).filter((n) => Number.isInteger(n) && n > 0))
+    : null;
+  const killFn = typeof options?._kill === 'function' ? options._kill : (pid, sig) => process.kill(pid, sig);
+  const killed = [];
+  for (const p of Array.isArray(procs) ? procs : []) {
+    if (!p || !Number.isInteger(Number(p.pid)) || Number(p.pid) <= 0) continue;
+    const pid = Number(p.pid);
+    if (pid === selfPid || ancestors.has(pid)) continue;
+    if (explicitPids && !explicitPids.has(pid)) continue;
+    if (isExactMacTargetProcess(p.path, scope, includeCli)) {
+      try {
+        killFn(pid, 'SIGTERM');
+        killed.push(`${path.posix.basename(normalizeMacPath(p.path))}#${pid}`);
+      } catch {}
+    }
+  }
+  lsProcCache.clear();
+  return { ok: true, killed, scannedRoots: scope.roots.length, skippedSelfTree: ancestors.size };
+}
+
+function queryWindowsProcessesSync(names, options = {}) {
+  if (typeof options?._queryWindowsProcessesSync === 'function') {
+    return options._queryWindowsProcessesSync(names);
+  }
   const filter = names.map(n => `Name='${n}'`).join(' or ');
-  const script = `Get-CimInstance Win32_Process -Filter "${filter}" | Select-Object ProcessId,Name,ExecutablePath | ConvertTo-Json -Compress`;
+  const script = `Get-CimInstance Win32_Process -Filter "${filter}" | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress`;
   try {
     const raw = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
       encoding: 'utf8',
@@ -1225,6 +1855,7 @@ function queryWindowsProcessesSync(names) {
     const list = Array.isArray(parsed) ? parsed : [parsed];
     return list.map(item => ({
       pid: Number(item?.ProcessId) || 0,
+      parentPid: Number(item?.ParentProcessId) || 0,
       name: String(item?.Name || ''),
       exePath: String(item?.ExecutablePath || '')
     })).filter(item => item.pid > 0);
@@ -1233,13 +1864,76 @@ function queryWindowsProcessesSync(names) {
   }
 }
 
-/** 精确命中：映像名在白名单 + 可执行文件路径落在 Antigravity 根目录内 + 不是当前进程祖先 */
-function selectWindowsTargetProcesses(images, roots, ancestors) {
+function filterWindowsMatchedTargets(matched, options = {}) {
+  const explicitPids = Array.isArray(options?.targetPids)
+    ? new Set(options.targetPids.map(Number).filter(n => Number.isInteger(n) && n > 0))
+    : null;
+  if (explicitPids && explicitPids.size > 0) {
+    return matched.filter(item => explicitPids.has(item.pid));
+  }
+  const parentPid = Number(options?.parentPid || 0);
+  if (Number.isInteger(parentPid) && parentPid > 0) {
+    const childMatches = matched.filter(item => Number(item.parentPid) === parentPid);
+    if (childMatches.length > 0 || options?.onlyCurrentHostChildren === true) {
+      return childMatches;
+    }
+  }
+  return matched;
+}
+
+function selectWindowsTargetProcesses(images, roots, ancestors, options = {}) {
   const wanted = new Set(images.map(i => i.toLowerCase()));
-  return queryWindowsProcessesSync(WINDOWS_LS_IMAGES.filter(n => wanted.has(n.toLowerCase())))
+  const matched = queryWindowsProcessesSync(WINDOWS_LS_IMAGES.filter(n => wanted.has(n.toLowerCase())), options)
     .filter(item => wanted.has(item.name.toLowerCase()))
     .filter(item => isPathUnderRoots(item.exePath, roots))
     .filter(item => !ancestors.has(item.pid));
+  return filterWindowsMatchedTargets(matched, options);
+}
+
+function partitionWindowsTargetProcesses(images, roots, ancestors, options = {}) {
+  const wanted = new Set(images.map(i => i.toLowerCase()));
+  const matched = filterWindowsMatchedTargets(
+    queryWindowsProcessesSync(WINDOWS_LS_IMAGES.filter(n => wanted.has(n.toLowerCase())), options)
+      .filter(item => wanted.has(item.name.toLowerCase()))
+      .filter(item => isPathUnderRoots(item.exePath, roots)),
+    options
+  );
+  const immediate = [];
+  const deferredAncestorLs = [];
+  for (const item of matched) {
+    if (!ancestors.has(item.pid)) {
+      immediate.push(item);
+    } else if (item.name.toLowerCase() !== 'agy.exe') {
+      deferredAncestorLs.push(item);
+    }
+  }
+  return { immediate, deferredAncestorLs };
+}
+
+function scheduleDeferredWindowsPidTermination(pid) {
+  const numericPid = Number(pid);
+  if (!Number.isInteger(numericPid) || numericPid <= 0) return false;
+  try {
+    const timer = setTimeout(() => {
+      try {
+        execFile('taskkill.exe', ['/F', '/PID', String(numericPid)], {
+          encoding: 'utf8',
+          timeout: 4000,
+          windowsHide: true
+        }, (err) => {
+          if (err) {
+            try { process.kill(numericPid); } catch {}
+          }
+        });
+      } catch {
+        try { process.kill(numericPid); } catch {}
+      }
+    }, 250);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function terminateWindowsPid(pid) {
@@ -1252,7 +1946,6 @@ function terminateWindowsPid(pid) {
     });
     return true;
   } catch {
-    // 优雅关闭失败再强制结束同一个 PID，绝不扩大到映像名
     try {
       execFileSync('taskkill.exe', ['/F', '/PID', String(pid)], {
         encoding: 'utf8',
@@ -1267,93 +1960,136 @@ function terminateWindowsPid(pid) {
   }
 }
 
-function restartLanguageServers(options = {}) {
+function killMatchedLinuxProcesses(procs, options = {}) {
   const includeCli = options?.includeCli !== false;
-  if (process.platform === 'darwin') {
-    const procs = listMacProcessesSync();
-    const killed = [];
-    for (const p of procs) {
-      if (isExactMacLanguageServerProcess(p.path)) {
-        try {
-          process.kill(p.pid, 'SIGTERM');
-          killed.push(`${path.basename(p.path)}#${p.pid}`);
-        } catch {}
-      }
+  const knownPaths = Array.isArray(options?.knownPaths)
+    ? options.knownPaths
+    : collectKnownLinuxTargetPaths({ ...options, includeCli });
+  const ancestors = collectAncestorPids('linux');
+  const killFn = typeof options?._kill === 'function' ? options._kill : (pid, sig) => process.kill(pid, sig);
+  const killed = [];
+  for (const p of procs) {
+    if (!p || p.pid === process.pid || ancestors.has(p.pid)) continue;
+    if (isExactLinuxLanguageServerProcess(p.path, knownPaths, includeCli)) {
+      try {
+        killFn(p.pid, 'SIGTERM');
+        killed.push(`${path.basename(p.path)}#${p.pid}`);
+      } catch {}
     }
-    lsProcCache = { ts: 0, running: false, startTimeMs: null };
-    return { ok: true, killed };
   }
-  if (process.platform !== 'win32') {
-    return { ok: false, killed: [], error: '仅支持 Windows / macOS 平台重启后台语言服务' };
+  lsProcCache.clear();
+  return { ok: true, killed };
+}
+
+function restartLanguageServers(options = {}) {
+  const platform = options?.platform || process.platform;
+  const includeCli = options?.includeCli !== false;
+  if (platform === 'darwin') {
+    const procs = typeof options?._listMacProcessesSync === 'function'
+      ? options._listMacProcessesSync()
+      : listMacProcessesSync();
+    return killMatchedMacProcesses(procs, options);
+  }
+  if (platform === 'linux') {
+    const procs = typeof options?._listLinuxProcessesSync === 'function'
+      ? options._listLinuxProcessesSync()
+      : listLinuxProcessesSync();
+    return killMatchedLinuxProcesses(procs, options);
+  }
+  if (platform !== 'win32') {
+    return { ok: false, killed: [], error: '仅支持 Windows / macOS / Linux 平台重启后台语言服务' };
   }
   const images = includeCli
     ? ['language_server.exe', 'language_server_windows_x64.exe', 'agy.exe']
     : ['language_server.exe', 'language_server_windows_x64.exe'];
-  const roots = resolveAntigravityRoots();
-  const ancestors = collectAncestorPids();
-  const targets = selectWindowsTargetProcesses(images, roots, ancestors);
+  const roots = resolveAntigravityRoots(options);
+  const ancestors = collectAncestorPids('win32', options);
+  const targets = selectWindowsTargetProcesses(images, roots, ancestors, options);
   const killed = [];
+  const terminateFn = typeof options?._terminateWindowsPid === 'function'
+    ? options._terminateWindowsPid
+    : terminateWindowsPid;
   for (const target of targets) {
-    if (terminateWindowsPid(target.pid)) killed.push(`${target.name}#${target.pid}`);
+    if (terminateFn(target.pid)) killed.push(`${target.name}#${target.pid}`);
   }
-  lsProcCache = { ts: 0, running: false, startTimeMs: null };
+  lsProcCache.clear();
   return { ok: true, killed, scannedRoots: roots.length, skippedSelfTree: ancestors.size };
 }
 
 async function restartLanguageServersAsync(options = {}) {
+  const platform = options?.platform || process.platform;
   const includeCli = options?.includeCli !== false;
-  if (process.platform === 'darwin') {
-    const procs = await listMacProcessesAsync();
-    const killed = [];
-    for (const p of procs) {
-      if (isExactMacLanguageServerProcess(p.path)) {
-        try {
-          process.kill(p.pid, 'SIGTERM');
-          killed.push(`${path.basename(p.path)}#${p.pid}`);
-        } catch {}
-      }
-    }
-    lsProcCache = { ts: 0, running: false, startTimeMs: null };
-    return { ok: true, killed };
+  if (platform === 'darwin') {
+    const procs = typeof options?._listMacProcessesAsync === 'function'
+      ? await options._listMacProcessesAsync()
+      : await listMacProcessesAsync();
+    return killMatchedMacProcesses(procs, options);
   }
-  if (process.platform !== 'win32') {
-    return { ok: false, killed: [], error: '仅支持 Windows / macOS 平台重启后台语言服务' };
+  if (platform === 'linux') {
+    const procs = typeof options?._listLinuxProcessesAsync === 'function'
+      ? await options._listLinuxProcessesAsync()
+      : await listLinuxProcessesAsync();
+    const explicitPids = Array.isArray(options?.targetPids) && options.targetPids.length > 0
+      ? new Set(options.targetPids.map(Number).filter(n => Number.isInteger(n) && n > 0))
+      : null;
+    const filteredProcs = explicitPids ? procs.filter(p => explicitPids.has(p.pid)) : procs;
+    return killMatchedLinuxProcesses(filteredProcs, options);
+  }
+  if (platform !== 'win32') {
+    return { ok: false, killed: [], error: '仅支持 Windows / macOS / Linux 平台重启后台语言服务' };
   }
   const images = includeCli
     ? ['language_server.exe', 'language_server_windows_x64.exe', 'agy.exe']
     : ['language_server.exe', 'language_server_windows_x64.exe'];
-  const roots = resolveAntigravityRoots();
-  const ancestors = collectAncestorPids();
-  const targets = selectWindowsTargetProcesses(images, roots, ancestors);
+  const roots = resolveAntigravityRoots(options);
+  const ancestors = collectAncestorPids('win32', options);
+  const { immediate: targets, deferredAncestorLs } = partitionWindowsTargetProcesses(images, roots, ancestors, options);
   const killed = [];
-  await Promise.all(targets.map((target) => new Promise((resolve) => {
-    const pid = String(target.pid);
-    execFile('taskkill.exe', ['/PID', pid], {
-      encoding: 'utf8',
-      timeout: 4000,
-      windowsHide: true
-    }, (err) => {
-      if (!err) {
+  if (typeof options?._terminateWindowsPid === 'function') {
+    for (const target of targets) {
+      if (await Promise.resolve(options._terminateWindowsPid(target.pid))) {
         killed.push(`${target.name}#${target.pid}`);
-        resolve();
-        return;
       }
-      execFile('taskkill.exe', ['/F', '/PID', pid], {
+    }
+  } else {
+    await Promise.all(targets.map((target) => new Promise((resolve) => {
+      const pid = String(target.pid);
+      execFile('taskkill.exe', ['/PID', pid], {
         encoding: 'utf8',
         timeout: 4000,
         windowsHide: true
-      }, (forceErr) => {
-        if (!forceErr) killed.push(`${target.name}#${target.pid}`);
-        resolve();
+      }, (err) => {
+        if (!err) {
+          killed.push(`${target.name}#${target.pid}`);
+          resolve();
+          return;
+        }
+        execFile('taskkill.exe', ['/F', '/PID', pid], {
+          encoding: 'utf8',
+          timeout: 4000,
+          windowsHide: true
+        }, (forceErr) => {
+          if (!forceErr) killed.push(`${target.name}#${target.pid}`);
+          resolve();
+        });
       });
-    });
-  })));
-  lsProcCache = { ts: 0, running: false, startTimeMs: null };
-  return { ok: true, killed, scannedRoots: roots.length, skippedSelfTree: ancestors.size };
+    })));
+  }
+  let deferred = false;
+  for (const target of deferredAncestorLs) {
+    if (scheduleDeferredWindowsPidTermination(target.pid)) {
+      killed.push(`${target.name}#${target.pid}:deferred`);
+      deferred = true;
+    }
+  }
+  lsProcCache.clear();
+  return { ok: true, killed, deferred, scannedRoots: roots.length, skippedSelfTree: ancestors.size };
 }
 
 function getEnhanceBackupPath(targetPath, options = {}) {
-  const dir = options.enhanceBackupDir || path.join(contextUnlock.getUnlockBackupDir(options.backupDir), 'enhance');
+  const effectiveStateDir = resolveEnhanceStateDir(options);
+  const fallbackBackupDir = options.backupDir || (effectiveStateDir ? path.join(effectiveStateDir, 'backups', 'context-unlock') : undefined);
+  const dir = options.enhanceBackupDir || path.join(contextUnlock.getUnlockBackupDir(fallbackBackupDir), 'enhance');
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const key = path.basename(targetPath).replace(/[^a-zA-Z0-9._-]+/g, '_');
   const legacyBak = `${targetPath}.bak`;
@@ -1364,18 +2100,15 @@ function getEnhanceBackupPath(targetPath, options = {}) {
   return managedBak;
 }
 
-// ============================================================================
-// 状态查询与统一协调应用（系统提示词 + 中文标题 + 统一上下文窗口委托）
-// ============================================================================
-
 const binaryInspectCache = new Map();
 
-function invalidateBinaryCache(targetPath) {
+function invalidateBinaryCache(targetPath, options = {}) {
   if (!targetPath) {
     binaryInspectCache.clear();
     return;
   }
-  binaryInspectCache.delete(path.resolve(targetPath).toLowerCase());
+  const platform = typeof options === 'string' ? options : (options?.platform || process.platform);
+  binaryInspectCache.delete(normalizeBinaryCacheKey(targetPath, platform));
 }
 
 function yieldEventLoop() {
@@ -1383,7 +2116,7 @@ function yieldEventLoop() {
 }
 
 function canPersistEnhancePreference(options = {}) {
-  if (options && typeof options.stateDir === 'string' && options.stateDir.trim()) return true;
+  if (resolveEnhanceStateDir(options)) return true;
   if (options && options.homeDir && options.localAppData) return true;
   const hasIsolationContext = Boolean(
     options.backupDir ||
@@ -1397,11 +2130,12 @@ function canPersistEnhancePreference(options = {}) {
 }
 
 function readSavedEnhancePreference(options = {}) {
-  if (!canPersistEnhancePreference(options)) {
+  const normalizedOptions = normalizeEnhanceStateOptions(options);
+  if (!canPersistEnhancePreference(normalizedOptions)) {
     return null;
   }
   try {
-    const cfg = loadModulesConfig(options);
+    const cfg = loadModulesConfig(normalizedOptions);
     const enh = cfg?.modules?.enhance;
     if (!enh || typeof enh !== 'object') return null;
     const promptTier = [0, 1, 2, 3, 4].includes(enh.promptTier) ? enh.promptTier : null;
@@ -1421,11 +2155,15 @@ function readSavedEnhancePreference(options = {}) {
 }
 
 function saveSavedEnhancePreference(pref, options = {}) {
-  if (!canPersistEnhancePreference(options)) {
+  const normalizedOptions = normalizeEnhanceStateOptions(options);
+  if (!canPersistEnhancePreference(normalizedOptions)) {
     return false;
   }
   try {
-    const cfg = loadModulesConfig(options);
+    const cfg = loadModulesConfig(normalizedOptions);
+    if (!cfg || cfg.__configCorrupted) {
+      return false;
+    }
     const prev = cfg.modules.enhance || {};
     const mergedBuilds = Object.assign({}, prev.targetBuilds || {}, pref.targetBuilds || {});
     cfg.modules.enhance = {
@@ -1434,14 +2172,14 @@ function saveSavedEnhancePreference(pref, options = {}) {
       lastAppliedAt: pref.lastAppliedAt || new Date().toISOString(),
       targetBuilds: mergedBuilds
     };
-    saveModulesConfig(cfg, options);
+    saveModulesConfig(cfg, normalizedOptions);
     return true;
   } catch {
     return false;
   }
 }
 
-function buildInspectedResultFromBuffer(target, buf, st, bakExists, statSig, unlockSummary) {
+function buildInspectedResultFromBuffer(target, buf, st, bakExists, statSig, unlockSummary, options = {}) {
   const templates = parsePeEmbedTemplates(buf);
   const promptTier = detectPromptTier(templates, buf);
   const titleInfo = inspectChineseTitleRules(buf);
@@ -1477,7 +2215,7 @@ function buildInspectedResultFromBuffer(target, buf, st, bakExists, statSig, unl
     error: null
   };
   if (statSig) {
-    binaryInspectCache.set(path.resolve(target.path).toLowerCase(), { statSig, result });
+    binaryInspectCache.set(normalizeBinaryCacheKey(target.path, options?.platform || process.platform), { statSig, result });
   }
   return result;
 }
@@ -1532,7 +2270,7 @@ function inspectSingleBinary(target, options = {}) {
   const exists = fs.existsSync(target.path);
   const bakPath = getEnhanceBackupPath(target.path, options);
   const bakExists = fs.existsSync(bakPath) || fs.existsSync(`${target.path}.bak`);
-  const cacheKey = path.resolve(target.path).toLowerCase();
+  const cacheKey = normalizeBinaryCacheKey(target.path, options?.platform || process.platform);
 
   if (!exists) {
     binaryInspectCache.delete(cacheKey);
@@ -1560,7 +2298,14 @@ function inspectSingleBinary(target, options = {}) {
     let unlockSummary = null;
     if (target.id === 'desktop' || target.id === 'cli' || target.id === 'custom') {
       try {
-        const ua = contextUnlock.analyzeBinary(target.path, { backupDir: options.backupDir });
+        const ua = contextUnlock.analyzeBinary(target.path, {
+          backupDir: options.backupDir,
+          preloadedBuf: buf,
+          preloadedStats: st,
+          skipSha256: true,
+          skipProcessCheck: true,
+          forceRefresh: options.forceRefresh === true
+        });
         unlockSummary = {
           status: ua.status,
           configuredMode: ua.configuredMode,
@@ -1569,7 +2314,7 @@ function inspectSingleBinary(target, options = {}) {
         };
       } catch {}
     }
-    return buildInspectedResultFromBuffer(target, buf, st, bakExists, statSig, unlockSummary);
+    return buildInspectedResultFromBuffer(target, buf, st, bakExists, statSig, unlockSummary, options);
   } catch (err) {
     return makeErrorBinaryResult(target, bakExists, err);
   }
@@ -1579,7 +2324,7 @@ async function inspectSingleBinaryAsync(target, options = {}) {
   const exists = fs.existsSync(target.path);
   const bakPath = getEnhanceBackupPath(target.path, options);
   const bakExists = fs.existsSync(bakPath) || fs.existsSync(`${target.path}.bak`);
-  const cacheKey = path.resolve(target.path).toLowerCase();
+  const cacheKey = normalizeBinaryCacheKey(target.path, options?.platform || process.platform);
 
   if (!exists) {
     binaryInspectCache.delete(cacheKey);
@@ -1637,7 +2382,7 @@ async function inspectSingleBinaryAsync(target, options = {}) {
       } catch {}
     }
     await yieldEventLoop();
-    return buildInspectedResultFromBuffer(target, buf, st, bakExists, statSig, unlockSummary);
+    return buildInspectedResultFromBuffer(target, buf, st, bakExists, statSig, unlockSummary, options);
   } catch (err) {
     return makeErrorBinaryResult(target, bakExists, err);
   }
@@ -1652,14 +2397,14 @@ function finalizeEnhanceStatus(platform, arch, binaries, procInfo, options = {})
   const promptTier = primary ? primary.promptTier : 0;
   const chineseTitleMode = primary ? (primary.chineseTitleMode || 'en') : 'en';
   const chineseTitleMeta = CHINESE_TITLE_META[chineseTitleMode] || CHINESE_TITLE_META.en;
-  const extCfg = contextUnlock.readExternalContextConfig(options);
-  const savedConfig = readSavedEnhancePreference(options);
+  const normalizedOptions = normalizeEnhanceStateOptions(options);
+  const extCfg = contextUnlock.readExternalContextConfig(normalizedOptions);
+  const savedConfig = readSavedEnhancePreference(normalizedOptions);
 
   const targetsConsistent = existing.length <= 1 || existing.every(
     (b) => b.promptTier === promptTier && b.chineseTitleMode === chineseTitleMode
   );
 
-  // 分析磁盘状态、保存配置、PE 构建升级与进程启动时间的关系
   const languageServerRunning = Boolean(procInfo?.running);
   const processStartTimeMs = procInfo?.startTimeMs || null;
   const maxFileMtimeMs = existing.reduce((m, b) => Math.max(m, Number(b.fileMtimeMs || 0)), 0);
@@ -1716,7 +2461,7 @@ function finalizeEnhanceStatus(platform, arch, binaries, procInfo, options = {})
     arch,
     binaries,
     promptTiersMeta: PROMPT_TIER_META,
-    hallucinationNote: '说明：「防幻觉/精简」仅验证补丁模板已安全写入客户端内核；模板本身不能保证模型在每次回答时不犯错，具体效果需结合真实会话验证。',
+    hallucinationNote: '说明：「防幻觉/精简」仅验证补丁模板已安全写入客户端内核. 模板本身不能保证模型在每次回答时不犯错，具体效果需结合真实会话验证.',
     savedConfig,
     summary: {
       installedCount: existing.length,
@@ -1748,22 +2493,19 @@ function finalizeEnhanceStatus(platform, arch, binaries, procInfo, options = {})
     }
   };
   if (platform === 'darwin') {
-    res.macosSignatureWarning = 'macOS 修改 language_server 二进制会破坏官方 Hardened Runtime 签名，运行中可能因 Code Signature Invalid 触发 SIGKILL 闪退；默认关闭，建议还原并重装客户端后执行 codesign -vvv --deep --strict 验签。';
+    res.macosSignatureWarning = 'macOS 修改 language_server 二进制会破坏官方 Hardened Runtime 签名，运行中可能因 Code Signature Invalid 触发 SIGKILL 闪退. 默认关闭，建议还原并重装客户端后执行 codesign -vvv --deep --strict 验签.';
   }
   return res;
 }
 
 function isSupportedEnhancePlatform(platform, arch) {
   if (platform === 'win32' && arch === 'x64') return true;
-  if (platform === 'darwin' && arch === 'arm64') return true;
+  if (platform === 'darwin' && (arch === 'arm64' || arch === 'x64')) return true;
   return false;
 }
 
 function getUnsupportedEnhanceReason(platform, arch) {
-  if (platform === 'darwin' && arch !== 'arm64') {
-    return `系统提示词精简与中文标题内核原位补丁目前仅完成 Windows x64 与 Apple Silicon (macOS arm64) 验证，暂不支持 Intel Mac (${arch})`;
-  }
-  return '系统提示词精简与中文标题内核原位补丁目前仅支持 Windows x64 与 Apple Silicon (macOS arm64) 客户端';
+  return `系统提示词精简与中文标题内核原位补丁目前仅支持 Windows x64 与 macOS (arm64 / x86-64) 客户端（当前: ${platform}/${arch}）`;
 }
 
 function getEnhanceStatus(options = {}) {
@@ -1780,7 +2522,7 @@ function getEnhanceStatus(options = {}) {
       summary: null
     };
     if (platform === 'darwin') {
-      out.macosSignatureWarning = 'macOS 修改 language_server 二进制会破坏官方 Hardened Runtime 签名，运行中可能因 Code Signature Invalid 触发 SIGKILL 闪退；相关功能默认关闭，如已修改建议还原并重装官方客户端后执行 codesign -vvv --deep --strict 验签。';
+      out.macosSignatureWarning = 'macOS 修改 language_server 二进制会破坏官方 Hardened Runtime 签名，运行中可能因 Code Signature Invalid 触发 SIGKILL 闪退. 相关功能默认关闭，如已修改建议还原并重装官方客户端后执行 codesign -vvv --deep --strict 验签.';
     }
     return out;
   }
@@ -1812,7 +2554,7 @@ async function getEnhanceStatusAsync(options = {}) {
       summary: null
     };
     if (platform === 'darwin') {
-      out.macosSignatureWarning = 'macOS 修改 language_server 二进制会破坏官方 Hardened Runtime 签名，运行中可能因 Code Signature Invalid 触发 SIGKILL 闪退；相关功能默认关闭，如已修改建议还原并重装官方客户端后执行 codesign -vvv --deep --strict 验签。';
+      out.macosSignatureWarning = 'macOS 修改 language_server 二进制会破坏官方 Hardened Runtime 签名，运行中可能因 Code Signature Invalid 触发 SIGKILL 闪退. 相关功能默认关闭，如已修改建议还原并重装官方客户端后执行 codesign -vvv --deep --strict 验签.';
     }
     return out;
   }
@@ -1844,14 +2586,12 @@ function validateEnhanceApplyInputs(payload = {}, options = {}) {
     return { ok: false, error: `无效的中文标题补丁参数: ${payload.chineseTitle}` };
   }
 
-  // 若携带 contextMode 或 contextLimitTokens，统一通过 contextUnlock 引擎应用，绝不再维护第二套竞争上下文门禁
   const hasContextRequest = payload.contextMode !== undefined && payload.contextMode !== null && payload.contextMode !== '';
   const restartRequested = payload.restartLanguageServer === true;
   if (promptTier === null && chineseTitle === null && !hasContextRequest && !restartRequested) {
     return { ok: false, error: '未指定要应用的提示词档位、中文标题或上下文设置' };
   }
 
-  // 防止测试/隔离调用错传单数路径键或漏传 targets 时误落至本机真实安装目录
   const typoTargetKey = ['targetPath', 'binPath', 'binaryPath', 'filePath', 'target'].find(
     (k) => (options && options[k]) || (payload && payload[k])
   );
@@ -1866,7 +2606,7 @@ function validateEnhanceApplyInputs(payload = {}, options = {}) {
     options.backupDir ||
     options.enhanceBackupDir ||
     options.homeDir ||
-    options.stateDir ||
+    resolveEnhanceStateDir(options) ||
     options.skipProcessCheck ||
     process.env.NODE_TEST_CONTEXT
   );
@@ -1960,9 +2700,27 @@ function recordEnhancePreferenceFromStatus(promptTier, chineseTitle, targetBuild
   }, options);
 }
 
-/**
- * 统一应用提示词档位、中文标题与（可选）统一上下文窗口设置（同步版，供 CLI 与现有同步单测兼容）
- */
+function readFileHeaderBytesSync(filePath, maxBytes = 4096) {
+  if (fs.readFileSync !== ORIG_ENHANCE_FS_READ_SYNC) {
+    return fs.readFileSync(filePath).subarray(0, maxBytes);
+  }
+  const st = fs.statSync(filePath);
+  const len = Math.min(maxBytes, Math.max(0, st.size));
+  const head = Buffer.allocUnsafe(len);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    let read = 0;
+    while (read < len) {
+      const n = fs.readSync(fd, head, read, len - read, read);
+      if (n <= 0) break;
+      read += n;
+    }
+    return read === len ? head : head.subarray(0, read);
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
+
 function applyEnhancePatch(payload = {}, options = {}) {
   const checked = validateEnhanceApplyInputs(payload, options);
   if (!checked.ok) return checked;
@@ -1982,49 +2740,104 @@ function applyEnhancePatch(payload = {}, options = {}) {
           const origDiskBuf = fs.readFileSync(target.path);
           const curTemplates = parsePeEmbedTemplates(origDiskBuf);
           const curTier = detectPromptTier(curTemplates, origDiskBuf);
+          const curTitleInfo = chineseTitle !== null ? inspectChineseTitleRules(origDiskBuf) : null;
           const peSum = parsePeSectionSummary(origDiskBuf);
           if (peSum?.peBuildKey) targetBuilds[target.id] = peSum.peBuildKey;
 
           let bakBuf = null;
+          let bakPreparedFresh = false;
           if (!fs.existsSync(bakPath)) {
             const cleanStockBuf = Buffer.from(origDiskBuf);
             if (curTier === 0) {
               applyChineseTitlePatchToBuffer(cleanStockBuf, false);
             }
-            fs.writeFileSync(bakPath, cleanStockBuf);
+            writeFileAtomicFsyncSync(bakPath, cleanStockBuf);
             bakBuf = cleanStockBuf;
+            bakPreparedFresh = true;
             logs.push(`[备份] 已创建纯净提示词备份: ${path.basename(bakPath)}`);
-          } else {
-            const existingBak = fs.readFileSync(bakPath);
-            if (isSamePeBuild(origDiskBuf, existingBak)) {
-              bakBuf = existingBak;
-            } else if (curTier === 0) {
-              const cleanStockBuf = Buffer.from(origDiskBuf);
-              applyChineseTitlePatchToBuffer(cleanStockBuf, false);
-              fs.writeFileSync(bakPath, cleanStockBuf);
-              bakBuf = cleanStockBuf;
-              logs.push(`[备份刷新] 检测到 ${path.basename(target.path)} 已升级，已刷新备份`);
-            } else if (promptTier !== null && (promptTier === 0 || promptTier === 1 || promptTier === 2)) {
-              throw new Error(
-                `${target.label} 的提示词备份属于旧版本客户端，且当前内核已被修改（处于 ${curTier} 档），无法直接还原原版模板，请先重新安装官方客户端`
-              );
+          }
+
+          const tierMatched = promptTier === null || curTier === promptTier;
+          const titleMatched = chineseTitle === null ||
+            curTitleInfo.mode === 'unsupported' ||
+            (chineseTitle === true && curTitleInfo.mode === 'zh') ||
+            (chineseTitle === false && curTitleInfo.mode === 'en');
+
+          let needWriteAndPatch = !(tierMatched && titleMatched);
+          if (!needWriteAndPatch && !bakPreparedFresh && fs.existsSync(bakPath)) {
+            const existingBakStat = fs.statSync(bakPath);
+            if (isMachO64Buffer(origDiskBuf)) {
+              const bakHead = readFileHeaderBytesSync(bakPath, 4096);
+              const mOrig = parseMachO64(origDiskBuf);
+              const mBak = parseMachO64(bakHead);
+              if (!mOrig || !mBak || mOrig.buildKey !== mBak.buildKey) {
+                needWriteAndPatch = true;
+              }
+            } else if (existingBakStat.size === origDiskBuf.length) {
+              const bakHead = readFileHeaderBytesSync(bakPath, 4096);
+              const peA = origDiskBuf.readUInt32LE(0x3c);
+              const peB = bakHead.readUInt32LE(0x3c);
+              if (
+                peA !== peB ||
+                peA + 24 + 60 > bakHead.length ||
+                origDiskBuf.readUInt32LE(peA + 8) !== bakHead.readUInt32LE(peB + 8) ||
+                origDiskBuf.readUInt32LE(peA + 24 + 56) !== bakHead.readUInt32LE(peB + 24 + 56)
+              ) {
+                needWriteAndPatch = true;
+              }
             } else {
-              bakBuf = origDiskBuf;
+              needWriteAndPatch = true;
             }
           }
 
-          const { nextBuf, titleMatchedCount, dirtyRanges } = patchSingleEnhanceBuffer(target, origDiskBuf, bakBuf, promptTier, chineseTitle, logs);
-          const writeRes = writeBinarySafely(target.path, origDiskBuf, nextBuf, dirtyRanges, {
-            entitlementsSourcePath: bakPath,
-            skipCodesign: options.skipCodesign === true,
-            forceCodesign: options.forceCodesign === true,
-            codesignBin: options.codesignBin,
-            _execFileSync: options._execFileSync
-          });
-          invalidateBinaryCache(target.path);
-          if (writeRes.method !== 'unchanged') {
-            needsRestart = true;
-            changedTargets++;
+          let writeRes = { writtenBytes: 0, method: 'unchanged' };
+          let titleMatchedCount = curTitleInfo ? curTitleInfo.matchedCount : null;
+
+          if (needWriteAndPatch) {
+            if (!bakBuf) {
+              const existingBak = fs.readFileSync(bakPath);
+              if (isSamePeBuild(origDiskBuf, existingBak)) {
+                bakBuf = existingBak;
+              } else if (curTier === 0) {
+                const cleanStockBuf = Buffer.from(origDiskBuf);
+                applyChineseTitlePatchToBuffer(cleanStockBuf, false);
+                writeFileAtomicFsyncSync(bakPath, cleanStockBuf);
+                bakBuf = cleanStockBuf;
+                logs.push(`[备份刷新] 检测到 ${path.basename(target.path)} 已升级，已刷新备份`);
+              } else if (promptTier !== null && (promptTier === 0 || promptTier === 1 || promptTier === 2)) {
+                throw new Error(
+                  `${target.label} 的提示词备份属于旧版本客户端，且当前内核已被修改（处于 ${curTier} 档），无法直接还原原版模板，请先重新安装官方客户端`
+                );
+              } else {
+                bakBuf = origDiskBuf;
+              }
+            }
+
+            const patched = patchSingleEnhanceBuffer(target, origDiskBuf, bakBuf, promptTier, chineseTitle, logs);
+            titleMatchedCount = patched.titleMatchedCount;
+            writeRes = writeBinarySafely(target.path, origDiskBuf, patched.nextBuf, patched.dirtyRanges, {
+              entitlementsSourcePath: bakPath,
+              skipCodesign: options.skipCodesign === true,
+              forceCodesign: options.forceCodesign === true,
+              codesignBin: options.codesignBin,
+              _execFileSync: options._execFileSync
+            });
+            invalidateBinaryCache(target.path, options);
+            if (writeRes.method !== 'unchanged') {
+              needsRestart = true;
+              changedTargets++;
+            }
+          } else {
+            if (promptTier !== null) {
+              logs.push(`[提示词] ${target.label} -> ${PROMPT_TIER_META[promptTier]?.label || promptTier}`);
+            }
+            if (chineseTitle !== null) {
+              logs.push(
+                titleMatchedCount > 0
+                  ? `[中文标题] ${target.label} -> ${chineseTitle ? '自动中文标题 (4~10字)' : '官方英文标题'} (处理 ${titleMatchedCount} 条指令)`
+                  : `[中文标题] ${target.label} 未包含会话标题生成指令（已跳过）`
+              );
+            }
           }
           logs.push(
             writeRes.method === 'unchanged'
@@ -2067,7 +2880,6 @@ function applyEnhancePatch(payload = {}, options = {}) {
       }
     }
 
-    // 上下文长度统一通过 contextUnlock 应用（支持 desktop 与 cli），不维护第二套上下文重写器
     if (hasContextRequest) {
       const unlockTargets = targets.filter((t) => t.id === 'desktop' || t.id === 'cli' || t.id === 'custom');
       const unlockOpts = resolveEnhanceContextOpts(payload);
@@ -2088,10 +2900,10 @@ function applyEnhancePatch(payload = {}, options = {}) {
           targetPath: ut.path,
           backupDir: options.backupDir,
           homeDir: options.homeDir,
-          stateDir: options.stateDir,
+          stateDir: resolveEnhanceStateDir(options) || undefined,
           syncConfigFiles: options.syncConfigFiles !== false && !Array.isArray(options.targets)
         });
-        invalidateBinaryCache(ut.path);
+        invalidateBinaryCache(ut.path, options);
         if (!res.ok) {
           throw new Error(`${ut.label} 上下文切换失败: ${res.error}`);
         }
@@ -2114,7 +2926,7 @@ function applyEnhancePatch(payload = {}, options = {}) {
   let restarted = false;
   let killedProcesses = [];
   if (restartRequested && !options.skipProcessCheck) {
-    const r = restartLanguageServers();
+    const r = restartLanguageServers({ ...options, includeCli: payload?.includeCli === true });
     restarted = r.ok;
     killedProcesses = r.killed || [];
     logs.push(
@@ -2173,18 +2985,13 @@ async function applySingleEnhanceTargetCoreAsync(target, promptTier, chineseTitl
   if (!fs.existsSync(bakPath)) {
     const bakDir = path.dirname(bakPath);
     if (!fs.existsSync(bakDir)) fs.mkdirSync(bakDir, { recursive: true });
-    if (curTier === 0) {
-      await fs.promises.copyFile(target.path, bakPath);
-      if (inspectChineseTitleRules(origDiskBuf).mode === 'zh') {
-        bakBuf = Buffer.from(origDiskBuf);
-        const bakDirty = [];
-        applyChineseTitlePatchToBuffer(bakBuf, false, bakDirty);
-        await writeBinarySafelyAsync(bakPath, origDiskBuf, bakBuf, bakDirty, { skipCodesign: true });
-      } else {
-        bakBuf = origDiskBuf;
-      }
+    if (curTier === 0 && inspectChineseTitleRules(origDiskBuf).mode === 'zh') {
+      const cleanStockBuf = Buffer.from(origDiskBuf);
+      applyChineseTitlePatchToBuffer(cleanStockBuf, false);
+      await writeFileAtomicFsyncAsync(bakPath, cleanStockBuf);
+      bakBuf = cleanStockBuf;
     } else {
-      await fs.promises.copyFile(target.path, bakPath);
+      await writeFileAtomicFsyncAsync(bakPath, origDiskBuf);
       bakBuf = origDiskBuf;
     }
     bakPreparedFresh = true;
@@ -2192,7 +2999,6 @@ async function applySingleEnhanceTargetCoreAsync(target, promptTier, chineseTitl
   }
   backupMs = performance.now() - b0;
 
-  // 幂等快路径：若当前目标与期望档位、标题完全一致且备份无需额外迁移刷新，直接跳过 220MB 复制、补丁和全盘写比对
   const tierMatched = promptTier === null || curTier === promptTier;
   const titleMatched = chineseTitle === null ||
     curTitleInfo.mode === 'unsupported' ||
@@ -2238,14 +3044,13 @@ async function applySingleEnhanceTargetCoreAsync(target, promptTier, chineseTitl
       if (isSamePeBuild(origDiskBuf, existingBak)) {
         bakBuf = existingBak;
       } else if (curTier === 0) {
-        await fs.promises.copyFile(target.path, bakPath);
         if (inspectChineseTitleRules(origDiskBuf).mode === 'zh') {
           const cleanStockBuf = Buffer.from(origDiskBuf);
-          const bakDirty = [];
-          applyChineseTitlePatchToBuffer(cleanStockBuf, false, bakDirty);
-          await writeBinarySafelyAsync(bakPath, origDiskBuf, cleanStockBuf, bakDirty, { skipCodesign: true });
+          applyChineseTitlePatchToBuffer(cleanStockBuf, false);
+          await writeFileAtomicFsyncAsync(bakPath, cleanStockBuf);
           bakBuf = cleanStockBuf;
         } else {
+          await writeFileAtomicFsyncAsync(bakPath, origDiskBuf);
           bakBuf = origDiskBuf;
         }
         localLogs.push(`[备份刷新] 检测到 ${path.basename(target.path)} 已升级，已刷新备份`);
@@ -2326,7 +3131,7 @@ async function applySingleEnhanceTargetCoreAsync(target, promptTier, chineseTitl
     } catch {}
   }
 
-  const inspectedAfter = buildInspectedResultFromBuffer(target, resultBuf, stAfter, bakExistsAfter, statSigAfter, unlockSummary);
+  const inspectedAfter = buildInspectedResultFromBuffer(target, resultBuf, stAfter, bakExistsAfter, statSigAfter, unlockSummary, options);
   return {
     ok: true,
     peBuildKey,
@@ -2348,9 +3153,6 @@ async function applySingleEnhanceTargetCoreAsync(target, promptTier, chineseTitl
   };
 }
 
-/**
- * 异步非阻塞统一应用（IPC 首选路径：Worker 后台线程处理 200MB IO/CPU + 同一目标串行加锁 + 缓存直更新）
- */
 async function applyEnhancePatchAsync(payload = {}, options = {}) {
   const totalT0 = performance.now();
   const checked = validateEnhanceApplyInputs(payload, options);
@@ -2394,9 +3196,10 @@ async function applyEnhancePatchAsync(payload = {}, options = {}) {
               throw new Error(outcome?.error || '目标应用失败');
             }
 
-            invalidateBinaryCache(target.path);
+            invalidateBinaryCache(target.path, { platform });
+            const targetCacheKey = normalizeBinaryCacheKey(target.path, platform);
             if (outcome.statSigAfter && outcome.inspectedAfter) {
-              binaryInspectCache.set(path.resolve(target.path).toLowerCase(), {
+              binaryInspectCache.set(targetCacheKey, {
                 statSig: outcome.statSigAfter,
                 result: outcome.inspectedAfter
               });
@@ -2414,7 +3217,7 @@ async function applyEnhancePatchAsync(payload = {}, options = {}) {
               needsRestart = true;
               changedTargets++;
             }
-            inspectedByPath.set(path.resolve(target.path).toLowerCase(), outcome.inspectedAfter);
+            inspectedByPath.set(targetCacheKey, outcome.inspectedAfter);
             targetResults.push(outcome.targetResult);
           } catch (tErr) {
             targetResults.push({
@@ -2464,12 +3267,12 @@ async function applyEnhancePatchAsync(payload = {}, options = {}) {
           targetPath: ut.path,
           backupDir: options.backupDir,
           homeDir: options.homeDir,
-          stateDir: options.stateDir,
+          stateDir: resolveEnhanceStateDir(options) || undefined,
           skipProcessCheck: options.skipProcessCheck,
           syncConfigFiles: options.syncConfigFiles !== false && !Array.isArray(options.targets)
         });
-        invalidateBinaryCache(ut.path);
-        inspectedByPath.delete(path.resolve(ut.path).toLowerCase());
+        invalidateBinaryCache(ut.path, { platform });
+        inspectedByPath.delete(normalizeBinaryCacheKey(ut.path, platform));
         if (!res.ok) {
           throw new Error(`${ut.label} 上下文切换失败: ${res.error}`);
         }
@@ -2492,7 +3295,7 @@ async function applyEnhancePatchAsync(payload = {}, options = {}) {
   let restarted = false;
   let killedProcesses = [];
   if (restartRequested && !options.skipProcessCheck) {
-    const r = await restartLanguageServersAsync();
+    const r = await restartLanguageServersAsync({ ...options, includeCli: payload?.includeCli === true });
     restarted = r.ok;
     killedProcesses = r.killed || [];
     logs.push(
@@ -2506,7 +3309,7 @@ async function applyEnhancePatchAsync(payload = {}, options = {}) {
   const allTargets = resolveTargetBinaries(options);
   const finalBinaries = [];
   for (const t of allTargets) {
-    const key = path.resolve(t.path).toLowerCase();
+    const key = normalizeBinaryCacheKey(t.path, platform);
     if (inspectedByPath.has(key)) {
       finalBinaries.push({ ...inspectedByPath.get(key), id: t.id, label: t.label, path: t.path });
     } else {
@@ -2558,15 +3361,74 @@ function restoreAllEnhanceAsync(options = {}) {
   );
 }
 
-// ============================================================================
-// 内嵌 worker_threads 后台卸载引擎（将 200MB+ 大文件解析、备份与写入移出主线程）
-// ============================================================================
-
 let enhanceWorkerInstance = null;
 let enhanceWorkerDisabled = false;
+let enhanceWorkerConsecutiveFailures = 0;
 let enhanceWorkerReqId = 1;
 const enhanceWorkerPending = new Map();
 let enhanceWorkerIdleTimer = null;
+const ENHANCE_WORKER_TIMEOUT_MS = 45000;
+const ENHANCE_WORKER_MAX_CONSECUTIVE_FAILURES = 3;
+let enhanceWorkerTimeoutOverrideMs = null;
+let enhanceWorkerMaxFailuresOverride = null;
+
+function recordEnhanceWorkerFailure(count = 1) {
+  enhanceWorkerConsecutiveFailures += Math.max(1, Number(count) || 1);
+  const threshold = Number.isInteger(enhanceWorkerMaxFailuresOverride) && enhanceWorkerMaxFailuresOverride > 0
+    ? enhanceWorkerMaxFailuresOverride
+    : ENHANCE_WORKER_MAX_CONSECUTIVE_FAILURES;
+  if (enhanceWorkerConsecutiveFailures >= threshold) {
+    enhanceWorkerDisabled = true;
+  }
+}
+
+function getEffectiveEnhanceWorkerTimeoutMs() {
+  return Number.isFinite(enhanceWorkerTimeoutOverrideMs) && enhanceWorkerTimeoutOverrideMs > 0
+    ? enhanceWorkerTimeoutOverrideMs
+    : ENHANCE_WORKER_TIMEOUT_MS;
+}
+
+function getEnhanceWorkerStateForTest() {
+  return {
+    disabled: enhanceWorkerDisabled,
+    consecutiveFailures: enhanceWorkerConsecutiveFailures,
+    maxConsecutiveFailures: Number.isInteger(enhanceWorkerMaxFailuresOverride) && enhanceWorkerMaxFailuresOverride > 0
+      ? enhanceWorkerMaxFailuresOverride
+      : ENHANCE_WORKER_MAX_CONSECUTIVE_FAILURES,
+    pendingCount: enhanceWorkerPending.size,
+    active: Boolean(enhanceWorkerInstance)
+  };
+}
+
+function resetEnhanceWorkerStateForTest(opts = {}) {
+  if (enhanceWorkerIdleTimer) {
+    clearTimeout(enhanceWorkerIdleTimer);
+    enhanceWorkerIdleTimer = null;
+  }
+  const w = enhanceWorkerInstance;
+  enhanceWorkerInstance = null;
+  clearAllEnhanceWorkerPending(w);
+  if (w) {
+    try { w.terminate(); } catch {}
+  }
+  enhanceWorkerDisabled = Boolean(opts.disabled);
+  enhanceWorkerConsecutiveFailures = Number(opts.consecutiveFailures) || 0;
+  enhanceWorkerTimeoutOverrideMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : null;
+  enhanceWorkerMaxFailuresOverride = Number.isInteger(opts.maxConsecutiveFailures) && opts.maxConsecutiveFailures > 0
+    ? opts.maxConsecutiveFailures
+    : null;
+  lsProcCache.clear();
+  return getEnhanceWorkerStateForTest();
+}
+
+function clearAllEnhanceWorkerPending(targetWorker = null) {
+  for (const [id, entry] of enhanceWorkerPending.entries()) {
+    if (targetWorker && entry.worker && entry.worker !== targetWorker) continue;
+    enhanceWorkerPending.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.resolve(null);
+  }
+}
 
 function canUseEnhanceWorker(options = {}) {
   if (!isMainThread || enhanceWorkerDisabled || options._inWorker === true || options.useMainThread === true) {
@@ -2592,6 +3454,10 @@ function sanitizeEnhanceWorkerOptions(options = {}) {
   for (const k of keys) {
     if (options[k] !== undefined) safe[k] = options[k];
   }
+  const effectiveStateDir = resolveEnhanceStateDir(options);
+  if (effectiveStateDir && !safe.stateDir) {
+    safe.stateDir = effectiveStateDir;
+  }
   return safe;
 }
 
@@ -2604,6 +3470,18 @@ function captureEnhanceEnvSnapshot() {
     XDG_STATE_HOME: process.env.XDG_STATE_HOME,
     AG_METER_TEST_MODE: process.env.AG_METER_TEST_MODE
   };
+}
+
+function buildWorkerOptionsWithEnvSnapshot(rawOpts, envSnapshot) {
+  const env = envSnapshot && typeof envSnapshot === 'object' ? { ...envSnapshot } : {};
+  const opts = { ...(rawOpts && typeof rawOpts === 'object' ? rawOpts : {}), _inWorker: true, env };
+  if (opts.localAppData === undefined && env.LOCALAPPDATA) {
+    opts.localAppData = env.LOCALAPPDATA;
+  }
+  if (opts.homeDir === undefined && (env.USERPROFILE || env.HOME)) {
+    opts.homeDir = env.USERPROFILE || env.HOME;
+  }
+  return opts;
 }
 
 function scheduleEnhanceWorkerIdleCleanup() {
@@ -2635,25 +3513,25 @@ function getOrStartEnhanceWorker() {
     const entry = enhanceWorkerPending.get(msg.id);
     if (!entry) return;
     enhanceWorkerPending.delete(msg.id);
+    if (entry.timer) clearTimeout(entry.timer);
     scheduleEnhanceWorkerIdleCleanup();
-    if (msg.ok) entry.resolve({ _workerHandled: true, result: msg.result });
-    else entry.resolve({ _workerHandled: true, result: { ok: false, error: msg.error || 'Worker 执行失败' } });
+    if (msg.ok) {
+      enhanceWorkerConsecutiveFailures = 0;
+      entry.resolve({ _workerHandled: true, result: msg.result });
+    } else {
+      entry.resolve({ _workerHandled: true, result: { ok: false, error: msg.error || 'Worker 执行失败' } });
+    }
   });
   w.on('error', () => {
+    recordEnhanceWorkerFailure(1);
     enhanceWorkerDisabled = true;
     if (enhanceWorkerInstance === w) enhanceWorkerInstance = null;
-    for (const [id, entry] of enhanceWorkerPending.entries()) {
-      enhanceWorkerPending.delete(id);
-      entry.resolve(null);
-    }
+    clearAllEnhanceWorkerPending(w);
     try { w.terminate(); } catch {}
   });
   w.on('exit', () => {
     if (enhanceWorkerInstance === w) enhanceWorkerInstance = null;
-    for (const [id, entry] of enhanceWorkerPending.entries()) {
-      enhanceWorkerPending.delete(id);
-      entry.resolve(null);
-    }
+    clearAllEnhanceWorkerPending(w);
   });
   enhanceWorkerInstance = w;
   return w;
@@ -2668,36 +3546,45 @@ async function runEnhanceWorkerTask(cmd, payload) {
     const w = getOrStartEnhanceWorker();
     const id = enhanceWorkerReqId++;
     return await new Promise((resolve) => {
-      enhanceWorkerPending.set(id, { resolve });
+      const timer = setTimeout(() => {
+        const entry = enhanceWorkerPending.get(id);
+        if (!entry) return;
+        enhanceWorkerPending.delete(id);
+        recordEnhanceWorkerFailure(1);
+        if (enhanceWorkerInstance === w) enhanceWorkerInstance = null;
+        clearAllEnhanceWorkerPending(w);
+        try { w.terminate(); } catch {}
+        resolve(null);
+      }, getEffectiveEnhanceWorkerTimeoutMs());
+      if (typeof timer.unref === 'function') timer.unref();
+      enhanceWorkerPending.set(id, { resolve, timer, worker: w });
       try {
         w.postMessage({ id, cmd, payload, env: captureEnhanceEnvSnapshot() });
       } catch {
+        clearTimeout(timer);
         enhanceWorkerPending.delete(id);
+        recordEnhanceWorkerFailure(1);
         resolve(null);
       }
     });
   } catch {
+    recordEnhanceWorkerFailure(1);
     enhanceWorkerDisabled = true;
     return null;
   }
 }
 
 if (!isMainThread && workerData && workerData.agEnhanceWorker && parentPort) {
-  parentPort.on('message', async (msg) => {
+  const workerMessageQueue = [];
+  let workerQueueDraining = false;
+
+  const processEnhanceWorkerMessage = async (msg) => {
     const { id, cmd, payload, env } = msg || {};
-    const prevEnv = {};
-    if (env && typeof env === 'object') {
-      for (const [k, v] of Object.entries(env)) {
-        prevEnv[k] = process.env[k];
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-    }
     try {
       let result = null;
       if (cmd === 'inspect') {
         const target = payload.target;
-        const opts = { ...(payload.options || {}), _inWorker: true };
+        const opts = buildWorkerOptionsWithEnvSnapshot(payload.options, env);
         const bakPath = getEnhanceBackupPath(target.path, opts);
         const bakExists = fs.existsSync(bakPath) || fs.existsSync(`${target.path}.bak`);
         let st = null;
@@ -2710,22 +3597,44 @@ if (!isMainThread && workerData && workerData.agEnhanceWorker && parentPort) {
         const inspected = await inspectSingleBinaryAsync(target, opts);
         result = { statSig, inspected };
       } else if (cmd === 'applyTarget') {
-        const opts = { ...(payload.options || {}), _inWorker: true };
+        const opts = buildWorkerOptionsWithEnvSnapshot(payload.options, env);
         result = await applySingleEnhanceTargetCoreAsync(payload.target, payload.promptTier, payload.chineseTitle, opts);
+      } else if (cmd === '__testDelay') {
+        const delayMs = Math.max(0, Math.min(5000, Number(payload?.delayMs) || 0));
+        await new Promise((r) => setTimeout(r, delayMs));
+        result = {
+          tag: payload?.tag || null,
+          envLocalAppData: env?.LOCALAPPDATA ?? null,
+          processEnvLocalAppData: process.env.LOCALAPPDATA ?? null
+        };
       } else {
         throw new Error(`Unknown enhance worker command: ${cmd}`);
       }
       parentPort.postMessage({ id, ok: true, result });
     } catch (err) {
       parentPort.postMessage({ id, ok: false, error: err && err.message ? err.message : String(err) });
+    }
+  };
+
+  const drainEnhanceWorkerQueue = async () => {
+    if (workerQueueDraining) return;
+    workerQueueDraining = true;
+    try {
+      while (workerMessageQueue.length > 0) {
+        const nextMsg = workerMessageQueue.shift();
+        await processEnhanceWorkerMessage(nextMsg);
+      }
     } finally {
-      if (env && typeof env === 'object') {
-        for (const [k, v] of Object.entries(prevEnv)) {
-          if (v === undefined) delete process.env[k];
-          else process.env[k] = v;
-        }
+      workerQueueDraining = false;
+      if (workerMessageQueue.length > 0) {
+        void drainEnhanceWorkerQueue();
       }
     }
+  };
+
+  parentPort.on('message', (msg) => {
+    workerMessageQueue.push(msg);
+    void drainEnhanceWorkerQueue();
   });
 }
 
@@ -2741,7 +3650,10 @@ module.exports = {
   TIER4_COMMUNICATION_STYLE,
   normalizePromptTier,
   normalizeChineseTitleMode,
+  resolveStandaloneAgyPath,
   resolveTargetBinaries,
+  parseLinuxPsOutput,
+  isExactLinuxLanguageServerProcess,
   parsePeEmbedTemplates,
   isSamePeBuild,
   writePaddedTemplate,
@@ -2757,6 +3669,16 @@ module.exports = {
   restoreAllEnhanceAsync,
   restartLanguageServers,
   restartLanguageServersAsync,
-  invalidateBinaryCache
+  invalidateBinaryCache,
+  _resolveAntigravityRootsForTest: resolveAntigravityRoots,
+  _collectAncestorPidsForTest: collectAncestorPids,
+  _resolveMacTargetScopeForTest: resolveMacTargetScope,
+  _isExactMacTargetProcessForTest: isExactMacTargetProcess,
+  _normalizeBinaryCacheKeyForTest: normalizeBinaryCacheKey,
+  _getEnhanceWorkerStateForTest: getEnhanceWorkerStateForTest,
+  _resetEnhanceWorkerStateForTest: resetEnhanceWorkerStateForTest,
+  _runEnhanceWorkerTaskForTest: runEnhanceWorkerTask,
+  _checkLanguageServerRunningAsyncForTest: checkLanguageServerRunningAsync,
+  _buildLsProcCacheKeyForTest: buildLsProcCacheKey
 };
 

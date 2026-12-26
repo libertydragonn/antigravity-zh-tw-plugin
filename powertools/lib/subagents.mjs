@@ -1,4 +1,5 @@
 import { estimateCost } from './pricing.mjs';
+import { classifyModelRouting, summarizeResponseModels } from './dashboard.mjs';
 
 const GENERIC_GEMINI_TIERS = new Set(['flash', 'pro', 'ultra', 'nano', 'lite', 'mini', 'exp', 'thinking']);
 
@@ -7,6 +8,8 @@ export function shortSubagentModel(label = '') {
   if (!raw || raw === '未知模型') return '';
   const stripped = raw.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
   if (/orchestrator/i.test(stripped)) return stripped.replace(/^gemini[-\s]*pro[-\s]*/i, '').trim() || 'Orchestrator';
+  const codename = stripped.match(/^gemini[\s-]+(neon|carbon|argon|hydrogen|helium)\b/i);
+  if (codename) return codename[1].charAt(0).toUpperCase() + codename[1].slice(1).toLowerCase();
   const gemini = stripped.match(/gemini[\s-]*(\d+(?:\.\d+)?)[\s-]+([a-z0-9]+)(?:[\s-]+([a-z0-9]+))?/i);
   if (gemini) {
     const ver = gemini[1];
@@ -50,10 +53,21 @@ export function summarizeSubagentSession(parsed, rates = [], options = {}) {
   const modelName = parsed.modelName && parsed.modelName !== '未知模型'
     ? parsed.modelName
     : (parsed.contextWindow?.models?.at(-1)?.fullName || '');
+  const routing = summarizeResponseModels(requests);
+  const responseModel = routing.latest || (typeof parsed.latestResponseModel === 'string' ? parsed.latestResponseModel.trim() : '');
+  const responseModels = routing.models.length
+    ? routing.models
+    : (Array.isArray(parsed.responseModels) ? parsed.responseModels.filter(v => typeof v === 'string' && v.trim()) : []);
+  const variantSwitched = Boolean(routing.variantSwitched || parsed.variantSwitched);
+  const lastWithResp = [...requests].reverse().find(r => r?.responseModel);
+  const routingClass = responseModel
+    ? classifyModelRouting({ model: lastWithResp?.model || modelName, responseModel, modelEnum: lastWithResp?.modelEnum })
+    : { kind: 'unknown', badge: '' };
   return {
     conversationId: parsed.conversationId,
     modelName: modelName || '未知模型',
     shortModel: shortSubagentModel(modelName),
+    ...(responseModel ? { responseModel, responseModels, variantSwitched, routingKind: routingClass.kind, routingBadge: routingClass.badge } : {}),
     contextWindow: parsed.contextWindow,
     telemetry: parsed.telemetry,
     costUsd

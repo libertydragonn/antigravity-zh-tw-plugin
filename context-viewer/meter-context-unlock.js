@@ -1,19 +1,4 @@
 'use strict';
-// Preserve Electron ASAR support in the host process.
-
-/**
- * Antigravity 上下文加长 (Context Window Unlock) 引擎
- * 
- * 方案参考与致敬：
- * 解锁方案提供者：Linux.do @23375 (https://linux.do/u/23375/summary)
- * 本项目进行 Node.js 原生适配与客户端集成。
- *
- * 核心原理：
- * 运行时解析 Go 二进制文件中的 .gopclntab 符号表，动态定位目标函数并修补 256K (0x3e800) 压缩硬上限：
- * - Gate 3A: utils.GetCheckpointConfig (移除 256,000 封顶 clamp，恢复按模型物理窗口动态计算 983,040 上限)
- * - Gate 3B: config.applyFeatureProviderCheckpointOverrideConfig (阻止 CASCADE_USE_EXPERIMENT_CHECKPOINTER 覆盖)
- * - 针对 agy CLI 额外支持 Gate 1 (model.SelectorModel.offersContextWindow) 与 Gate 2 (store.(*Store).ContextWindow)
- */
 
 const fs = require('fs');
 const os = require('os');
@@ -22,6 +7,7 @@ const crypto = require('crypto');
 const { execFile, execFileSync } = require('child_process');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 const { getStateDir } = require('./asar-engine');
+const { withFileLockSync } = require('./meter-storage');
 const {
   isMachO64Buffer,
   parseMachO64,
@@ -31,22 +17,14 @@ const {
   listMacProcessesAsync
 } = require('./macos-binary-utils');
 
-/**
- * 校验二进制格式与架构组合是否已完成端到端适配与签名验证：
- * 仅开放 Windows PE64 (x86-64) 与 macOS Mach-O Apple Silicon (arm64)，
- * 严格排除 Intel Mac (Mach-O x86-64) 与未验证架构。
- */
 function isSupportedUnlockTarget(format, arch) {
   if (format === 'PE' && arch === 'x86-64') return true;
-  if (format === 'Mach-O' && arch === 'arm64') return true;
+  if (format === 'Mach-O' && (arch === 'arm64' || arch === 'x86-64')) return true;
   return false;
 }
 
 function getUnsupportedTargetReason(format, arch) {
-  if (format === 'Mach-O' && arch === 'x86-64') {
-    return '暂未开放对 Intel Mac (Mach-O x86-64) 的写入支持：当前 macOS 二进制调整仅完成 Apple Silicon (arm64) 适配与验证。';
-  }
-  return `暂未开放对 ${format || '未知格式'} (${arch || '未知架构'}) 的写入支持：当前仅支持 Windows PE64 (x86-64) 与 macOS Apple Silicon Mach-O (arm64)。`;
+  return `暂未开放对 ${format || '未知格式'} (${arch || '未知架构'}) 的写入支持：当前仅支持 Windows PE64 (x86-64) 与 macOS Mach-O (arm64 / x86-64)。`;
 }
 
 const ORIG_UNLOCK_FS_READ_SYNC = fs.readFileSync;
@@ -59,6 +37,7 @@ const FUNC_STORE_CW = 'store.(*Store).ContextWindow';
 const FUNC_STORE_CHOICE = 'store.(*Store).ContextWindowChoice';
 const FUNC_CHECKPOINT = 'utils.GetCheckpointConfig';
 const FUNC_EXP_CHECKPOINT = 'config.applyFeatureProviderCheckpointOverrideConfig';
+const FUNC_EXP_OVERRIDE_V2 = 'config.applyCheckpointExperimentOverride';
 const FUNC_SELECT_EXP_KEY = 'config.selectCheckpointExperimentKey';
 const FUNC_OVERRIDE = 'store.AutoCompactOverride';
 
@@ -68,41 +47,37 @@ const RET_TRUE_X64 = Buffer.from([0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
 
 const CLAMP_256K_ARM64 = Buffer.from('04009dd26400a0f27f00046b04009dd26400a0f26330849a', 'hex');
 const PATCH_256K_ARM64 = Buffer.concat([NOP_ARM64, NOP_ARM64, NOP_ARM64, NOP_ARM64, NOP_ARM64, NOP_ARM64]);
-const DEF_ORIG_ARM64 = Buffer.from('03009dd26300a0f2030c00b9', 'hex'); // mov x3, #0xe800; movk x3, #0x3, lsl #16; str w3, [x0, #0xc]
+const DEF_ORIG_ARM64 = Buffer.from('03009dd26300a0f2030c00b9', 'hex');
 const STR_W3_X0_0C_ARM64 = 0xb9000c03;
 const CLAMP_256K_X64 = Buffer.from('81fa00e80300be00e803000f42f2', 'hex');
 const PATCH_256K_X64 = Buffer.concat([Buffer.from('89d6', 'hex'), Buffer.alloc(12, 0x90)]);
-const DEF_ORIG_X64 = Buffer.from('c7400c00e80300', 'hex'); // mov dword [rax+0xc], 256000 (7B)
+const DEF_ORIG_X64 = Buffer.from('c7400c00e80300', 'hex');
 const DEF_PREFIX_X64 = Buffer.from('c7400c', 'hex');
-// 已知 x86-64 Gate 3A clamp 寄存器与原版上限变体表：
-// - language_server.exe: cmp edx, 256000; mov esi, 256000; cmovb esi, edx
-// - agy.exe CLI:         cmp ecx, 128000; mov edx, 128000; cmovb edx, ecx
+
 const X64_CLAMP_VARIANTS = [
   {
     id: 'edx_esi_256k',
     origLimit: 256000,
     origBuf: CLAMP_256K_X64,
     dynBuf: PATCH_256K_X64,
-    constOpcode: 0xbe // mov esi, imm32
+    constOpcode: 0xbe
   },
   {
     id: 'ecx_edx_128k',
     origLimit: 128000,
     origBuf: Buffer.from('81f900f40100ba00f401000f42d1', 'hex'),
-    dynBuf: Buffer.concat([Buffer.from('89ca', 'hex'), Buffer.alloc(12, 0x90)]), // mov edx, ecx + 12 NOP
-    constOpcode: 0xba // mov edx, imm32
+    dynBuf: Buffer.concat([Buffer.from('89ca', 'hex'), Buffer.alloc(12, 0x90)]),
+    constOpcode: 0xba
   }
 ];
-// populateContextWindowMetadata 前端显示上限门禁 (20B, PR #4 cli_serializer_max_ctx)
 const SERIALIZER_STOCK_X64 = Buffer.from('4889442470488b8c24a80100008908b830000000', 'hex');
 const SERIALIZER_HEAD_X64 = Buffer.from('4889442470c700', 'hex');
 const SERIALIZER_TAIL_X64 = Buffer.from('90909090b830000000', 'hex');
 
-// 上下文长度调整工程范围边界与常用预设
 const DEFAULT_CHECKPOINT_TOKENS = 256000;
-const MIN_ENGINEERING_LIMIT = 16384; // 16 KiB tokens
-const MAX_ENGINEERING_LIMIT = 2097152; // 2 MiB tokens
-const MIN_OUTPUT_RESERVE_HINT = 40000; // GetDefaultCheckpointConfigForModel 典型输出余量参考
+const MIN_ENGINEERING_LIMIT = 16384;
+const MAX_ENGINEERING_LIMIT = 2097152;
+const MIN_OUTPUT_RESERVE_HINT = 40000;
 const KNOWN_LIMIT_PRESETS = [256000, 512000, 524288, 900000, 983040, 1000000];
 
 function encodeMovz64Arm64(reg, imm16) {
@@ -148,7 +123,6 @@ function decodeArm64BlTarget(instr, pcVA) {
   return pcVA + BigInt(imm26 * 4);
 }
 
-/** 根据变体 ID 或 gate3a 对象查找对应的 x86-64 clamp 指令模板 */
 function findClampVariant(variantOrGate3a) {
   const variantId = typeof variantOrGate3a === 'string'
     ? variantOrGate3a
@@ -186,10 +160,6 @@ function buildSerializerConstX64(limitTokens) {
   return out;
 }
 
-/**
- * 校验自定义上下文长度输入（正整数、安全整数与工程可写边界）
- * 注意：可写边界仅代表补丁指令所能安全编码的工程范围，不代表模型必然支持。
- */
 function validateContextLimit(rawInput, options = {}) {
   let num = null;
   if (typeof rawInput === 'number') {
@@ -246,18 +216,241 @@ const AUTHOR_INFO = {
   disclaimer: '本功能为非官方本地技术修补，更新官方客户端后可能失效；账号风险未知，无法承诺“不会封号”。'
 };
 
+const unlockFileShaCache = new Map();
+const MAX_UNLOCK_SHA_CACHE = 64;
+
+function normalizeUnlockFileShaCacheKey(filePath, platform = process.platform) {
+  const resolved = path.resolve(String(filePath));
+  return (platform === 'win32' || platform === 'darwin') ? resolved.toLowerCase() : resolved;
+}
+
 function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-function sha256File(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+function sha256File(filePath, preloadedStats = null, fsImpl = fs, platform = process.platform) {
+  if (!fsImpl || (fsImpl === fs && fs.readFileSync !== ORIG_UNLOCK_FS_READ_SYNC)) {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  }
+  const resolved = path.resolve(String(filePath));
+  const cacheKey = normalizeUnlockFileShaCacheKey(resolved, platform);
+  const st = preloadedStats || fsImpl.statSync(resolved);
+  const useDefaultCache = fsImpl === fs;
+  if (useDefaultCache && st) {
+    const cached = unlockFileShaCache.get(cacheKey);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.sha256;
+    }
+  }
+  const hash = crypto.createHash('sha256');
+  const chunkBuf = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(4096, st?.size || 65536)));
+  const fd = fsImpl.openSync(resolved, 'r');
+  let pos = 0;
+  try {
+    while (true) {
+      const bytesRead = fsImpl.readSync(fd, chunkBuf, 0, chunkBuf.length, pos);
+      if (bytesRead <= 0) break;
+      hash.update(bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead));
+      pos += bytesRead;
+    }
+  } finally {
+    try { fsImpl.closeSync(fd); } catch {}
+  }
+  const sha256 = hash.digest('hex');
+  if (useDefaultCache && st) {
+    if (unlockFileShaCache.size >= MAX_UNLOCK_SHA_CACHE && !unlockFileShaCache.has(cacheKey)) {
+      const oldest = unlockFileShaCache.keys().next().value;
+      if (oldest !== undefined) unlockFileShaCache.delete(oldest);
+    }
+    unlockFileShaCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, sha256 });
+  }
+  return sha256;
 }
 
-/**
- * 探测本机 Antigravity 桌面端 language_server 二进制路径
- */
-function detectTargetBinary(customPath) {
+async function sha256FileAsync(filePath, preloadedStats = null, fsImpl = fs, platform = process.platform) {
+  if (!fsImpl || !fsImpl.promises || (fsImpl === fs && fs.promises.readFile !== ORIG_UNLOCK_FS_READ_ASYNC)) {
+    const buf = await fs.promises.readFile(filePath);
+    return sha256BufferAsync(buf);
+  }
+  const resolved = path.resolve(String(filePath));
+  const cacheKey = normalizeUnlockFileShaCacheKey(resolved, platform);
+  const st = preloadedStats || await fsImpl.promises.stat(resolved);
+  const useDefaultCache = fsImpl === fs;
+  if (useDefaultCache && st) {
+    const cached = unlockFileShaCache.get(cacheKey);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.sha256;
+    }
+  }
+  const hash = crypto.createHash('sha256');
+  const chunkBuf = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(4096, st?.size || 65536)));
+  const fh = await fsImpl.promises.open(resolved, 'r');
+  let pos = 0;
+  let chunkIdx = 0;
+  try {
+    while (true) {
+      const readRes = await fh.read(chunkBuf, 0, chunkBuf.length, pos);
+      const bytesRead = typeof readRes === 'number' ? readRes : (readRes?.bytesRead || 0);
+      if (bytesRead <= 0) break;
+      hash.update(bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead));
+      pos += bytesRead;
+      chunkIdx++;
+      if ((chunkIdx & 15) === 0) {
+        await yieldEventLoop();
+      }
+    }
+  } finally {
+    try { await fh.close(); } catch {}
+  }
+  const sha256 = hash.digest('hex');
+  if (useDefaultCache && st) {
+    if (unlockFileShaCache.size >= MAX_UNLOCK_SHA_CACHE && !unlockFileShaCache.has(cacheKey)) {
+      const oldest = unlockFileShaCache.keys().next().value;
+      if (oldest !== undefined) unlockFileShaCache.delete(oldest);
+    }
+    unlockFileShaCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, sha256 });
+  }
+  return sha256;
+}
+
+function inspectExecutableMagicHeader(headSlice, totalFileSize) {
+  if (totalFileSize < 64 || headSlice.length < 4) {
+    return '文件体积过小，非有效可执行文件';
+  }
+  const b0 = headSlice[0];
+  const b1 = headSlice[1];
+  const b2 = headSlice[2];
+  const b3 = headSlice[3];
+  const isMachO64 = b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe;
+  if (isMachO64) {
+    const ncmds = headSlice.readUInt32LE(16);
+    const sizeofcmds = headSlice.readUInt32LE(20);
+    if (ncmds > 4096 || 32 + sizeofcmds > totalFileSize) {
+      return 'Mach-O 头部损坏、截断或段偏移越界，已拒绝解析与写入';
+    }
+    return null;
+  }
+  const isElf = b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46;
+  if (isElf) {
+    if (headSlice[4] !== 2 || headSlice[5] !== 1) {
+      return '仅支持 64 位小端 ELF';
+    }
+    return null;
+  }
+  const isPe = b0 === 0x4d && b1 === 0x5a;
+  if (isPe) {
+    const peOff = headSlice.readUInt32LE(0x3c);
+    if (peOff + 24 > totalFileSize) {
+      return '无效的 PE 签名';
+    }
+    if (peOff + 6 <= headSlice.length) {
+      if (headSlice.subarray(peOff, peOff + 4).toString('ascii') !== 'PE\0\0') {
+        return '无效的 PE 签名';
+      }
+      const machine = headSlice.readUInt16LE(peOff + 4);
+      if (machine !== 0x8664 && machine !== 0xaa64) {
+        return `不支持的 PE 机器架构: 0x${machine.toString(16)}`;
+      }
+    }
+    return null;
+  }
+  return '无法识别的可执行文件格式 (必须为 PE、Mach-O 或 ELF)';
+}
+
+function readBinaryWithHeaderPrecheckSync(target, stats, fsImpl = fs) {
+  if (fsImpl === fs && fs.readFileSync !== ORIG_UNLOCK_FS_READ_SYNC) {
+    const buf = fs.readFileSync(target);
+    return { earlyError: null, buf };
+  }
+  const fileSize = Math.max(0, Number(stats?.size || 0));
+  const fd = fsImpl.openSync(target, 'r');
+  try {
+    const headLen = Math.min(fileSize, 65536);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    let headRead = 0;
+    while (headRead < headLen) {
+      const n = fsImpl.readSync(fd, headBuf, headRead, headLen - headRead, headRead);
+      if (n <= 0) break;
+      headRead += n;
+    }
+    const headSlice = headRead === headLen ? headBuf : headBuf.subarray(0, headRead);
+    const earlyError = inspectExecutableMagicHeader(headSlice, fileSize);
+    if (earlyError) {
+      return { earlyError, buf: null };
+    }
+    if (headRead >= fileSize) {
+      return { earlyError: null, buf: headSlice };
+    }
+    const fullBuf = Buffer.allocUnsafe(fileSize);
+    headSlice.copy(fullBuf, 0);
+    let offset = headRead;
+    const CHUNK_BYTES = 4 * 1024 * 1024;
+    while (offset < fileSize) {
+      const toRead = Math.min(CHUNK_BYTES, fileSize - offset);
+      const n = fsImpl.readSync(fd, fullBuf, offset, toRead, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return {
+      earlyError: null,
+      buf: offset === fileSize ? fullBuf : fullBuf.subarray(0, offset)
+    };
+  } finally {
+    try { fsImpl.closeSync(fd); } catch {}
+  }
+}
+
+async function readBinaryWithHeaderPrecheckAsync(target, stats, fsImpl = fs) {
+  if (!fsImpl?.promises || (fsImpl === fs && fs.promises.readFile !== ORIG_UNLOCK_FS_READ_ASYNC)) {
+    const buf = await fs.promises.readFile(target);
+    return { earlyError: null, buf };
+  }
+  const fileSize = Math.max(0, Number(stats?.size || 0));
+  const fh = await fsImpl.promises.open(target, 'r');
+  try {
+    const headLen = Math.min(fileSize, 65536);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    let headRead = 0;
+    while (headRead < headLen) {
+      const res = await fh.read(headBuf, headRead, headLen - headRead, headRead);
+      const n = typeof res === 'number' ? res : (res?.bytesRead || 0);
+      if (n <= 0) break;
+      headRead += n;
+    }
+    const headSlice = headRead === headLen ? headBuf : headBuf.subarray(0, headRead);
+    const earlyError = inspectExecutableMagicHeader(headSlice, fileSize);
+    if (earlyError) {
+      return { earlyError, buf: null };
+    }
+    if (headRead >= fileSize) {
+      return { earlyError: null, buf: headSlice };
+    }
+    const fullBuf = Buffer.allocUnsafe(fileSize);
+    headSlice.copy(fullBuf, 0);
+    let offset = headRead;
+    let chunkIdx = 0;
+    const CHUNK_BYTES = 4 * 1024 * 1024;
+    while (offset < fileSize) {
+      const toRead = Math.min(CHUNK_BYTES, fileSize - offset);
+      const res = await fh.read(fullBuf, offset, toRead, offset);
+      const n = typeof res === 'number' ? res : (res?.bytesRead || 0);
+      if (n <= 0) break;
+      offset += n;
+      chunkIdx++;
+      if ((chunkIdx & 3) === 0) {
+        await yieldEventLoop();
+      }
+    }
+    return {
+      earlyError: null,
+      buf: offset === fileSize ? fullBuf : fullBuf.subarray(0, offset)
+    };
+  } finally {
+    try { await fh.close(); } catch {}
+  }
+}
+
+function detectTargetBinary(customPath, options = {}) {
   if (customPath) {
     const resolved = path.resolve(customPath);
     if (fs.existsSync(resolved)) return resolved;
@@ -266,6 +459,23 @@ function detectTargetBinary(customPath) {
 
   const home = os.homedir();
   const candidates = [];
+
+  if (!options.ignoreElectronResources && process.versions && process.versions.electron && process.resourcesPath) {
+    const binName = process.platform === 'win32' ? 'language_server.exe' : 'language_server';
+    candidates.push(path.join(process.resourcesPath, 'bin', binName));
+  }
+
+  try {
+    const { resolveAsarTarget, deriveHostResourcesDirFromAsar } = require('./asar-engine');
+    const resolvedAsar = resolveAsarTarget(null, { stateDir: options.stateDir });
+    if (resolvedAsar?.ok && resolvedAsar.asarPath) {
+      const derived = deriveHostResourcesDirFromAsar(resolvedAsar.asarPath);
+      if (derived?.resourcesDir) {
+        const binName = process.platform === 'win32' ? 'language_server.exe' : 'language_server';
+        candidates.push(path.join(derived.resourcesDir, 'bin', binName));
+      }
+    }
+  } catch {}
 
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
@@ -285,8 +495,11 @@ function detectTargetBinary(customPath) {
       path.join(home, 'Applications', 'Google Antigravity.app', 'Contents', 'Resources', 'bin', 'language_server')
     );
   } else {
+    const { collectLinuxOptSubpaths } = require('./asar-engine');
     candidates.push(
+      ...collectLinuxOptSubpaths(['resources', 'bin', 'language_server'], { homeDir: home }),
       '/opt/antigravity/resources/bin/language_server',
+      '/opt/Antigravity/resources/bin/language_server',
       '/usr/lib/antigravity/resources/bin/language_server',
       path.join(home, '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server')
     );
@@ -298,9 +511,6 @@ function detectTargetBinary(customPath) {
   return null;
 }
 
-/**
- * 探测本机独立 Antigravity CLI (agy) 原生可执行文件路径
- */
 function detectCliBinary(customPath, options = {}) {
   if (customPath) {
     const resolved = path.resolve(customPath);
@@ -321,13 +531,9 @@ function detectCliBinary(customPath, options = {}) {
   return fs.existsSync(candidate) ? path.resolve(candidate) : null;
 }
 
-/**
- * 二进制容器解析：提取 .text 节区信息
- */
 function findTextSection(buf) {
-  if (buf.length < 64) throw new Error('文件体积过小，非有效可执行文件');
+  if (!Buffer.isBuffer(buf) || buf.length < 64) throw new Error('文件体积过小，非有效可执行文件');
 
-  // Mach-O 64-bit LE（严格复用 parseMachO64 进行头长度与段偏移边界校验）
   if (buf[0] === 0xcf && buf[1] === 0xfa && buf[2] === 0xed && buf[3] === 0xfe) {
     const cputype = buf.readUInt32LE(4);
     const macho = parseMachO64(buf);
@@ -352,35 +558,58 @@ function findTextSection(buf) {
     throw new Error('未在 Mach-O 中找到 __text 段');
   }
 
-  // ELF 64-bit LE
   if (buf.subarray(0, 4).toString('ascii') === '\x7fELF') {
     if (buf[4] !== 2 || buf[5] !== 1) throw new Error('仅支持 64 位小端 ELF');
     const machine = buf.readUInt16LE(18);
     const arch = machine === 0xb7 ? 'arm64' : (machine === 0x3e ? 'x86-64' : null);
     if (!arch) throw new Error(`不支持的 ELF 架构: 0x${machine.toString(16)}`);
-    const shoff = Number(buf.readBigUInt64LE(40));
+    const shoffBig = buf.readBigUInt64LE(40);
     const shentsize = buf.readUInt16LE(58);
     const shnum = buf.readUInt16LE(60);
     const shstrndx = buf.readUInt16LE(62);
-    const strtabOff = Number(buf.readBigUInt64LE(shoff + shstrndx * shentsize + 24));
+    if (shoffBig > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('ELF 节表偏移越界');
+    const shoff = Number(shoffBig);
+    if (shentsize < 64 || shnum === 0 || shstrndx >= shnum || shoff + shnum * shentsize > buf.length) {
+      throw new Error('ELF 节表头越界或文件已截断');
+    }
+    const strtabHdr = shoff + shstrndx * shentsize;
+    const strtabOffBig = buf.readBigUInt64LE(strtabHdr + 24);
+    if (strtabOffBig > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('ELF 字符串表偏移越界');
+    const strtabOff = Number(strtabOffBig);
+    if (strtabOff < 0 || strtabOff >= buf.length) throw new Error('ELF 字符串表偏移超出文件边界');
 
     for (let i = 0; i < shnum; i++) {
       const sh = shoff + i * shentsize;
+      if (sh + 40 > buf.length) break;
       const nameoff = buf.readUInt32LE(sh);
-      const end = buf.indexOf(0, strtabOff + nameoff);
-      const name = buf.subarray(strtabOff + nameoff, end).toString('utf8');
+      const namePos = strtabOff + nameoff;
+      if (namePos < 0 || namePos >= buf.length) continue;
+      const end = buf.indexOf(0, namePos);
+      if (end < namePos) continue;
+      const name = buf.subarray(namePos, end).toString('utf8');
       if (name === '.text') {
         const addr = buf.readBigUInt64LE(sh + 16);
-        const offset = Number(buf.readBigUInt64LE(sh + 24));
-        return { textVA: addr, textOff: offset, arch, format: 'ELF' };
+        const offsetBig = buf.readBigUInt64LE(sh + 24);
+        const sizeBig = buf.readBigUInt64LE(sh + 32);
+        if (offsetBig > BigInt(Number.MAX_SAFE_INTEGER) || sizeBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error('ELF .text 段偏移或大小越界');
+        }
+        const offset = Number(offsetBig);
+        const size = Number(sizeBig);
+        if (offset < 0 || offset > buf.length || offset + size > buf.length) {
+          throw new Error('ELF .text 段超出文件边界');
+        }
+        return { textVA: addr, textOff: offset, textSize: size, arch, format: 'ELF' };
       }
     }
     throw new Error('未在 ELF 中找到 .text 段');
   }
 
-  // PE (Windows)
-  if (buf[0] === 0x4d && buf[1] === 0x5a) { // MZ
+  if (buf[0] === 0x4d && buf[1] === 0x5a) {
     const peOff = buf.readUInt32LE(0x3c);
+    if (peOff < 64 || peOff + 24 > buf.length) {
+      throw new Error('PE 头部偏移越界或文件已截断');
+    }
     if (buf.subarray(peOff, peOff + 4).toString('ascii') !== 'PE\0\0') {
       throw new Error('无效的 PE 签名');
     }
@@ -390,17 +619,36 @@ function findTextSection(buf) {
     const nsec = buf.readUInt16LE(peOff + 6);
     const optSize = buf.readUInt16LE(peOff + 20);
     const opt = peOff + 24;
+    if (optSize < 60 || opt + optSize > buf.length) {
+      throw new Error('PE 可选头大小非法或超出文件边界');
+    }
+    const optMagic = buf.readUInt16LE(opt);
     const peTimeDateStamp = buf.readUInt32LE(peOff + 8);
     const imageBase = buf.readBigUInt64LE(opt + 24);
+    const isTestEnv = process.env.AG_METER_TEST_MODE === '1' || Boolean(process.env.NODE_TEST_CONTEXT);
+    const isLegacyTestMockPe64 = isTestEnv && optMagic === 0 && optSize >= 0xf0 && imageBase >= 0x100000000n;
+    if (optMagic !== 0x020b && !isLegacyTestMockPe64) {
+      throw new Error(`不支持的 PE 可选头魔数: 0x${optMagic.toString(16)} (仅支持 64 位 PE32+ 0x20b)`);
+    }
     const peSizeOfImage = buf.readUInt32LE(opt + 56);
+    if (nsec === 0 || nsec > 1024) {
+      throw new Error(`PE 节数量异常: ${nsec}`);
+    }
     let sect = opt + optSize;
+    if (sect + nsec * 40 > buf.length) {
+      throw new Error('PE 节表超出文件边界或文件已截断');
+    }
     for (let i = 0; i < nsec; i++) {
-      const name = buf.subarray(sect, sect + 8).toString().replace(/\0+$/, '');
+      const name = buf.subarray(sect, sect + 8).toString('ascii').replace(/\0+$/, '');
       if (name === '.text') {
         const vaddr = buf.readUInt32LE(sect + 12);
+        const rawSize = buf.readUInt32LE(sect + 16);
         const rawptr = buf.readUInt32LE(sect + 20);
+        if (rawptr > buf.length || rawptr + rawSize > buf.length) {
+          throw new Error('PE .text 段偏移或大小超出文件边界');
+        }
         const buildId = `${peTimeDateStamp.toString(16)}_${peSizeOfImage.toString(16)}_${rawptr.toString(16)}`;
-        return { textVA: imageBase + BigInt(vaddr), textOff: rawptr, arch, format: 'PE', peTimeDateStamp, peSizeOfImage, buildId };
+        return { textVA: imageBase + BigInt(vaddr), textOff: rawptr, textSize: rawSize, arch, format: 'PE', peTimeDateStamp, peSizeOfImage, buildId };
       }
       sect += 40;
     }
@@ -410,33 +658,39 @@ function findTextSection(buf) {
   throw new Error('无法识别的可执行文件格式 (必须为 PE、Mach-O 或 ELF)');
 }
 
-/**
- * 定位 Go .gopclntab 符号表基址
- */
 function findPclntab(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 72) {
+    throw new Error('未在二进制中检测到 Go .gopclntab 符号表（可能已被深度 strip 或非 Go 编译）');
+  }
   const magic = Buffer.from([0xf1, 0xff, 0xff, 0xff, 0x00, 0x00]);
   let pos = 0;
-  while (pos < buf.length - 64) {
+  while (pos <= buf.length - 72) {
     const idx = buf.indexOf(magic, pos);
-    if (idx < 0) break;
+    if (idx < 0 || idx + 72 > buf.length) break;
     pos = idx + 1;
     const minLC = buf[idx + 6];
     const ptrSize = buf[idx + 7];
     if ((minLC === 1 || minLC === 2 || minLC === 4) && ptrSize === 8) {
-      const nfunc = Number(buf.readBigUInt64LE(idx + 8));
-      if (nfunc > 1000 && nfunc < 5000000) {
-        const fnOff = Number(buf.readBigUInt64LE(idx + 32));
-        if (idx + fnOff + 16 <= buf.length) {
-          const head = buf.subarray(idx + fnOff, idx + fnOff + 16);
-          let valid = true;
-          for (let b of head) {
-            if (!( (b >= 0x20 && b < 0x7f) || b === 0 )) {
-              valid = false;
-              break;
+      const nfuncBig = buf.readBigUInt64LE(idx + 8);
+      if (nfuncBig > 1000n && nfuncBig < 5000000n) {
+        const nfunc = Number(nfuncBig);
+        const fnOffBig = buf.readBigUInt64LE(idx + 32);
+        const pclnOffBig = buf.readBigUInt64LE(idx + 64);
+        if (fnOffBig <= BigInt(buf.length - idx) && pclnOffBig <= BigInt(buf.length - idx)) {
+          const fnOff = Number(fnOffBig);
+          const pclnOff = Number(pclnOffBig);
+          if (idx + fnOff + 16 <= buf.length && idx + pclnOff < buf.length) {
+            const head = buf.subarray(idx + fnOff, idx + fnOff + 16);
+            let valid = true;
+            for (const b of head) {
+              if (!((b >= 0x20 && b < 0x7f) || b === 0)) {
+                valid = false;
+                break;
+              }
             }
-          }
-          if (valid) {
-            return { base: idx, nfunc };
+            if (valid) {
+              return { base: idx, nfunc };
+            }
           }
         }
       }
@@ -445,13 +699,24 @@ function findPclntab(buf) {
   throw new Error('未在二进制中检测到 Go .gopclntab 符号表（可能已被深度 strip 或非 Go 编译）');
 }
 
-/**
- * 解析 Go 函数符号表
- */
 function buildFunctions(buf, targetSymbols) {
+  if (!Buffer.isBuffer(buf) || buf.length < 72) {
+    throw new Error('二进制缓冲区过小，无法解析 Go 符号表');
+  }
   const { base, nfunc } = findPclntab(buf);
-  const fnstart = base + Number(buf.readBigUInt64LE(base + 32));
-  const pcln = base + Number(buf.readBigUInt64LE(base + 64));
+  if (base < 0 || base + 72 > buf.length) {
+    throw new Error('Go .gopclntab 头部越界');
+  }
+  const fnOffBig = buf.readBigUInt64LE(base + 32);
+  const pclnOffBig = buf.readBigUInt64LE(base + 64);
+  if (fnOffBig > BigInt(buf.length - base) || pclnOffBig > BigInt(buf.length - base)) {
+    throw new Error('Go .gopclntab 表偏移超出文件边界');
+  }
+  const fnstart = base + Number(fnOffBig);
+  const pcln = base + Number(pclnOffBig);
+  if (fnstart < 0 || fnstart >= buf.length || pcln < 0 || pcln >= buf.length) {
+    throw new Error('Go .gopclntab 子表起始偏移越界');
+  }
 
   const targetSet = new Set(targetSymbols || [
     FUNC_OFFERS,
@@ -459,6 +724,7 @@ function buildFunctions(buf, targetSymbols) {
     FUNC_STORE_CHOICE,
     FUNC_CHECKPOINT,
     FUNC_EXP_CHECKPOINT,
+    FUNC_EXP_OVERRIDE_V2,
     FUNC_SELECT_EXP_KEY,
     FUNC_OVERRIDE
   ]);
@@ -468,17 +734,19 @@ function buildFunctions(buf, targetSymbols) {
 
   for (let i = 0; i < nfunc; i++) {
     const off = pcln + i * 8;
-    if (off + 16 > buf.length) break;
+    if (off < 0 || off + 16 > buf.length) break;
     const entryoff = buf.readUInt32LE(off);
     const funcoff = buf.readUInt32LE(off + 4);
     const nextEntry = buf.readUInt32LE(off + 8);
 
     const rec = pcln + funcoff;
-    if (rec + 8 > buf.length) continue;
+    if (rec < 0 || rec + 8 > buf.length) continue;
     const nameoff = buf.readInt32LE(rec + 4);
+    if (nameoff < 0) continue;
     const s = fnstart + nameoff;
+    if (s < 0 || s >= buf.length) continue;
     const end = buf.indexOf(0, s);
-    if (end < 0 || end - s > 500) continue;
+    if (end < s || end - s > 500 || end > buf.length) continue;
 
     const fullName = buf.subarray(s, end).toString('ascii');
     const shortName = fullName.split('/').pop();
@@ -486,7 +754,7 @@ function buildFunctions(buf, targetSymbols) {
       if (!funcs[shortName]) {
         funcs[shortName] = {
           entryoff,
-          size: Math.max(0, nextEntry - entryoff),
+          size: nextEntry >= entryoff ? (nextEntry - entryoff) : 0,
           fullName
         };
         targetsFound++;
@@ -504,9 +772,6 @@ function narrowCandidatesByAnchor(hits, anchorOffset, window = 8192) {
   return near.length === 1 ? near[0] : null;
 }
 
-/**
- * 检测 Gate 3A 状态（融合 PR #3 的 clamp + default 双站点与 CONST/DYN/ORIG 检测）
- */
 function checkGate3A(buf, textOff, sym, arch, options = {}) {
   const fnOff = textOff + sym.entryoff;
   const fnSize = sym.size || 0x600;
@@ -566,7 +831,6 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
     let chosenDef = defHits.length === 1 ? defHits[0] : null;
 
     if (!chosenDef && defHits.length > 1) {
-      // 优先锁定紧跟在 cmp w3, #0 (7100007f); b.gt +16 (5400008c) 之后的 default 站点
       const guardedHits = defHits.filter((d) => {
         const r = d.relOffset;
         return r >= 8 && body.readUInt32LE(r - 8) === 0x7100007f && body.readUInt32LE(r - 4) === 0x5400008c;
@@ -631,7 +895,6 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
     };
   }
 
-  // x86-64: 在 utils.GetCheckpointConfig 函数体内搜寻所有 CLAMP 候选（兼容 256K edx/esi 与 agy 128K ecx/edx）
   const clampHits = [];
   for (let i = 0; i <= body.length - 14; i++) {
     const slice = body.subarray(i, i + 14);
@@ -675,13 +938,11 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
     }
   }
 
-  // 收集已知与当前已写入的 default immediate 列表（仅依据当前二进制已存在的 CONST/ORIG 值，不提前混入待写入的 expectedLimit 以免碰撞原生常量）
   const candidateDefImms = new Set([DEFAULT_CHECKPOINT_TOKENS, ...KNOWN_LIMIT_PRESETS]);
   for (const h of clampHits) {
     if (h.state === 'CONST' && h.limit) candidateDefImms.add(h.limit);
   }
 
-  // 在函数体内扫描所有 default 站点 (c7 40 0c <imm32>)
   const defHits = [];
   for (let i = 0; i <= body.length - 7; i++) {
     if (body[i] === 0xc7 && body[i + 1] === 0x40 && body[i + 2] === 0x0c) {
@@ -701,11 +962,6 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
     return { status: 'unknown', reason: '未在 utils.GetCheckpointConfig 中定位到 Gate 3A clamp 站点' };
   }
 
-  // 多候选消歧：
-  // 1) 当 default site 与函数内原生常量（如 rel+1271 处的原生 1,000,000）碰撞时，
-  //    优先使用紧邻前置指令锚点 `cmp dword [rdx+0x14], 0; jg +7` (`83 7a 14 00 7f 07`) 唯一锁定真正 default 站点；
-  // 2) 次选任意 `jcc +7` (`0x70..0x7f 0x07`) 紧邻前导；
-  // 3) 兜底再以 ±8192 锚点距离窗口收窄，仍不唯一则拒写。
   let chosenClamp = clampHits.length === 1 ? clampHits[0] : null;
   let chosenDef = defHits.length === 1 ? defHits[0] : null;
 
@@ -739,7 +995,6 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
       }
     }
   }
-  // 两边都多候选时尝试双向互锁：仅当有唯一的一组距离 <= 8192 时收窄
   if (!chosenClamp && clampHits.length > 1 && defHits.length > 1) {
     if (chosenDef) {
       chosenClamp = narrowCandidatesByAnchor(clampHits, chosenDef.offset, 8192);
@@ -793,7 +1048,6 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
     defaultCandidateCount: defHits.length
   };
 
-  // 一致性验证：若 clamp 与 default 状态矛盾，必须报告 partial 状态，禁止盲目覆盖
   if (hasDefaultSite) {
     if (chosenClamp.state === 'ORIG' && chosenDef.state !== 'ORIG') {
       return { ...baseInfo, status: 'partial', reason: `Gate 3A 部分匹配：clamp 为官方默认 (${origLimit.toLocaleString('en-US')})，但 default 站点为 ${chosenDef.limit.toLocaleString('en-US')}` };
@@ -812,9 +1066,6 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
   };
 }
 
-/**
- * 检测 Gate 3B 状态（验证唯一 call->selectCheckpointExperimentKey->test al,al->jcc 站点）
- */
 function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
   const fnOff = textOff + symExp.entryoff;
   const fnSize = symExp.size || 0x200;
@@ -831,19 +1082,65 @@ function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
         const disp = body.readInt32LE(rel + 1);
         if (fnVA + BigInt(rel + 5 + disp) === selVA) {
           const window = body.subarray(rel + 5, Math.min(body.length, rel + 105));
-          const tIdx = window.indexOf(Buffer.from([0x84, 0xc0])); // test %al, %al
+          const tIdx = window.indexOf(Buffer.from([0x84, 0xc0]));
           if (tIdx >= 0) {
             const jOff = rel + 5 + tIdx + 2;
+            if (jOff + 1 >= body.length) continue;
             const b1 = body[jOff];
             const b2 = body[jOff + 1];
             if (b1 === 0x75) {
-              hits.push({ status: 'unpatched', offset: fnOff + jOff, length: 2, jumpType: 'rel8', origBytes: [b1, b2], origHex: Buffer.from([b1, b2]).toString('hex') });
-            } else if (b1 === 0x0f && b2 === 0x85) {
+              hits.push({
+                status: 'unpatched',
+                offset: fnOff + jOff,
+                length: 2,
+                jumpType: 'rel8',
+                patchBytes: [0x90, 0x90],
+                origBytes: [b1, b2],
+                origHex: Buffer.from([b1, b2]).toString('hex')
+              });
+            } else if (b1 === 0x0f && b2 === 0x85 && jOff + 6 <= body.length) {
               const orig = body.subarray(jOff, jOff + 6);
-              hits.push({ status: 'unpatched', offset: fnOff + jOff, length: 6, jumpType: 'rel32', origBytes: Array.from(orig), origHex: Buffer.from(orig).toString('hex') });
+              hits.push({
+                status: 'unpatched',
+                offset: fnOff + jOff,
+                length: 6,
+                jumpType: 'rel32',
+                patchBytes: [0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+                origBytes: Array.from(orig),
+                origHex: Buffer.from(orig).toString('hex')
+              });
+            } else if (b1 === 0x74) {
+              hits.push({
+                status: 'unpatched',
+                offset: fnOff + jOff,
+                length: 2,
+                jumpType: 'rel8_jz',
+                patchBytes: [0xeb, b2],
+                origBytes: [b1, b2],
+                origHex: Buffer.from([b1, b2]).toString('hex')
+              });
+            } else if (b1 === 0x0f && b2 === 0x84 && jOff + 6 <= body.length) {
+              const orig = body.subarray(jOff, jOff + 6);
+              const jmpBuf = Buffer.alloc(6);
+              jmpBuf[0] = 0xe9;
+              jmpBuf.writeInt32LE(body.readInt32LE(jOff + 2) + 1, 1);
+              jmpBuf[5] = 0x90;
+              hits.push({
+                status: 'unpatched',
+                offset: fnOff + jOff,
+                length: 6,
+                jumpType: 'rel32_jz',
+                patchBytes: Array.from(jmpBuf),
+                origBytes: Array.from(orig),
+                origHex: Buffer.from(orig).toString('hex')
+              });
             } else if (b1 === 0x90 && b2 === 0x90) {
               const run = (jOff + 6 <= body.length && body.subarray(jOff, jOff + 6).every((b) => b === 0x90)) ? 6 : 2;
               hits.push({ status: 'patched', offset: fnOff + jOff, length: run });
+            } else if (b1 === 0xeb) {
+              hits.push({ status: 'patched', offset: fnOff + jOff, length: 2, jumpType: 'rel8_jmp' });
+            } else if (b1 === 0xe9 && jOff + 6 <= body.length && body[jOff + 5] === 0x90) {
+              hits.push({ status: 'patched', offset: fnOff + jOff, length: 6, jumpType: 'rel32_jmp' });
             } else {
               hits.push({ status: 'unknown', offset: fnOff + jOff, reason: 'jcc 指令形状不识别' });
             }
@@ -865,6 +1162,12 @@ function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
     if (symSelect) {
       const selVA = textVA + BigInt(symSelect.entryoff);
       const hits = [];
+      const encodeArm64B = (signedImm) => {
+        const wPatch = (0x14000000 | (signedImm & 0x03ffffff)) >>> 0;
+        const b = Buffer.alloc(4);
+        b.writeUInt32LE(wPatch, 0);
+        return Array.from(b);
+      };
       for (let rel = 0; rel <= body.length - 8; rel += 4) {
         const instr = body.readUInt32LE(rel);
         const targetVA = decodeArm64BlTarget(instr, fnVA + BigInt(rel));
@@ -872,16 +1175,49 @@ function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
           const winEnd = Math.min(body.length - 4, rel + 128);
           for (let jOff = rel + 4; jOff <= winEnd; jOff += 4) {
             const w = body.readUInt32LE(jOff);
-            // 匹配 tbnz/tbz/cbz/cbnz 条件分支（如 tbnz w0, #0, +12 -> 0x37000060）或已写入的 NOP
-            const isTbzTbnz = ((w & 0x7e000000) >>> 0) === 0x36000000;
-            const isCbzCbnz = ((w & 0x7e000000) >>> 0) === 0x34000000;
-            if (isTbzTbnz || isCbzCbnz) {
+            const op7 = (w & 0x7f000000) >>> 0;
+            const isTbnz = op7 === 0x37000000;
+            const isCbnz = op7 === 0x35000000;
+            const isCbz = op7 === 0x34000000;
+            const isTbz = op7 === 0x36000000;
+            if (isTbnz || isCbnz) {
               const orig = body.subarray(jOff, jOff + 4);
               hits.push({
                 status: 'unpatched',
                 offset: fnOff + jOff,
                 length: 4,
-                jumpType: 'arm64-branch',
+                jumpType: isTbnz ? 'arm64-tbnz' : 'arm64-cbnz',
+                patchBytes: Array.from(NOP_ARM64),
+                origBytes: Array.from(orig),
+                origHex: Buffer.from(orig).toString('hex')
+              });
+              break;
+            }
+            if (isCbz) {
+              const orig = body.subarray(jOff, jOff + 4);
+              const imm19 = (w >>> 5) & 0x7ffff;
+              const imm19Signed = (imm19 & 0x40000) ? (imm19 - 0x80000) : imm19;
+              hits.push({
+                status: 'unpatched',
+                offset: fnOff + jOff,
+                length: 4,
+                jumpType: 'arm64-cbz',
+                patchBytes: encodeArm64B(imm19Signed),
+                origBytes: Array.from(orig),
+                origHex: Buffer.from(orig).toString('hex')
+              });
+              break;
+            }
+            if (isTbz) {
+              const orig = body.subarray(jOff, jOff + 4);
+              const imm14 = (w >>> 5) & 0x3fff;
+              const imm14Signed = (imm14 & 0x2000) ? (imm14 - 0x4000) : imm14;
+              hits.push({
+                status: 'unpatched',
+                offset: fnOff + jOff,
+                length: 4,
+                jumpType: 'arm64-tbz',
+                patchBytes: encodeArm64B(imm14Signed),
                 origBytes: Array.from(orig),
                 origHex: Buffer.from(orig).toString('hex')
               });
@@ -890,6 +1226,15 @@ function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
             if (w === 0xd503201f) {
               hits.push({ status: 'patched', offset: fnOff + jOff, length: 4 });
               break;
+            }
+            if (((w & 0xfc000000) >>> 0) === 0x14000000) {
+              const imm26 = w & 0x03ffffff;
+              const imm26Signed = (imm26 & 0x02000000) ? (imm26 - 0x04000000) : imm26;
+              const targetRel = jOff + imm26Signed * 4;
+              if (targetRel >= 0 && targetRel < body.length) {
+                hits.push({ status: 'patched', offset: fnOff + jOff, length: 4, jumpType: 'arm64-b' });
+                break;
+              }
             }
           }
         }
@@ -900,14 +1245,13 @@ function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
       }
     }
 
-    // 兼容旧版 ARM64 特征兜底
     for (let rel = 4; rel < body.length - 16; rel += 4) {
       const w0 = body.readUInt32LE(rel);
       const w1 = body.readUInt32LE(rel + 4);
       if ((w0 & 0xff00001f) === 0xb4000000 && w1 === 0xb9000c1f) {
         return { status: 'patched', offset: fnOff + rel, length: 4 };
       }
-      if ((w0 & 0xff00001f) === 0xb4000001) { // cbz x1, ...
+      if ((w0 & 0xff00001f) === 0xb4000001) {
         const orig = body.subarray(rel, rel + 4);
         return { status: 'unpatched', offset: fnOff + rel, length: 4, origBytes: Array.from(orig), origHex: Buffer.from(orig).toString('hex') };
       }
@@ -918,12 +1262,6 @@ function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
   return { status: 'unknown' };
 }
 
-/**
- * 检测 Desktop/CLI populateContextWindowMetadata 前端上限返回值门禁 (PR #4 cli_serializer_max_ctx)
- * @param {Buffer} buf 目标二进制缓冲区
- * @param {string} arch 架构
- * @returns {{present: boolean, status: string, offset: number|null, limit: number|null}}
- */
 function checkSerializerGate(buf, arch) {
   if (arch !== 'x86-64' || !Buffer.isBuffer(buf)) {
     return { present: false, status: 'absent', offset: null, limit: null };
@@ -941,7 +1279,6 @@ function checkSerializerGate(buf, arch) {
     return { present: false, status: 'ambiguous', offset: null, limit: null };
   }
 
-  // 检查已改写形如 4889442470 c700 <imm32> 90909090 b830000000 (20B)
   const patchedHits = [];
   let p = -1;
   while ((p = buf.indexOf(SERIALIZER_HEAD_X64, p + 1)) !== -1) {
@@ -959,9 +1296,6 @@ function checkSerializerGate(buf, arch) {
   return { present: false, status: patchedHits.length > 1 ? 'ambiguous' : 'absent', offset: null, limit: null };
 }
 
-/**
- * 格式化配置同步用上下文标签（与 PR #3 / PR #4 约定一致，绝不把 dynamic 误标成 983040）
- */
 function formatSyncContextLabel(mode, limitTokens) {
   if (mode === 'default' || !mode) return null;
   if (mode === 'dynamic') return 'DYNAMIC';
@@ -974,14 +1308,113 @@ function formatSyncContextLabel(mode, limitTokens) {
   return String(n);
 }
 
-/**
- * 同步 ~/.gemini/config/config.json、antigravity-cli/settings.json 与 context-mode.json
- * 仅在明确启用 options.syncConfigFiles 或指定隔离 options.homeDir 时写盘
- */
+function stripJsonCommentsAndTrailingCommas(rawText) {
+  const input = String(rawText ?? '').replace(/^\uFEFF/, '');
+  let noComments = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 1;
+      while (i + 1 < input.length && input[i + 1] !== '\n' && input[i + 1] !== '\r') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let closed = false;
+      for (let j = i + 2; j < input.length - 1; j += 1) {
+        if (input[j] === '*' && input[j + 1] === '/') {
+          i = j + 1;
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) {
+        noComments += input.slice(i);
+        break;
+      }
+      continue;
+    }
+    noComments += ch;
+  }
+
+  let output = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < noComments.length; i += 1) {
+    const ch = noComments[i];
+    if (inString) {
+      output += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      output += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let lookahead = i + 1;
+      while (lookahead < noComments.length && /\s/.test(noComments[lookahead])) {
+        lookahead += 1;
+      }
+      if (noComments[lookahead] === '}' || noComments[lookahead] === ']') {
+        continue;
+      }
+    }
+    output += ch;
+  }
+  return output;
+}
+
+function parseJsoncObject(rawText) {
+  const normalized = String(rawText ?? '').replace(/^\uFEFF/, '');
+  if (!normalized.trim()) {
+    return { ok: true, isEmpty: true, value: {} };
+  }
+  const cleaned = stripJsonCommentsAndTrailingCommas(normalized);
+  if (!cleaned.trim()) {
+    return { ok: false, error: 'JSONC document contains only comments without a root object' };
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'JSONC root value is not a plain object' };
+    }
+    return { ok: true, isEmpty: false, value: parsed };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
 function syncExternalContextConfigs(mode, limitTokens, options = {}) {
   const shouldWrite = options.syncConfigFiles === true || Boolean(options.homeDir);
   if (!shouldWrite) return [];
-  // 测试或隔离上下文中若未显式提供隔离 homeDir，严禁回落写入用户真实主目录
   const isIsolated = Boolean(
     options.backupDir ||
     options.targetPath ||
@@ -995,7 +1428,16 @@ function syncExternalContextConfigs(mode, limitTokens, options = {}) {
   const home = options.homeDir || os.homedir();
   const label = formatSyncContextLabel(mode, limitTokens);
   const synced = [];
+  const warningSink = Array.isArray(options.warnings) ? options.warnings : null;
+  const warnLogger = typeof options._warn === 'function' ? options._warn : console.warn;
+  const recordSyncWarning = (message) => {
+    if (warningSink) warningSink.push(message);
+    try { warnLogger(`[ContextUnlock] ${message}`); } catch {}
+  };
 
+  const atomicOpts = options._atomicWriteOpts && typeof options._atomicWriteOpts === 'object'
+    ? options._atomicWriteOpts
+    : {};
   const shouldSyncCli = options.syncCliConfigs !== false;
   if (shouldSyncCli) {
     const jsonTargets = [
@@ -1011,27 +1453,33 @@ function syncExternalContextConfigs(mode, limitTokens, options = {}) {
         }
         let obj = {};
         if (fs.existsSync(item.filePath)) {
+          let rawText;
           try {
-            obj = JSON.parse(fs.readFileSync(item.filePath, 'utf8')) || {};
-          } catch {
-            obj = {};
+            rawText = fs.readFileSync(item.filePath, 'utf8');
+          } catch (readErr) {
+            recordSyncWarning(`跳过写入 ${item.filePath}：读取现有配置失败 (${readErr?.code || readErr?.message || String(readErr)})`);
+            continue;
           }
+          const parsedRes = parseJsoncObject(rawText);
+          if (!parsedRes.ok) {
+            recordSyncWarning(`跳过写入 ${item.filePath}：现有非空配置 JSONC 解析失败，已保留原文件 (${parsedRes.error})`);
+            continue;
+          }
+          obj = parsedRes.value;
         }
         if (mode === 'default' || mode === 'dynamic' || !label) {
           delete obj.contextWindow;
         } else {
           obj.contextWindow = label;
         }
-        const tmp = `${item.filePath}.tmp-${process.pid}`;
-        fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
-        fs.renameSync(tmp, item.filePath);
+        atomicWriteJsonFileSync(item.filePath, obj, { ...atomicOpts, trailingNewline: true });
         synced.push(item.filePath);
-      } catch {}
+      } catch (err) {
+        recordSyncWarning(`同步配置失败 ${item.filePath} (${err?.code || err?.message || String(err)})`);
+      }
     }
   }
 
-  // PR #3 context-mode.json 状态桥接（与 patch-language_server.py 对齐使用 getStateDir()）：
-  // 清晰记录 mode（default/fixed/dynamic）与数值，绝不将 dynamic 误写为 983040
   try {
     const stateDir = options.stateDir || (options.homeDir ? path.join(options.homeDir, '.gemini', 'antigravity') : getStateDir());
     const modeFile = path.join(stateDir, 'context-mode.json');
@@ -1048,9 +1496,7 @@ function syncExternalContextConfigs(mode, limitTokens, options = {}) {
     if (mode === 'fixed') {
       modePayload.limit = Number(limitTokens);
     }
-    const tmpMode = `${modeFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmpMode, JSON.stringify(modePayload, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmpMode, modeFile);
+    atomicWriteJsonFileSync(modeFile, modePayload, { ...atomicOpts, trailingNewline: true });
     synced.push(modeFile);
   } catch {}
 
@@ -1066,7 +1512,8 @@ function readExternalContextConfig(options = {}) {
   ]) {
     try {
       if (!fs.existsSync(cfgPath)) continue;
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const parsedRes = parseJsoncObject(fs.readFileSync(cfgPath, 'utf8'));
+      const parsed = parsedRes.ok ? parsedRes.value : null;
       if (parsed && typeof parsed.contextWindow === 'string' && parsed.contextWindow.trim()) {
         configContextWindow = parsed.contextWindow.trim();
         break;
@@ -1084,9 +1531,6 @@ function readExternalContextConfig(options = {}) {
   return { configContextWindow, contextModeBridge };
 }
 
-/**
- * 备份目录位置（支持通过 options 或环境变量隔离，单测安全）
- */
 function getUnlockBackupDir(overrideDir) {
   if (overrideDir && typeof overrideDir === 'string') {
     if (!fs.existsSync(overrideDir)) fs.mkdirSync(overrideDir, { recursive: true });
@@ -1108,60 +1552,172 @@ function getManifestPath(backupDir) {
   return path.join(getUnlockBackupDir(backupDir), 'manifest.json');
 }
 
-function loadManifest(backupDir) {
+function loadManifest(backupDir, opts = {}) {
   const mf = getManifestPath(backupDir);
-  if (fs.existsSync(mf)) {
+  if (!fs.existsSync(mf)) return null;
+  const readLocked = () => {
+    if (!fs.existsSync(mf)) return null;
     try {
       return JSON.parse(fs.readFileSync(mf, 'utf8'));
     } catch {
       return null;
     }
+  };
+  const lockOpts = opts && opts.lockOptions !== undefined ? opts.lockOptions : undefined;
+  try {
+    return withFileLockSync(mf, readLocked, lockOpts);
+  } catch (err) {
+    if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+      return readLocked();
+    }
+    return null;
   }
-  return null;
 }
 
-function saveManifest(data, backupDir) {
+const TRANSIENT_UNLOCK_RENAME_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const UNLOCK_ATOMIC_SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepUnlockRetrySync(ms) {
+  const delay = Math.max(1, Math.min(500, Math.floor(Number(ms) || 15)));
+  if (UNLOCK_ATOMIC_SLEEP_BUF && typeof Atomics?.wait === 'function') {
+    try {
+      Atomics.wait(UNLOCK_ATOMIC_SLEEP_BUF, 0, 0, delay);
+      return;
+    } catch {}
+  }
+  const end = Date.now() + delay;
+  while (Date.now() < end) {}
+}
+
+function createAtomicTempSuffix() {
+  return `${Date.now()}_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function atomicWriteJsonFileSync(targetPath, data, opts = {}) {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const base = path.basename(targetPath);
+  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const renameFn = typeof opts.renameSync === 'function' ? opts.renameSync : fs.renameSync;
+  const unlinkFn = typeof opts.unlinkSync === 'function' ? opts.unlinkSync : fs.unlinkSync;
+  const sleepFn = typeof opts.sleepSync === 'function' ? opts.sleepSync : sleepUnlockRetrySync;
+  const maxRetries = Math.max(0, Math.min(8, Number.isInteger(opts.maxRetries) ? opts.maxRetries : 5));
+  const retryDelays = [15, 30, 60, 100, 150, 200, 250, 300];
+  const serialized = JSON.stringify(data, null, 2) + (opts.trailingNewline ? '\n' : '');
+
+  let tmpWritten = false;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(tmpPath, 0o600); } catch {}
+    }
+    tmpWritten = true;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        renameFn(tmpPath, targetPath);
+        renamed = true;
+        return;
+      } catch (err) {
+        const code = String(err?.code || '');
+        if (!TRANSIENT_UNLOCK_RENAME_CODES.has(code) || attempt >= maxRetries) {
+          throw err;
+        }
+        sleepFn(retryDelays[attempt] || 150);
+      }
+    }
+  } finally {
+    if (tmpWritten && !renamed) {
+      try { unlinkFn(tmpPath); } catch {}
+    }
+  }
+}
+
+function saveManifest(data, backupDir, opts = {}) {
   const mf = getManifestPath(backupDir);
-  fs.writeFileSync(mf, JSON.stringify(data, null, 2), 'utf8');
+  const lockOpts = opts && opts.lockOptions !== undefined ? opts.lockOptions : undefined;
+  return withFileLockSync(mf, () => {
+    atomicWriteJsonFileSync(mf, data, opts);
+  }, lockOpts);
 }
 
 function getGate3BSidecarPath(backupDir) {
   return path.join(getUnlockBackupDir(backupDir), 'gate3b.json');
 }
 
-function loadGate3BSidecar(backupDir) {
+function loadGate3BSidecar(backupDir, opts = {}) {
   const p = getGate3BSidecarPath(backupDir);
-  if (fs.existsSync(p)) {
+  if (!fs.existsSync(p)) return null;
+  const readLocked = () => {
+    if (!fs.existsSync(p)) return null;
     try {
       return JSON.parse(fs.readFileSync(p, 'utf8'));
     } catch {
       return null;
     }
+  };
+  const lockOpts = opts && opts.lockOptions !== undefined ? opts.lockOptions : undefined;
+  try {
+    return withFileLockSync(p, readLocked, lockOpts);
+  } catch (err) {
+    if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+      return readLocked();
+    }
+    return null;
   }
-  return null;
 }
 
-function saveGate3BSidecar(data, backupDir) {
+function saveGate3BSidecar(data, backupDir, opts = {}) {
   const p = getGate3BSidecarPath(backupDir);
-  fs.writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+  const lockOpts = opts && opts.lockOptions !== undefined ? opts.lockOptions : undefined;
+  return withFileLockSync(p, () => {
+    atomicWriteJsonFileSync(p, data, opts);
+  }, lockOpts);
 }
 
-function isSameTargetPath(a, b) {
+function reconcileManifestAfterSidecarRestore(manifest, { target, container, analysis, restoredSha256, backupDir }) {
+  if (!manifest || !doesManifestMatchContainer(manifest, container, target)) {
+    return null;
+  }
+  const origLimit = manifest.gate3aOrigLimit || analysis?.gate3a?.origLimit || DEFAULT_CHECKPOINT_TOKENS;
+  const nextManifest = {
+    ...manifest,
+    configuredMode: 'default',
+    configuredLimitTokens: origLimit,
+    needsRestart: true,
+    patchedSha256: null,
+    patchedAt: null,
+    restoredAt: new Date().toISOString(),
+    restoredVia: 'sidecar'
+  };
+  if (restoredSha256) {
+    nextManifest.restoredSha256 = restoredSha256;
+  }
+  delete nextManifest.active;
+  delete nextManifest.isActive;
+  delete nextManifest.patched;
+  saveManifest(nextManifest, backupDir);
+  return nextManifest;
+}
+
+function isSameTargetPath(a, b, platform = process.platform) {
   if (!a || !b) return false;
-  return path.resolve(String(a)).toLowerCase() === path.resolve(String(b)).toLowerCase();
+  return normalizeUnlockStaticCacheKey(a, platform) === normalizeUnlockStaticCacheKey(b, platform);
 }
 
-function doesManifestMatchContainer(manifest, container, target) {
-  if (!manifest || !isSameTargetPath(manifest.targetPath, target)) return false;
+function doesManifestMatchContainer(manifest, container, target, platform = process.platform) {
+  if (!manifest || !isSameTargetPath(manifest.targetPath, target, platform)) return false;
   if (manifest.buildId && container?.buildId && manifest.buildId !== container.buildId) return false;
   if (manifest.peTimeDateStamp !== undefined && container?.peTimeDateStamp !== undefined && manifest.peTimeDateStamp !== container.peTimeDateStamp) return false;
   if (manifest.peSizeOfImage !== undefined && container?.peSizeOfImage !== undefined && manifest.peSizeOfImage !== container.peSizeOfImage) return false;
   return true;
 }
 
-function doesSidecarMatchTarget(sidecar, target, container, gate3b) {
+function doesSidecarMatchTarget(sidecar, target, container, gate3b, platform = process.platform) {
   if (!sidecar || !sidecar.origHex) return false;
-  if (sidecar.targetPath && !isSameTargetPath(sidecar.targetPath, target)) return false;
+  if (sidecar.targetPath && !isSameTargetPath(sidecar.targetPath, target, platform)) return false;
   if (sidecar.buildId && container?.buildId && sidecar.buildId !== container.buildId) return false;
   if (sidecar.peTimeDateStamp !== undefined && container?.peTimeDateStamp !== undefined && sidecar.peTimeDateStamp !== container.peTimeDateStamp) return false;
   if (sidecar.peSizeOfImage !== undefined && container?.peSizeOfImage !== undefined && sidecar.peSizeOfImage !== container.peSizeOfImage) return false;
@@ -1169,11 +1725,6 @@ function doesSidecarMatchTarget(sidecar, target, container, gate3b) {
   return true;
 }
 
-/**
- * 安全清理因运行中文件占用重命名产生的历史残留文件 (.old_*)
- * 严格只处理 targetDir 目录下且命名匹配 `<targetName>.old_<timestamp>` 的孤立旧文件
- * 绝对不触碰原版备份 (.orig)、当前目标文件及其他无关文件
- */
 function cleanupOldReplacedFiles(targetDir, targetFileName, excludePath = null) {
   const cleaned = [];
   const retained = [];
@@ -1181,7 +1732,7 @@ function cleanupOldReplacedFiles(targetDir, targetFileName, excludePath = null) 
     return { cleaned, retained };
   }
   const escapedName = targetFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const oldPattern = new RegExp(`^${escapedName}\\.old_\\d+$`, 'i');
+  const oldPattern = new RegExp(`^${escapedName}\\.old_\\d+(?:_\\d+_[0-9a-f]+)?$`, 'i');
   try {
     const files = fs.readdirSync(targetDir);
     for (const f of files) {
@@ -1202,45 +1753,76 @@ function cleanupOldReplacedFiles(targetDir, targetFileName, excludePath = null) 
   return { cleaned, retained };
 }
 
-/**
- * 进程状态缓存（短生命周期，避免面板快速连续刷新触发重复进程枚举）
- */
-let cachedProcInfo = null;
-let cachedProcAt = 0;
-let inFlightProcQuery = null;
+const PROC_INFO_CACHE_TTL_MS = 2500;
+const MAX_PROC_INFO_CACHE_ENTRIES = 32;
+const procInfoCache = new Map();
+const inFlightProcQueries = new Map();
 
-/**
- * 辅助检查文件独占写锁（耗时 < 0.2ms，仅作为辅助信号，不能直接代表进程正在运行）
- */
-function checkFileWriteLock(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return false;
+function normalizeProcCacheKey(targetPath, platform = process.platform) {
+  if (!targetPath || typeof targetPath !== 'string') return '__default_language_server__';
+  const resolved = path.resolve(targetPath);
+  return (platform === 'win32' || platform === 'darwin') ? resolved.toLowerCase() : resolved;
+}
+
+function storeProcInfoCacheEntry(cacheKey, info, atMs) {
+  if (procInfoCache.has(cacheKey)) {
+    procInfoCache.delete(cacheKey);
+  } else if (procInfoCache.size >= MAX_PROC_INFO_CACHE_ENTRIES) {
+    const oldest = procInfoCache.keys().next().value;
+    if (oldest !== undefined) procInfoCache.delete(oldest);
+  }
+  procInfoCache.set(cacheKey, { info, at: atMs });
+}
+
+function resolveWindowsProcessQueryPattern(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return 'language_server*';
+  const baseNoExt = path.basename(targetPath, path.extname(targetPath));
+  if (!baseNoExt || /^language_server/i.test(baseNoExt)) return 'language_server*';
+  if (/^[a-zA-Z0-9._-]+$/.test(baseNoExt)) return baseNoExt;
+  return 'language_server*';
+}
+
+function checkFileWriteLock(filePath, options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform !== 'win32') return false;
+  const existsSyncFn = typeof options._existsSync === 'function' ? options._existsSync : fs.existsSync;
+  if (!filePath || !existsSyncFn(filePath)) return false;
+  const openSyncFn = typeof options._openSync === 'function' ? options._openSync : fs.openSync;
+  const closeSyncFn = typeof options._closeSync === 'function' ? options._closeSync : fs.closeSync;
+  let fd = null;
   try {
-    const fd = fs.openSync(filePath, 'r+');
-    fs.closeSync(fd);
+    fd = openSyncFn(filePath, 'r+');
     return false;
   } catch (e) {
     return e.code === 'EBUSY' || e.code === 'EPERM';
+  } finally {
+    if (fd !== null && fd !== undefined) {
+      try { closeSyncFn(fd); } catch {}
+    }
   }
 }
 
-/**
- * 纯异步获取运行中 language_server 进程的详细信息（PID、路径、启动时间毫秒）
- * 包含：并发去重 (In-flight Promise 复用)、2.5s 短期缓存、3000ms 超时控制，绝不阻塞主进程事件循环
- */
-async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = false) {
-  const now = Date.now();
-  if (!forceRefresh && cachedProcInfo && (now - cachedProcAt < 2500)) {
-    return cachedProcInfo;
+async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = false, options = {}) {
+  const nowFn = typeof options._nowFn === 'function' ? options._nowFn : Date.now;
+  const execFileFn = typeof options._execFile === 'function' ? options._execFile : execFile;
+  const lockCheckFn = typeof options._checkFileWriteLock === 'function' ? options._checkFileWriteLock : checkFileWriteLock;
+  const listMacFn = typeof options._listMacProcessesAsync === 'function' ? options._listMacProcessesAsync : listMacProcessesAsync;
+  const platform = options.platform || process.platform;
+  const cacheKey = normalizeProcCacheKey(targetPath, platform);
+  const now = nowFn();
+  const cached = procInfoCache.get(cacheKey);
+  if (!forceRefresh && cached && (now - cached.at < PROC_INFO_CACHE_TTL_MS)) {
+    return cached.info;
   }
 
-  if (inFlightProcQuery) {
-    return inFlightProcQuery;
+  if (!forceRefresh && inFlightProcQueries.has(cacheKey)) {
+    return inFlightProcQueries.get(cacheKey);
   }
 
   const queryPromise = (async () => {
     const result = {
       isRunning: false,
-      locked: checkFileWriteLock(targetPath),
+      locked: lockCheckFn(targetPath, { platform }),
       pid: null,
       path: null,
       startTimeMs: null,
@@ -1251,10 +1833,11 @@ async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = fals
 
     const targetNormalized = targetPath ? path.resolve(targetPath).toLowerCase() : null;
 
-    if (process.platform === 'win32') {
+    if (platform === 'win32') {
       try {
+        const procNamePattern = resolveWindowsProcessQueryPattern(targetPath);
         const psScript = `
-          $procs = Get-Process -Name 'language_server*' -ErrorAction SilentlyContinue
+          $procs = Get-Process -Name '${procNamePattern}' -ErrorAction SilentlyContinue
           if (!$procs) { '[]'; exit }
           $list = @($procs) | ForEach-Object {
             $p = ''
@@ -1271,7 +1854,7 @@ async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = fals
         `;
 
         const stdout = await new Promise((resolve, reject) => {
-          execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+          execFileFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
             encoding: 'utf8',
             timeout: 3000,
             windowsHide: true
@@ -1306,16 +1889,14 @@ async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = fals
           result.isRunning = false;
         }
       } catch (e) {
-        // 异步查询超时或失败：标记为未知状态，辅助文件锁保留
         result.queryFailed = true;
         result.isUnknown = true;
         result.isRunning = result.locked;
       }
     } else {
-      // Unix / macOS 异步探测
       try {
-        if (process.platform === 'darwin') {
-          const allProcs = await listMacProcessesAsync();
+        if (platform === 'darwin') {
+          const allProcs = await listMacFn();
           const matchedProcs = targetNormalized
             ? allProcs.filter((p) => path.resolve(p.path).toLowerCase() === targetNormalized)
             : allProcs.filter((p) => isExactMacLanguageServerProcess(p.path));
@@ -1331,7 +1912,7 @@ async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = fals
         } else {
           const binName = targetPath ? path.basename(targetPath) : 'language_server';
           const res = await new Promise((resolve, reject) => {
-            execFile('pgrep', ['-f', binName], { encoding: 'utf8', timeout: 2000 }, (err, out) => {
+            execFileFn('pgrep', ['-f', binName], { encoding: 'utf8', timeout: 2000, windowsHide: true }, (err, out) => {
               if (err) reject(err); else resolve(out);
             });
           });
@@ -1343,13 +1924,13 @@ async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = fals
             result.path = targetPath || null;
             try {
               const psOut = await new Promise((resolve, reject) => {
-                execFile('ps', ['-p', String(pids[0]), '-o', 'etimes='], { encoding: 'utf8', timeout: 1500 }, (err, out) => {
+                execFileFn('ps', ['-p', String(pids[0]), '-o', 'etimes='], { encoding: 'utf8', timeout: 1500, windowsHide: true }, (err, out) => {
                   if (err) reject(err); else resolve(out);
                 });
               });
               const elapsedSec = parseInt(String(psOut || '').trim(), 10);
               if (!isNaN(elapsedSec)) {
-                result.startTimeMs = Date.now() - (elapsedSec * 1000);
+                result.startTimeMs = nowFn() - (elapsedSec * 1000);
               }
             } catch {}
           } else {
@@ -1362,45 +1943,46 @@ async function getRunningLanguageServerInfoAsync(targetPath, forceRefresh = fals
       }
     }
 
-    cachedProcInfo = result;
-    cachedProcAt = Date.now();
+    storeProcInfoCacheEntry(cacheKey, result, nowFn());
     return result;
   })();
 
-  inFlightProcQuery = queryPromise;
+  inFlightProcQueries.set(cacheKey, queryPromise);
   try {
     return await queryPromise;
   } finally {
-    inFlightProcQuery = null;
+    if (inFlightProcQueries.get(cacheKey) === queryPromise) {
+      inFlightProcQueries.delete(cacheKey);
+    }
   }
 }
 
-/**
- * 同步快速获取进程状态（优先使用短期缓存或仅检查文件锁，绝不发起同步 powershell 阻塞主进程）
- */
-function getRunningLanguageServerInfo(targetPath, forceRefresh = false) {
-  const now = Date.now();
-  if (!forceRefresh && cachedProcInfo && (now - cachedProcAt < 2500)) {
-    return cachedProcInfo;
+function getRunningLanguageServerInfo(targetPath, forceRefresh = false, options = {}) {
+  const nowFn = typeof options._nowFn === 'function' ? options._nowFn : Date.now;
+  const lockCheckFn = typeof options._checkFileWriteLock === 'function' ? options._checkFileWriteLock : checkFileWriteLock;
+  const platform = options.platform || process.platform;
+  const cacheKey = normalizeProcCacheKey(targetPath, platform);
+  const now = nowFn();
+  const cached = procInfoCache.get(cacheKey);
+  if (!forceRefresh && cached && (now - cached.at < PROC_INFO_CACHE_TTL_MS)) {
+    return cached.info;
   }
-  const isLocked = checkFileWriteLock(targetPath);
+  const isLocked = lockCheckFn(targetPath, { platform });
+  const sameBucket = cached?.info || null;
   return {
     isRunning: isLocked,
     locked: isLocked,
-    pid: cachedProcInfo?.pid || null,
+    pid: sameBucket?.pid || null,
     path: targetPath || null,
-    startTimeMs: cachedProcInfo?.startTimeMs || null,
-    pids: cachedProcInfo?.pids || [],
+    startTimeMs: sameBucket?.startTimeMs || null,
+    pids: Array.isArray(sameBucket?.pids) ? sameBucket.pids.slice() : [],
     isUnknown: isLocked ? true : false,
     isSyncFallback: true
   };
 }
 
-/**
- * 保持旧签名兼容
- */
-function checkProcessActivity(targetPath) {
-  return getRunningLanguageServerInfo(targetPath, false);
+function checkProcessActivity(targetPath, options = {}) {
+  return getRunningLanguageServerInfo(targetPath, options?.forceRefresh === true, options);
 }
 
 function describeGate3AMode(gate3a) {
@@ -1431,9 +2013,6 @@ function describeGate3AMode(gate3a) {
   return { configuredMode: 'unknown', configuredLimitTokens: null, configuredSummary: '未识别配置' };
 }
 
-/**
- * 核心状态判定推导算法（综合静态特征、进程生命周期，严格区分显示预算观测与真实请求验证）
- */
 function synthesizeAnalysisStatus(options = {}) {
   const {
     gate3a,
@@ -1444,17 +2023,25 @@ function synthesizeAnalysisStatus(options = {}) {
     stats,
     target,
     currentSha256,
-    observedBudget
+    observedBudget,
+    platform = process.platform
   } = options;
 
   let overallStatus = 'unsupported';
   let statusText = '不支持';
   let details = '';
 
-  const targetNorm = path.resolve(target).toLowerCase();
-  const manifestTargetNorm = (manifest && manifest.targetPath) ? path.resolve(manifest.targetPath).toLowerCase() : null;
-  const isTargetMatched = manifestTargetNorm === targetNorm;
-  const isBuildMatched = container ? doesManifestMatchContainer(manifest, container, target) : isTargetMatched;
+  const isCaseInsensitivePlatform = platform === 'win32' || platform === 'darwin';
+  const normalizePathKey = (p) => {
+    if (!p) return null;
+    const resolved = path.resolve(String(p));
+    return isCaseInsensitivePlatform ? resolved.toLowerCase() : resolved;
+  };
+
+  const targetNorm = normalizePathKey(target);
+  const manifestTargetNorm = (manifest && manifest.targetPath) ? normalizePathKey(manifest.targetPath) : null;
+  const isTargetMatched = manifestTargetNorm !== null && manifestTargetNorm === targetNorm;
+  const isBuildMatched = container ? doesManifestMatchContainer(manifest, container, target, platform) : isTargetMatched;
   const isRecent = Boolean(manifest && manifest.patchedSha256 === currentSha256 && isBuildMatched);
   const patchedAtMs = (isRecent && manifest && manifest.patchedAt) ? new Date(manifest.patchedAt).getTime() : 0;
   const fileMtimeMs = (stats && stats.mtimeMs) ? stats.mtimeMs : 0;
@@ -1463,11 +2050,10 @@ function synthesizeAnalysisStatus(options = {}) {
   const isProcPathMatched = Boolean(
     proc?.path &&
     targetNorm &&
-    path.resolve(proc.path).toLowerCase() === targetNorm
+    normalizePathKey(proc.path) === targetNorm
   );
 
   let restartDetected = null;
-  // 必须确证目标进程路径匹配，绝不能仅凭存在某个新启动的同名进程就判定加载了本次修改后的二进制
   if (isProcPathMatched && proc?.startTimeMs && effectivePatchTimeMs > 0) {
     restartDetected = (proc.startTimeMs >= effectivePatchTimeMs - 1500);
   }
@@ -1543,7 +2129,8 @@ function buildAnalysisResult({
   manifest,
   sidecar,
   observedBudget,
-  backupDir
+  backupDir,
+  platform = process.platform
 }) {
   const synthesis = synthesizeAnalysisStatus({
     gate3a,
@@ -1555,11 +2142,12 @@ function buildAnalysisResult({
     target,
     currentSha256,
     observedBudget,
-    backupDir
+    backupDir,
+    platform
   });
 
   const backupExists = Boolean(manifest && manifest.backupPath && fs.existsSync(manifest.backupPath));
-  const backupMatches = backupExists && doesManifestMatchContainer(manifest, container, target);
+  const backupMatches = backupExists && doesManifestMatchContainer(manifest, container, target, platform);
   let backupStaleReason = null;
   if (backupExists && !backupMatches) {
     backupStaleReason = '检测到目标二进制路径或 PE 构建版本已变更，历史原版备份与当前文件不匹配（已禁用跨版本还原）。';
@@ -1611,7 +2199,7 @@ function buildAnalysisResult({
     hasBackup: backupExists,
     backupValidForCurrentBinary: backupMatches,
     backupStaleReason,
-    hasMatchingGate3BSidecar: doesSidecarMatchTarget(sidecar, target, container, gate3b),
+    hasMatchingGate3BSidecar: doesSidecarMatchTarget(sidecar, target, container, gate3b, platform),
     backupInfo: manifest ? {
       origSha256: manifest.origSha256,
       backupPath: manifest.backupPath,
@@ -1620,7 +2208,7 @@ function buildAnalysisResult({
       configuredMode: manifest.configuredMode || null,
       configuredLimitTokens: manifest.configuredLimitTokens ?? null
     } : null,
-    ...(container?.format === 'Mach-O' || process.platform === 'darwin'
+    ...(container?.format === 'Mach-O' || platform === 'darwin'
       ? { macosSignatureWarning: 'macOS 修改 language_server 二进制会破坏官方 Hardened Runtime 签名，运行中可能因 Code Signature Invalid 触发 SIGKILL 闪退；默认关闭，建议还原并重装客户端后执行 codesign -vvv --deep --strict 验签。' }
       : {}),
     author: AUTHOR_INFO
@@ -1652,16 +2240,44 @@ async function sha256BufferAsync(buf) {
   return hash.digest('hex');
 }
 
-function invalidateUnlockCache(targetPath = null) {
-  if (!targetPath) {
-    unlockStaticCache.clear();
-    return;
-  }
-  unlockStaticCache.delete(path.resolve(String(targetPath)).toLowerCase());
+function normalizeUnlockStaticCacheKey(targetPath, platform = process.platform) {
+  const resolved = path.resolve(String(targetPath));
+  return (platform === 'win32' || platform === 'darwin') ? resolved.toLowerCase() : resolved;
 }
 
-function enqueueUnlockTargetWrite(targetPath, taskFn) {
-  const key = path.resolve(String(targetPath)).toLowerCase();
+function invalidateUnlockCache(targetPath = null, platform = process.platform) {
+  if (!targetPath) {
+    unlockStaticCache.clear();
+    unlockFileShaCache.clear();
+    procInfoCache.clear();
+    return;
+  }
+  const resolved = path.resolve(String(targetPath));
+  unlockStaticCache.delete(normalizeUnlockStaticCacheKey(resolved, platform));
+  unlockFileShaCache.delete(normalizeUnlockFileShaCacheKey(resolved, platform));
+  procInfoCache.delete(normalizeProcCacheKey(resolved, platform));
+}
+
+function getUnlockCacheStats() {
+  return {
+    staticEntries: unlockStaticCache.size,
+    fileShaEntries: unlockFileShaCache.size,
+    procEntries: procInfoCache.size
+  };
+}
+
+function storeUnlockStaticCacheEntry(cacheKey, entry) {
+  if (unlockStaticCache.has(cacheKey)) {
+    unlockStaticCache.delete(cacheKey);
+  } else if (unlockStaticCache.size >= 64) {
+    const oldest = unlockStaticCache.keys().next().value;
+    if (oldest !== undefined) unlockStaticCache.delete(oldest);
+  }
+  unlockStaticCache.set(cacheKey, entry);
+}
+
+function enqueueUnlockTargetWrite(targetPath, taskFn, platform = process.platform) {
+  const key = normalizeUnlockStaticCacheKey(targetPath, platform);
   const prev = unlockTargetWriteQueues.get(key) || Promise.resolve();
   const run = prev.catch(() => {}).then(taskFn);
   const tail = run.finally(() => {
@@ -1673,12 +2289,12 @@ function enqueueUnlockTargetWrite(targetPath, taskFn) {
   return run;
 }
 
-/**
- * 完整分析二进制支持度与补丁状态（纯异步非阻塞版本，供主进程 IPC、CLI 及前端使用）
- */
 async function analyzeBinaryAsync(filePath, options = {}) {
-  const target = filePath || detectTargetBinary();
-  if (!target || !fs.existsSync(target)) {
+  const platform = options.platform || process.platform;
+  const fsImpl = options._fs || fs;
+  const existsFn = typeof fsImpl.existsSync === 'function' ? fsImpl.existsSync.bind(fsImpl) : fs.existsSync;
+  const target = filePath || detectTargetBinary(null, options);
+  if (!target || !existsFn(target)) {
     return {
       status: 'unsupported',
       targetPath: target,
@@ -1686,26 +2302,28 @@ async function analyzeBinaryAsync(filePath, options = {}) {
     };
   }
 
-  // 跨平台安全策略拦截：支持 Windows (x86-64) 与 Apple Silicon macOS (arm64)，显式排除 Linux/ELF 与 Intel Mac (x64)
-  if (process.platform !== 'win32' && process.platform !== 'darwin') {
+  const effectiveHostPlatform = (options.platform === 'win32' || options.platform === 'darwin')
+    ? options.platform
+    : process.platform;
+  if (effectiveHostPlatform !== 'win32' && effectiveHostPlatform !== 'darwin') {
     return {
       ok: false,
       status: 'unsupported',
       targetPath: target,
       format: 'ELF',
       arch: os.arch(),
-      reason: `暂未开放对 ${process.platform} 平台的写入支持：当前仅支持 Windows (x86-64) 与 macOS Apple Silicon (arm64)。`,
+      reason: `暂未开放对 ${effectiveHostPlatform} 平台的写入支持：当前仅支持 Windows (x86-64) 与 macOS (arm64 / x86-64)。`,
       isPlatformSupported: false
     };
   }
-  if (!filePath && process.platform === 'darwin' && os.arch() !== 'arm64') {
+  if (!filePath && platform === 'darwin' && os.arch() !== 'arm64' && os.arch() !== 'x64') {
     return {
       ok: false,
       status: 'unsupported',
       targetPath: target,
       format: 'Mach-O',
       arch: os.arch() === 'x64' ? 'x86-64' : os.arch(),
-      reason: '暂未开放对 Intel Mac (x86-64) 的写入支持：当前 macOS 二进制调整仅完成 Apple Silicon (arm64) 验证。',
+      reason: `暂未开放对当前 macOS 架构 (${os.arch()}) 的写入支持：当前仅支持 arm64 / x86-64。`,
       isPlatformSupported: false
     };
   }
@@ -1713,7 +2331,7 @@ async function analyzeBinaryAsync(filePath, options = {}) {
   let stats = options.preloadedStats || null;
   if (!stats) {
     try {
-      stats = await fs.promises.stat(target);
+      stats = await (fsImpl.promises ? fsImpl.promises.stat(target) : fs.promises.stat(target));
     } catch (e) {
       return {
         status: 'failed',
@@ -1723,21 +2341,36 @@ async function analyzeBinaryAsync(filePath, options = {}) {
     }
   }
 
-  const cacheKey = path.resolve(target).toLowerCase();
+  const cacheKey = normalizeUnlockStaticCacheKey(target, platform);
   const statSig = `${stats.size}:${stats.mtimeMs}`;
-  const expectedLimitKey = options.expectedLimit ?? '';
-  const allowCache = options.forceRefresh !== true && !options.preloadedBuf;
+  const allowCache = options.forceRefresh !== true && !options.preloadedBuf && !options._fs;
   let staticInfo = null;
 
   if (allowCache) {
     const cached = unlockStaticCache.get(cacheKey);
-    if (
-      cached &&
-      cached.statSig === statSig &&
-      cached.expectedLimitKey === expectedLimitKey &&
-      (options.skipSha256 === true || cached.currentSha256)
-    ) {
-      staticInfo = cached;
+    if (cached && cached.statSig === statSig) {
+      if (cached.earlyUnsupported) {
+        let earlySha = cached.earlyUnsupported.sha256 || '';
+        if (options.skipSha256 !== true && !earlySha) {
+          try {
+            earlySha = await sha256FileAsync(target, stats, fsImpl, platform);
+            cached.earlyUnsupported = { ...cached.earlyUnsupported, sha256: earlySha };
+          } catch {}
+        }
+        return {
+          ...cached.earlyUnsupported,
+          targetPath: target,
+          ...(options.skipSha256 === true ? { sha256: '' } : { sha256: earlySha })
+        };
+      }
+      if (options.skipSha256 !== true && !cached.currentSha256) {
+        try {
+          cached.currentSha256 = await sha256FileAsync(target, stats, fsImpl, platform);
+        } catch {}
+      }
+      if (options.skipSha256 === true || cached.currentSha256) {
+        staticInfo = cached;
+      }
     }
   }
 
@@ -1748,13 +2381,17 @@ async function analyzeBinaryAsync(filePath, options = {}) {
         options: sanitizeUnlockWorkerOptions(options)
       });
       if (workerRes && workerRes._workerHandled) {
+        if (workerRes.staticSnap && workerRes.staticSnap.statSig === statSig) {
+          storeUnlockStaticCacheEntry(cacheKey, workerRes.staticSnap);
+        }
         return workerRes.result;
       }
     }
     let buf = options.preloadedBuf || null;
     if (!buf) {
+      let precheck;
       try {
-        buf = await fs.promises.readFile(target);
+        precheck = await readBinaryWithHeaderPrecheckAsync(target, stats, fsImpl);
       } catch (e) {
         return {
           status: 'failed',
@@ -1762,6 +2399,23 @@ async function analyzeBinaryAsync(filePath, options = {}) {
           reason: `读取目标文件失败: ${e.message}`
         };
       }
+      if (precheck.earlyError) {
+        let earlySha = '';
+        if (options.skipSha256 !== true) {
+          try { earlySha = await sha256FileAsync(target, stats, fsImpl, platform); } catch {}
+        }
+        const earlyUnsupported = {
+          status: 'unsupported',
+          targetPath: target,
+          sha256: earlySha,
+          reason: precheck.earlyError
+        };
+        if (!options._fs) {
+          storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+        }
+        return earlyUnsupported;
+      }
+      buf = precheck.buf;
     }
 
     const currentSha256 = options.skipSha256 === true ? '' : await sha256BufferAsync(buf);
@@ -1770,18 +2424,22 @@ async function analyzeBinaryAsync(filePath, options = {}) {
     try {
       container = findTextSection(buf);
     } catch (e) {
-      return {
+      const earlyUnsupported = {
         status: 'unsupported',
         targetPath: target,
         sha256: currentSha256,
         reason: e.message
       };
+      if (!options._fs && !options.preloadedBuf) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
     }
 
     const { textVA, textOff, arch, format } = container;
 
     if (!isSupportedUnlockTarget(format, arch)) {
-      return {
+      const earlyUnsupported = {
         status: 'unsupported',
         targetPath: target,
         arch,
@@ -1790,6 +2448,10 @@ async function analyzeBinaryAsync(filePath, options = {}) {
         isPlatformSupported: false,
         reason: getUnsupportedTargetReason(format, arch)
       };
+      if (!options._fs && !options.preloadedBuf) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
     }
 
     await yieldEventLoop();
@@ -1798,7 +2460,7 @@ async function analyzeBinaryAsync(filePath, options = {}) {
     try {
       funcsData = buildFunctions(buf);
     } catch (e) {
-      return {
+      const earlyUnsupported = {
         status: 'unsupported',
         targetPath: target,
         arch,
@@ -1806,6 +2468,10 @@ async function analyzeBinaryAsync(filePath, options = {}) {
         sha256: currentSha256,
         reason: e.message
       };
+      if (!options._fs && !options.preloadedBuf) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
     }
 
     const { funcs, totalSymbols } = funcsData;
@@ -1813,10 +2479,11 @@ async function analyzeBinaryAsync(filePath, options = {}) {
 
     const symCheckpoint = funcs[FUNC_CHECKPOINT];
     const symExp = funcs[FUNC_EXP_CHECKPOINT];
+    const symExpV2 = funcs[FUNC_EXP_OVERRIDE_V2];
     const symSelect = funcs[FUNC_SELECT_EXP_KEY];
 
-    if (!symCheckpoint || !symExp) {
-      return {
+    if (!symCheckpoint || (!symExp && !symExpV2)) {
+      const earlyUnsupported = {
         status: 'unsupported',
         targetPath: target,
         arch,
@@ -1825,17 +2492,25 @@ async function analyzeBinaryAsync(filePath, options = {}) {
         sha256: currentSha256,
         reason: '缺少核心检查点上限符号 (utils.GetCheckpointConfig 或 config.applyFeatureProviderCheckpointOverrideConfig)'
       };
+      if (!options._fs && !options.preloadedBuf) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
     }
 
     await yieldEventLoop();
 
     const gate3a = checkGate3A(buf, textOff, symCheckpoint, arch, options);
-    const gate3b = checkGate3B(buf, textVA, textOff, symExp, symSelect, arch);
+    let gate3b = symExp
+      ? checkGate3B(buf, textVA, textOff, symExp, symSelect, arch)
+      : { status: 'unknown', reason: '缺符号 config.applyFeatureProviderCheckpointOverrideConfig' };
+    if (gate3b.status === 'unknown' && symExpV2) {
+      gate3b = checkGate3B(buf, textVA, textOff, symExpV2, symSelect, arch);
+    }
     const serializerGate = checkSerializerGate(buf, arch);
 
     staticInfo = {
       statSig,
-      expectedLimitKey,
       container,
       currentSha256,
       totalSymbols,
@@ -1844,15 +2519,14 @@ async function analyzeBinaryAsync(filePath, options = {}) {
       gate3b,
       serializerGate
     };
-    if (!options.expectedLimit) {
-      unlockStaticCache.set(cacheKey, staticInfo);
+    if (!options._fs) {
+      storeUnlockStaticCacheEntry(cacheKey, staticInfo);
     }
   }
 
-  // 异步非阻塞枚举进程信息（可选跳过以降低高频批量探测开销）
   const proc = options.skipProcessCheck
     ? { isRunning: false, locked: false, pid: null, startTimeMs: null }
-    : await getRunningLanguageServerInfoAsync(target, options.forceRefresh === true);
+    : await getRunningLanguageServerInfoAsync(target, options.forceRefresh === true, options);
   const manifest = loadManifest(options.backupDir);
   const sidecar = loadGate3BSidecar(options.backupDir);
   const observedBudget = Number(options?.currentBudget || options?.observedBudget || 0);
@@ -1871,16 +2545,17 @@ async function analyzeBinaryAsync(filePath, options = {}) {
     manifest,
     sidecar,
     observedBudget,
-    backupDir: options.backupDir
+    backupDir: options.backupDir,
+    platform
   });
 }
 
-/**
- * 同步分析（保持与单测兼容，使用非阻塞快速探测）
- */
 function analyzeBinary(filePath, options = {}) {
-  const target = filePath || detectTargetBinary();
-  if (!target || !fs.existsSync(target)) {
+  const platform = options.platform || process.platform;
+  const fsImpl = options._fs || fs;
+  const existsFn = typeof fsImpl.existsSync === 'function' ? fsImpl.existsSync.bind(fsImpl) : fs.existsSync;
+  const target = filePath || detectTargetBinary(null, options);
+  if (!target || !existsFn(target)) {
     return {
       status: 'unsupported',
       targetPath: target,
@@ -1888,113 +2563,215 @@ function analyzeBinary(filePath, options = {}) {
     };
   }
 
-  let buf;
-  let stats;
-  try {
-    stats = fs.statSync(target);
-    buf = fs.readFileSync(target);
-  } catch (e) {
-    return {
-      status: 'failed',
-      targetPath: target,
-      reason: `读取目标文件失败: ${e.message}`
-    };
+  let stats = options.preloadedStats || null;
+  if (!stats) {
+    try {
+      stats = fsImpl.statSync(target);
+    } catch (e) {
+      return {
+        status: 'failed',
+        targetPath: target,
+        reason: `读取目标文件失败: ${e.message}`
+      };
+    }
   }
 
-  const currentSha256 = sha256Buffer(buf);
+  const cacheKey = normalizeUnlockStaticCacheKey(target, platform);
+  const statSig = `${stats.size}:${stats.mtimeMs}`;
+  const allowCache = options.forceRefresh !== true
+    && !options.preloadedBuf
+    && !options._fs
+    && fs.readFileSync === ORIG_UNLOCK_FS_READ_SYNC;
 
-  let container;
-  try {
-    container = findTextSection(buf);
-  } catch (e) {
-    return {
-      status: 'unsupported',
-      targetPath: target,
-      sha256: currentSha256,
-      reason: e.message
-    };
+  let staticInfo = null;
+  if (allowCache) {
+    const cached = unlockStaticCache.get(cacheKey);
+    if (cached && cached.statSig === statSig) {
+      if (cached.earlyUnsupported) {
+        let earlySha = cached.earlyUnsupported.sha256 || '';
+        if (options.skipSha256 !== true && !earlySha) {
+          try {
+            earlySha = sha256File(target, stats, fsImpl, platform);
+            cached.earlyUnsupported = { ...cached.earlyUnsupported, sha256: earlySha };
+          } catch {}
+        }
+        return {
+          ...cached.earlyUnsupported,
+          targetPath: target,
+          ...(options.skipSha256 === true ? { sha256: '' } : { sha256: earlySha })
+        };
+      }
+      if (options.skipSha256 !== true && !cached.currentSha256) {
+        try {
+          cached.currentSha256 = sha256File(target, stats, fsImpl, platform);
+        } catch {}
+      }
+      if (options.skipSha256 === true || cached.currentSha256) {
+        staticInfo = cached;
+      }
+    }
   }
 
-  const { textVA, textOff, arch, format } = container;
+  if (!staticInfo) {
+    let buf = options.preloadedBuf || null;
+    if (!buf) {
+      let precheck;
+      try {
+        precheck = readBinaryWithHeaderPrecheckSync(target, stats, fsImpl);
+      } catch (e) {
+        return {
+          status: 'failed',
+          targetPath: target,
+          reason: `读取目标文件失败: ${e.message}`
+        };
+      }
+      if (precheck.earlyError) {
+        let earlySha = '';
+        if (options.skipSha256 !== true) {
+          try { earlySha = sha256File(target, stats, fsImpl, platform); } catch {}
+        }
+        const earlyUnsupported = {
+          status: 'unsupported',
+          targetPath: target,
+          sha256: earlySha,
+          reason: precheck.earlyError
+        };
+        if (!options._fs && fs.readFileSync === ORIG_UNLOCK_FS_READ_SYNC) {
+          storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+        }
+        return earlyUnsupported;
+      }
+      buf = precheck.buf;
+    }
 
-  if (!isSupportedUnlockTarget(format, arch)) {
-    return {
-      status: 'unsupported',
-      targetPath: target,
-      arch,
-      format,
-      sha256: currentSha256,
-      isPlatformSupported: false,
-      reason: getUnsupportedTargetReason(format, arch)
-    };
-  }
+    const currentSha256 = options.skipSha256 === true ? '' : sha256Buffer(buf);
 
-  let funcsData;
-  try {
-    funcsData = buildFunctions(buf);
-  } catch (e) {
-    return {
-      status: 'unsupported',
-      targetPath: target,
-      arch,
-      format,
-      sha256: currentSha256,
-      reason: e.message
-    };
-  }
+    let container;
+    try {
+      container = findTextSection(buf);
+    } catch (e) {
+      const earlyUnsupported = {
+        status: 'unsupported',
+        targetPath: target,
+        sha256: currentSha256,
+        reason: e.message
+      };
+      if (!options._fs && !options.preloadedBuf && fs.readFileSync === ORIG_UNLOCK_FS_READ_SYNC) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
+    }
 
-  const { funcs, totalSymbols } = funcsData;
-  const mode = resolveBinaryModeLabel(funcs, target);
+    const { textVA, textOff, arch, format } = container;
 
-  const symCheckpoint = funcs[FUNC_CHECKPOINT];
-  const symExp = funcs[FUNC_EXP_CHECKPOINT];
-  const symSelect = funcs[FUNC_SELECT_EXP_KEY];
+    if (!isSupportedUnlockTarget(format, arch)) {
+      const earlyUnsupported = {
+        status: 'unsupported',
+        targetPath: target,
+        arch,
+        format,
+        sha256: currentSha256,
+        isPlatformSupported: false,
+        reason: getUnsupportedTargetReason(format, arch)
+      };
+      if (!options._fs && !options.preloadedBuf && fs.readFileSync === ORIG_UNLOCK_FS_READ_SYNC) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
+    }
 
-  if (!symCheckpoint || !symExp) {
-    return {
-      status: 'unsupported',
-      targetPath: target,
-      arch,
-      format,
+    let funcsData;
+    try {
+      funcsData = buildFunctions(buf);
+    } catch (e) {
+      const earlyUnsupported = {
+        status: 'unsupported',
+        targetPath: target,
+        arch,
+        format,
+        sha256: currentSha256,
+        reason: e.message
+      };
+      if (!options._fs && !options.preloadedBuf && fs.readFileSync === ORIG_UNLOCK_FS_READ_SYNC) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
+    }
+
+    const { funcs, totalSymbols } = funcsData;
+    const mode = resolveBinaryModeLabel(funcs, target);
+
+    const symCheckpoint = funcs[FUNC_CHECKPOINT];
+    const symExp = funcs[FUNC_EXP_CHECKPOINT];
+    const symExpV2 = funcs[FUNC_EXP_OVERRIDE_V2];
+    const symSelect = funcs[FUNC_SELECT_EXP_KEY];
+
+    if (!symCheckpoint || (!symExp && !symExpV2)) {
+      const earlyUnsupported = {
+        status: 'unsupported',
+        targetPath: target,
+        arch,
+        format,
+        mode,
+        sha256: currentSha256,
+        reason: '缺少核心检查点上限符号 (utils.GetCheckpointConfig 或 config.applyFeatureProviderCheckpointOverrideConfig)'
+      };
+      if (!options._fs && !options.preloadedBuf && fs.readFileSync === ORIG_UNLOCK_FS_READ_SYNC) {
+        storeUnlockStaticCacheEntry(cacheKey, { statSig, earlyUnsupported });
+      }
+      return earlyUnsupported;
+    }
+
+    const gate3a = checkGate3A(buf, textOff, symCheckpoint, arch, options);
+    let gate3b = symExp
+      ? checkGate3B(buf, textVA, textOff, symExp, symSelect, arch)
+      : { status: 'unknown', reason: '缺符号 config.applyFeatureProviderCheckpointOverrideConfig' };
+    if (gate3b.status === 'unknown' && symExpV2) {
+      gate3b = checkGate3B(buf, textVA, textOff, symExpV2, symSelect, arch);
+    }
+    const serializerGate = checkSerializerGate(buf, arch);
+
+    staticInfo = {
+      statSig,
+      container,
+      currentSha256,
+      totalSymbols,
       mode,
-      sha256: currentSha256,
-      reason: '缺少核心检查点上限符号 (utils.GetCheckpointConfig 或 config.applyFeatureProviderCheckpointOverrideConfig)'
+      gate3a,
+      gate3b,
+      serializerGate
     };
+    if (!options._fs && fs.readFileSync === ORIG_UNLOCK_FS_READ_SYNC) {
+      storeUnlockStaticCacheEntry(cacheKey, staticInfo);
+    }
   }
 
-  const gate3a = checkGate3A(buf, textOff, symCheckpoint, arch, options);
-  const gate3b = checkGate3B(buf, textVA, textOff, symExp, symSelect, arch);
-  const serializerGate = checkSerializerGate(buf, arch);
-
-  const proc = checkProcessActivity(target);
+  const proc = options.skipProcessCheck
+    ? { isRunning: false, locked: false, pid: null, startTimeMs: null }
+    : checkProcessActivity(target, options);
   const manifest = loadManifest(options.backupDir);
   const sidecar = loadGate3BSidecar(options.backupDir);
   const observedBudget = Number(options?.currentBudget || options?.observedBudget || 0);
 
   return buildAnalysisResult({
     target,
-    container,
+    container: staticInfo.container,
     stats,
-    currentSha256,
-    totalSymbols,
-    mode,
-    gate3a,
-    gate3b,
-    serializerGate,
+    currentSha256: staticInfo.currentSha256,
+    totalSymbols: staticInfo.totalSymbols,
+    mode: staticInfo.mode,
+    gate3a: staticInfo.gate3a,
+    gate3b: staticInfo.gate3b,
+    serializerGate: staticInfo.serializerGate,
     proc,
     manifest,
     sidecar,
     observedBudget,
-    backupDir: options.backupDir
+    backupDir: options.backupDir,
+    platform
   });
 }
 
-/**
- * 执行上下文加长解锁 (Apply)
- */
-/**
- * Windows 占用下安全原子写盘与回滚共用助手
- */
 function atomicWriteBinary(targetPath, buf, tempTag = 'new', writeOpts = {}) {
   if ((process.platform === 'darwin' || writeOpts.forceCodesign === true) && isMachO64Buffer(buf)) {
     try {
@@ -2021,7 +2798,7 @@ function atomicWriteBinary(targetPath, buf, tempTag = 'new', writeOpts = {}) {
     }
   }
 
-  const tmpNew = `${targetPath}.${tempTag}_${Date.now()}`;
+  const tmpNew = `${targetPath}.${tempTag}_${createAtomicTempSuffix()}`;
   let usedRenameTrick = false;
   let tmpOldCreated = null;
 
@@ -2031,7 +2808,7 @@ function atomicWriteBinary(targetPath, buf, tempTag = 'new', writeOpts = {}) {
       fs.copyFileSync(tmpNew, targetPath);
     } catch (e) {
       if (process.platform === 'win32' && (e.code === 'EBUSY' || e.code === 'EPERM')) {
-        const tmpOld = `${targetPath}.old_${Date.now()}`;
+        const tmpOld = `${targetPath}.old_${createAtomicTempSuffix()}`;
         fs.renameSync(targetPath, tmpOld);
         tmpOldCreated = tmpOld;
         try {
@@ -2074,9 +2851,6 @@ function atomicWriteBinary(targetPath, buf, tempTag = 'new', writeOpts = {}) {
   return { ok: true, usedRenameTrick };
 }
 
-/**
- * 异步安全原子写盘与回滚助手（避免大二进制 writeFileSync/copyFileSync 阻塞主线程）
- */
 async function atomicWriteBinaryAsync(targetPath, buf, tempTag = 'new', writeOpts = {}) {
   if ((process.platform === 'darwin' || writeOpts.forceCodesign === true) && isMachO64Buffer(buf)) {
     try {
@@ -2103,7 +2877,7 @@ async function atomicWriteBinaryAsync(targetPath, buf, tempTag = 'new', writeOpt
     }
   }
 
-  const tmpNew = `${targetPath}.${tempTag}_${Date.now()}`;
+  const tmpNew = `${targetPath}.${tempTag}_${createAtomicTempSuffix()}`;
   let usedRenameTrick = false;
   let tmpOldCreated = null;
 
@@ -2113,7 +2887,7 @@ async function atomicWriteBinaryAsync(targetPath, buf, tempTag = 'new', writeOpt
       await fs.promises.copyFile(tmpNew, targetPath);
     } catch (e) {
       if (process.platform === 'win32' && (e.code === 'EBUSY' || e.code === 'EPERM')) {
-        const tmpOld = `${targetPath}.old_${Date.now()}`;
+        const tmpOld = `${targetPath}.old_${createAtomicTempSuffix()}`;
         await fs.promises.rename(targetPath, tmpOld);
         tmpOldCreated = tmpOld;
         try {
@@ -2156,9 +2930,6 @@ async function atomicWriteBinaryAsync(targetPath, buf, tempTag = 'new', writeOpt
   return { ok: true, usedRenameTrick };
 }
 
-/**
- * 解析并规范化目标上下文调整参数
- */
 function normalizeUnlockTargetOptions(options = {}) {
   const hasLimitParam = options?.limitTokens !== undefined && options?.limitTokens !== null && options?.limitTokens !== '';
   const rawMode = options?.mode ? String(options.mode).trim().toLowerCase() : (hasLimitParam ? 'fixed' : 'dynamic');
@@ -2184,9 +2955,6 @@ function normalizeUnlockTargetOptions(options = {}) {
   return { ok: false, error: `未知上下文模式: ${options.mode}`, code: 'INVALID_MODE' };
 }
 
-/**
- * 安全解析写入/恢复目标二进制路径：测试/隔离上下文或拼错路径字段名时严禁回退系统安装目录
- */
 function resolveUnlockTargetPath(options = {}) {
   const typoKey = ['binPath', 'binaryPath', 'filePath', 'path', 'target'].find(
     (k) => options[k] !== undefined && options[k] !== null && String(options[k]).trim() !== ''
@@ -2206,7 +2974,8 @@ function resolveUnlockTargetPath(options = {}) {
     options.homeDir ||
     options.stateDir ||
     options.skipProcessCheck ||
-    process.env.NODE_TEST_CONTEXT
+    process.env.NODE_TEST_CONTEXT ||
+    String(process.env.AG_METER_TEST_MODE || '').trim() === '1'
   );
   if (hasIsolationContext) {
     return {
@@ -2226,15 +2995,141 @@ function resolveUnlockTargetPath(options = {}) {
   }
 }
 
-/**
- * 执行上下文长度模式应用与已知态安全互切 (default / fixed / dynamic)
- */
+function ensureOrigBackupSync(backupFile, buf, expectedSha256, opts = {}) {
+  const dir = path.dirname(backupFile);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  if (fs.existsSync(backupFile)) {
+    try {
+      const existingSha = sha256File(backupFile);
+      if (existingSha === expectedSha256) {
+        return { ok: true, reused: true, backupFile };
+      }
+    } catch {}
+  }
+  const base = path.basename(backupFile);
+  const tmpPath = path.join(dir, `.${base}.${createAtomicTempSuffix()}.tmp`);
+  const fsyncFn = typeof opts.fsyncSync === 'function' ? opts.fsyncSync : fs.fsyncSync;
+  const renameFn = typeof opts.renameSync === 'function' ? opts.renameSync : fs.renameSync;
+  const unlinkFn = typeof opts.unlinkSync === 'function' ? opts.unlinkSync : fs.unlinkSync;
+  const sleepFn = typeof opts.sleepSync === 'function' ? opts.sleepSync : sleepUnlockRetrySync;
+  const maxRetries = Math.max(0, Math.min(8, Number.isInteger(opts.maxRetries) ? opts.maxRetries : 5));
+  const retryDelays = [15, 30, 60, 100, 150, 200, 250, 300];
+  let fd = null;
+  let tmpWritten = false;
+  let renamed = false;
+  try {
+    fd = fs.openSync(tmpPath, 'w', 0o600);
+    tmpWritten = true;
+    let offset = 0;
+    while (offset < buf.length) {
+      const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+      if (!Number.isFinite(written) || written <= 0) {
+        throw new Error('原版备份写入字节数为 0');
+      }
+      offset += written;
+    }
+    fsyncFn(fd);
+    fs.closeSync(fd);
+    fd = null;
+    const backupSha = sha256File(tmpPath);
+    if (backupSha !== expectedSha256) {
+      return { ok: false, error: '原版备份哈希校验不匹配，操作已中止。' };
+    }
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        renameFn(tmpPath, backupFile);
+        renamed = true;
+        return { ok: true, reused: false, backupFile };
+      } catch (err) {
+        const code = String(err?.code || '');
+        if (!TRANSIENT_UNLOCK_RENAME_CODES.has(code) || attempt >= maxRetries) {
+          throw err;
+        }
+        sleepFn(retryDelays[attempt] || 150);
+      }
+    }
+  } catch (e) {
+    return { ok: false, error: `创建原版备份失败: ${e.message}` };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (tmpWritten && !renamed) {
+      try { unlinkFn(tmpPath); } catch {}
+    }
+  }
+}
+
+async function ensureOrigBackupAsync(backupFile, buf, expectedSha256, opts = {}) {
+  const dir = path.dirname(backupFile);
+  if (!fs.existsSync(dir)) {
+    await fs.promises.mkdir(dir, { recursive: true });
+  }
+  if (fs.existsSync(backupFile)) {
+    try {
+      const existingSha = await sha256FileAsync(backupFile);
+      if (existingSha === expectedSha256) {
+        return { ok: true, reused: true, backupFile };
+      }
+    } catch {}
+  }
+  const base = path.basename(backupFile);
+  const tmpPath = path.join(dir, `.${base}.${createAtomicTempSuffix()}.tmp`);
+  const renameFn = typeof opts.rename === 'function' ? opts.rename : fs.promises.rename;
+  const unlinkFn = typeof opts.unlink === 'function' ? opts.unlink : fs.promises.unlink;
+  const maxRetries = Math.max(0, Math.min(8, Number.isInteger(opts.maxRetries) ? opts.maxRetries : 5));
+  const retryDelays = [15, 30, 60, 100, 150, 200, 250, 300];
+  let fh = null;
+  let tmpWritten = false;
+  let renamed = false;
+  try {
+    fh = await fs.promises.open(tmpPath, 'w', 0o600);
+    tmpWritten = true;
+    await fh.writeFile(buf);
+    if (typeof opts.fsync === 'function') {
+      await opts.fsync(fh.fd, tmpPath);
+    } else {
+      await fh.sync();
+    }
+    await fh.close();
+    fh = null;
+    const backupSha = await sha256FileAsync(tmpPath);
+    if (backupSha !== expectedSha256) {
+      return { ok: false, error: '原版备份哈希校验不匹配，操作已中止。' };
+    }
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        await renameFn(tmpPath, backupFile);
+        renamed = true;
+        return { ok: true, reused: false, backupFile };
+      } catch (err) {
+        const code = String(err?.code || '');
+        if (!TRANSIENT_UNLOCK_RENAME_CODES.has(code) || attempt >= maxRetries) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt] || 150));
+      }
+    }
+  } catch (e) {
+    return { ok: false, error: `创建原版备份失败: ${e.message}` };
+  } finally {
+    if (fh !== null) {
+      try { await fh.close(); } catch {}
+    }
+    if (tmpWritten && !renamed) {
+      try { await unlinkFn(tmpPath); } catch {}
+    }
+  }
+}
+
 function applyUnlock(options = {}) {
   if (process.platform !== 'win32' && process.platform !== 'darwin') {
     return {
       ok: false,
       code: 'PLATFORM_UNSUPPORTED',
-      error: `当前平台 (${process.platform}) 暂未通过安全写入与签名验证验收，已自动拦截写入操作，确保客户端稳定。`
+      error: `当前平台 (${process.platform}) 暂未通过安全写入与签名验证，已自动拦截写入操作，确保客户端稳定。`
     };
   }
 
@@ -2264,53 +3159,8 @@ function applyUnlock(options = {}) {
     };
   }
 
-  // 幂等检查
-  if (targetSpec.mode === 'default' && analysis.status === 'not_patched') {
-    return {
-      ok: true,
-      alreadyPatched: true,
-      alreadyRestored: true,
-      alreadyMatched: true,
-      configuredMode: 'default',
-      configuredLimitTokens: analysis.gate3a?.origLimit || DEFAULT_CHECKPOINT_TOKENS,
-      needsRestart: false,
-      message: '当前已经处于宿主默认状态，无需重复切换。',
-      analysis
-    };
-  }
-  if (
-    targetSpec.mode === 'dynamic' &&
-    analysis.status !== 'not_patched' &&
-    analysis.configuredMode === 'dynamic'
-  ) {
-    return {
-      ok: true,
-      alreadyPatched: true,
-      alreadyMatched: true,
-      configuredMode: 'dynamic',
-      configuredLimitTokens: null,
-      needsRestart: analysis.status === 'patched_pending_restart',
-      message: '当前已经处于「动态跟随模型（透传）」模式，无需重复写入。',
-      analysis
-    };
-  }
-  if (
-    targetSpec.mode === 'fixed' &&
-    analysis.status !== 'not_patched' &&
-    analysis.configuredMode === 'fixed' &&
-    analysis.configuredLimitTokens === targetSpec.limitTokens
-  ) {
-    return {
-      ok: true,
-      alreadyPatched: true,
-      alreadyMatched: true,
-      configuredMode: 'fixed',
-      configuredLimitTokens: targetSpec.limitTokens,
-      needsRestart: analysis.status === 'patched_pending_restart',
-      message: `当前已经应用固定上限 ${targetSpec.limitTokens.toLocaleString('en-US')} tokens，无需重复写入。`,
-      analysis
-    };
-  }
+  const idemRes = checkUnlockIdempotency(targetSpec, analysis, options);
+  if (idemRes) return idemRes;
 
   const { gate3a, gate3b, serializerGate, arch, targetPath, sha256: beforeSha256, fileSize } = analysis;
   const backupDir = getUnlockBackupDir(options.backupDir);
@@ -2319,7 +3169,6 @@ function applyUnlock(options = {}) {
   const buf = fs.readFileSync(targetPath);
   const container = findTextSection(buf);
 
-  // 处理切回官方默认模式时对 Gate 3B 原始字节的安全核验
   let gate3bOrigBytesForDefault = null;
   if (targetSpec.mode === 'default') {
     if (gate3b.status === 'patched') {
@@ -2345,22 +3194,15 @@ function applyUnlock(options = {}) {
     }
   }
 
-  // 若当前为官方原版，首次修改前必须保存完整原版备份与 Gate 3B sidecar
   let manifestToSave = existingManifest && doesManifestMatchContainer(existingManifest, container, targetPath)
     ? { ...existingManifest }
     : null;
 
   if (analysis.status === 'not_patched') {
     const backupFile = path.join(backupDir, `${path.basename(targetPath)}_${beforeSha256.slice(0, 12)}.orig`);
-    try {
-      fs.copyFileSync(targetPath, backupFile);
-      const backupSha = sha256File(backupFile);
-      if (backupSha !== beforeSha256) {
-        if (fs.existsSync(backupFile)) fs.unlinkSync(backupFile);
-        return { ok: false, error: '原版备份哈希校验不匹配，操作已中止。' };
-      }
-    } catch (e) {
-      return { ok: false, error: `创建原版备份失败: ${e.message}` };
+    const backupRes = ensureOrigBackupSync(backupFile, buf, beforeSha256, options._backupWriteOpts || {});
+    if (!backupRes.ok) {
+      return { ok: false, error: backupRes.error };
     }
 
     if (gate3b.origHex) {
@@ -2396,7 +3238,6 @@ function applyUnlock(options = {}) {
     };
   }
 
-  // 写入 Gate 3A (clamp + 若存在则同步写 default 站点) 与可选 Serializer 前端门禁
   const serializerPatched = patchUnlockBuffer(buf, targetSpec, gate3a, gate3b, serializerGate, gate3bOrigBytesForDefault, arch);
 
   const writeRes = atomicWriteBinary(targetPath, buf, 'new', {
@@ -2411,7 +3252,11 @@ function applyUnlock(options = {}) {
   }
   const afterSha256 = isMachO64Buffer(buf) ? sha256File(targetPath) : sha256Buffer(buf);
 
-  const syncedConfigs = syncExternalContextConfigs(targetSpec.mode, targetSpec.limitTokens, options);
+  const combinedWarnings = Array.isArray(targetSpec.warnings) ? targetSpec.warnings.slice() : [];
+  const syncedConfigs = syncExternalContextConfigs(targetSpec.mode, targetSpec.limitTokens, {
+    ...options,
+    warnings: combinedWarnings
+  });
 
   const effectiveLimitTokens = targetSpec.mode === 'default'
     ? (gate3a.origLimit || DEFAULT_CHECKPOINT_TOKENS)
@@ -2453,7 +3298,7 @@ function applyUnlock(options = {}) {
     syncedConfigs,
     signatureMode: writeRes.signatureMode || null,
     entitlementsPreserved: Boolean(writeRes.entitlementsPreserved),
-    warnings: targetSpec.warnings || [],
+    warnings: combinedWarnings,
     scopeNote: analysis.scopeNotice,
     beforeSha256,
     afterSha256,
@@ -2462,9 +3307,6 @@ function applyUnlock(options = {}) {
   };
 }
 
-/**
- * 恢复原版二进制 (Restore) — 严格校验路径、PE 构建版本与完整哈希匹配
- */
 function restoreUnlock(options = {}) {
   if (process.platform !== 'win32' && process.platform !== 'darwin') {
     return {
@@ -2496,7 +3338,6 @@ function restoreUnlock(options = {}) {
     return { ok: false, error: `解析当前二进制容器失败，拒绝恢复: ${e.message}` };
   }
 
-  // 1. 优先使用经完整路径 + 完整 SHA-256 + PE 构建指纹校验通过的官方原版备份
   if (manifest && manifest.backupPath && fs.existsSync(manifest.backupPath)) {
     if (!isSameTargetPath(manifest.targetPath, target)) {
       return { ok: false, error: '安装记录目标与当前恢复目标不一致，拒绝跨路径还原。' };
@@ -2518,7 +3359,18 @@ function restoreUnlock(options = {}) {
     if (currentSha256 === manifest.origSha256) {
       manifest.needsRestart = false;
       saveManifest(manifest, options.backupDir);
-      return { ok: true, alreadyRestored: true, message: '当前已经是官方原版，无需重复恢复。' };
+      const combinedWarnings = [];
+      const syncedConfigs = syncExternalContextConfigs('default', null, {
+        ...options,
+        warnings: combinedWarnings
+      });
+      return {
+        ok: true,
+        alreadyRestored: true,
+        syncedConfigs,
+        warnings: combinedWarnings,
+        message: '当前已经是官方原版，无需重复恢复。'
+      };
     }
 
     const backupBuf = fs.readFileSync(manifest.backupPath);
@@ -2545,7 +3397,6 @@ function restoreUnlock(options = {}) {
     };
   }
 
-  // 2. 无匹配整包备份时：仅当匹配当前 PE 构建且同构建 Gate 3B sidecar 完整可用时，按确定性特征逆向还原
   const analysis = analyzeBinary(target, { backupDir: options.backupDir });
   if (analysis.status === 'not_patched') {
     const syncedConfigs = syncExternalContextConfigs('default', null, options);
@@ -2568,11 +3419,20 @@ function restoreUnlock(options = {}) {
     if (!writeRes.ok) {
       return { ok: false, error: `逆向还原写入失败: ${writeRes.error}` };
     }
+    const restoredSha256 = isMachO64Buffer(currentBuf) ? sha256File(target) : sha256Buffer(currentBuf);
+    reconcileManifestAfterSidecarRestore(manifest, {
+      target,
+      container,
+      analysis,
+      restoredSha256,
+      backupDir: options.backupDir
+    });
     const syncedConfigs = syncExternalContextConfigs('default', null, options);
 
     return {
       ok: true,
       needsRestart: true,
+      afterSha256: restoredSha256,
       syncedConfigs,
       message: '已通过同构建校验记录恢复官方原版！请重启 Antigravity 客户端生效。'
     };
@@ -2585,19 +3445,23 @@ function restoreUnlock(options = {}) {
   };
 }
 
-/**
- * 复用：幂等性判定，避免重复改写同一二进制
- */
-function checkUnlockIdempotency(targetSpec, analysis) {
+function checkUnlockIdempotency(targetSpec, analysis, options = {}) {
   if (targetSpec.mode === 'default' && analysis.status === 'not_patched') {
+    const combinedWarnings = Array.isArray(targetSpec.warnings) ? targetSpec.warnings.slice() : [];
+    const syncedConfigs = syncExternalContextConfigs('default', null, {
+      ...options,
+      warnings: combinedWarnings
+    });
     return {
       ok: true,
       alreadyPatched: true,
       alreadyRestored: true,
       alreadyMatched: true,
       configuredMode: 'default',
-      configuredLimitTokens: DEFAULT_CHECKPOINT_TOKENS,
+      configuredLimitTokens: analysis.gate3a?.origLimit || DEFAULT_CHECKPOINT_TOKENS,
       needsRestart: false,
+      syncedConfigs,
+      warnings: combinedWarnings,
       message: '当前已经处于宿主默认状态，无需重复切换。',
       analysis
     };
@@ -2607,6 +3471,11 @@ function checkUnlockIdempotency(targetSpec, analysis) {
     analysis.status !== 'not_patched' &&
     analysis.configuredMode === 'dynamic'
   ) {
+    const combinedWarnings = Array.isArray(targetSpec.warnings) ? targetSpec.warnings.slice() : [];
+    const syncedConfigs = syncExternalContextConfigs('dynamic', null, {
+      ...options,
+      warnings: combinedWarnings
+    });
     return {
       ok: true,
       alreadyPatched: true,
@@ -2614,6 +3483,8 @@ function checkUnlockIdempotency(targetSpec, analysis) {
       configuredMode: 'dynamic',
       configuredLimitTokens: null,
       needsRestart: analysis.status === 'patched_pending_restart',
+      syncedConfigs,
+      warnings: combinedWarnings,
       message: '当前已经处于「动态跟随模型（透传）」模式，无需重复写入。',
       analysis
     };
@@ -2624,6 +3495,11 @@ function checkUnlockIdempotency(targetSpec, analysis) {
     analysis.configuredMode === 'fixed' &&
     analysis.configuredLimitTokens === targetSpec.limitTokens
   ) {
+    const combinedWarnings = Array.isArray(targetSpec.warnings) ? targetSpec.warnings.slice() : [];
+    const syncedConfigs = syncExternalContextConfigs('fixed', targetSpec.limitTokens, {
+      ...options,
+      warnings: combinedWarnings
+    });
     return {
       ok: true,
       alreadyPatched: true,
@@ -2631,6 +3507,8 @@ function checkUnlockIdempotency(targetSpec, analysis) {
       configuredMode: 'fixed',
       configuredLimitTokens: targetSpec.limitTokens,
       needsRestart: analysis.status === 'patched_pending_restart',
+      syncedConfigs,
+      warnings: combinedWarnings,
       message: `当前已经应用固定上限 ${targetSpec.limitTokens.toLocaleString('en-US')} tokens，无需重复写入。`,
       analysis
     };
@@ -2638,9 +3516,6 @@ function checkUnlockIdempotency(targetSpec, analysis) {
   return null;
 }
 
-/**
- * 复用：按目标规格就地修改二进制 Buffer 中的 Gate 3A/3B 与 Serializer 门禁
- */
 function patchUnlockBuffer(buf, targetSpec, gate3a, gate3b, serializerGate, gate3bOrigBytesForDefault, arch = 'x86-64') {
   let serializerPatched = false;
   const isArm64 = arch === 'arm64';
@@ -2652,6 +3527,14 @@ function patchUnlockBuffer(buf, targetSpec, gate3a, gate3b, serializerGate, gate
       }
     } else {
       buf.fill(0x90, gate3b.offset, gate3b.offset + (gate3b.length || 2));
+    }
+  };
+
+  const writeGate3BPatch = () => {
+    if (Array.isArray(gate3b.patchBytes) && gate3b.patchBytes.length > 0) {
+      buf.set(Buffer.from(gate3b.patchBytes), gate3b.offset);
+    } else {
+      writeGate3BNop();
     }
   };
 
@@ -2673,7 +3556,7 @@ function patchUnlockBuffer(buf, targetSpec, gate3a, gate3b, serializerGate, gate
       buf.set(isArm64 ? buildDefConstArm64(targetSpec.limitTokens) : buildDefConstX64(targetSpec.limitTokens), gate3a.defaultOffset);
     }
     if (gate3b.status === 'unpatched') {
-      writeGate3BNop();
+      writeGate3BPatch();
     }
     if (!isArm64 && serializerGate && serializerGate.present && serializerGate.offset !== null) {
       buf.set(buildSerializerConstX64(targetSpec.limitTokens), serializerGate.offset);
@@ -2685,7 +3568,7 @@ function patchUnlockBuffer(buf, targetSpec, gate3a, gate3b, serializerGate, gate
       buf.set(isArm64 ? DEF_ORIG_ARM64 : DEF_ORIG_X64, gate3a.defaultOffset);
     }
     if (gate3b.status === 'unpatched') {
-      writeGate3BNop();
+      writeGate3BPatch();
     }
     if (!isArm64 && serializerGate && serializerGate.present && serializerGate.offset !== null) {
       buf.set(SERIALIZER_STOCK_X64, serializerGate.offset);
@@ -2695,9 +3578,6 @@ function patchUnlockBuffer(buf, targetSpec, gate3a, gate3b, serializerGate, gate
   return serializerPatched;
 }
 
-/**
- * 复用：通过同构建 sidecar 记录就地还原 Gate 3A/3B 与 Serializer 至宿主原版字节
- */
 function restoreBufferBySidecar(buf, analysis, sidecar, arch = 'x86-64') {
   return patchUnlockBuffer(
     buf,
@@ -2710,15 +3590,12 @@ function restoreBufferBySidecar(buf, analysis, sidecar, arch = 'x86-64') {
   );
 }
 
-/**
- * 异步非阻塞上下文长度应用（同一目标串行加锁，保持备份、校验与回滚语义）
- */
 async function applyUnlockAsync(options = {}) {
   if (process.platform !== 'win32' && process.platform !== 'darwin') {
     return {
       ok: false,
       code: 'PLATFORM_UNSUPPORTED',
-      error: `当前平台 (${process.platform}) 暂未通过安全写入与签名验证验收，已自动拦截写入操作，确保客户端稳定。`
+      error: `当前平台 (${process.platform}) 暂未通过安全写入与签名验证，已自动拦截写入操作，确保客户端稳定。`
     };
   }
 
@@ -2732,6 +3609,7 @@ async function applyUnlockAsync(options = {}) {
     return resolvedTarget;
   }
   const target = resolvedTarget.target;
+  const platform = options.platform || process.platform;
 
   return enqueueUnlockTargetWrite(target, async () => {
     if (canUseUnlockWorker(options) && !options.preloadedBuf) {
@@ -2739,7 +3617,7 @@ async function applyUnlockAsync(options = {}) {
         options: { ...sanitizeUnlockWorkerOptions(options), targetPath: target }
       });
       if (workerRes && workerRes._workerHandled) {
-        invalidateUnlockCache(target);
+        invalidateUnlockCache(target, platform);
         return workerRes.result;
       }
     }
@@ -2758,7 +3636,8 @@ async function applyUnlockAsync(options = {}) {
       preloadedBuf,
       preloadedStats,
       forceRefresh: true,
-      skipProcessCheck: options.skipProcessCheck === true
+      skipProcessCheck: options.skipProcessCheck === true,
+      platform: options.platform
     });
 
     const allowedStatuses = new Set(['not_patched', 'patched_runtime_unconfirmed', 'patched_pending_restart', 'patched_loaded']);
@@ -2771,7 +3650,7 @@ async function applyUnlockAsync(options = {}) {
       };
     }
 
-    const idemRes = checkUnlockIdempotency(targetSpec, analysis);
+    const idemRes = checkUnlockIdempotency(targetSpec, analysis, options);
     if (idemRes) return idemRes;
 
     const { gate3a, gate3b, serializerGate, arch, targetPath, sha256: beforeSha256, fileSize } = analysis;
@@ -2818,16 +3697,9 @@ async function applyUnlockAsync(options = {}) {
 
     if (analysis.status === 'not_patched') {
       const backupFile = path.join(backupDir, `${path.basename(targetPath)}_${beforeSha256.slice(0, 12)}.orig`);
-      try {
-        await fs.promises.writeFile(backupFile, buf);
-        const backupRead = await fs.promises.readFile(backupFile);
-        const backupSha = await sha256BufferAsync(backupRead);
-        if (backupSha !== beforeSha256) {
-          try { await fs.promises.unlink(backupFile); } catch {}
-          return { ok: false, error: '原版备份哈希校验不匹配，操作已中止。' };
-        }
-      } catch (e) {
-        return { ok: false, error: `创建原版备份失败: ${e.message}` };
+      const backupRes = await ensureOrigBackupAsync(backupFile, buf, beforeSha256, options._backupWriteOpts || {});
+      if (!backupRes.ok) {
+        return { ok: false, error: backupRes.error };
       }
 
       if (gate3b.origHex) {
@@ -2878,7 +3750,11 @@ async function applyUnlockAsync(options = {}) {
       ? await sha256BufferAsync(await fs.promises.readFile(targetPath))
       : await sha256BufferAsync(buf);
 
-    const syncedConfigs = syncExternalContextConfigs(targetSpec.mode, targetSpec.limitTokens, options);
+    const combinedWarnings = Array.isArray(targetSpec.warnings) ? targetSpec.warnings.slice() : [];
+    const syncedConfigs = syncExternalContextConfigs(targetSpec.mode, targetSpec.limitTokens, {
+      ...options,
+      warnings: combinedWarnings
+    });
 
     const effectiveLimitTokens = targetSpec.mode === 'default'
       ? (gate3a.origLimit || DEFAULT_CHECKPOINT_TOKENS)
@@ -2919,7 +3795,7 @@ async function applyUnlockAsync(options = {}) {
       syncedConfigs,
       signatureMode: writeRes.signatureMode || null,
       entitlementsPreserved: Boolean(writeRes.entitlementsPreserved),
-      warnings: targetSpec.warnings || [],
+      warnings: combinedWarnings,
       scopeNote: analysis.scopeNotice,
       beforeSha256,
       afterSha256,
@@ -2929,9 +3805,6 @@ async function applyUnlockAsync(options = {}) {
   });
 }
 
-/**
- * 异步非阻塞恢复原版二进制 (Restore)
- */
 async function restoreUnlockAsync(options = {}) {
   if (process.platform !== 'win32' && process.platform !== 'darwin') {
     return {
@@ -2950,6 +3823,7 @@ async function restoreUnlockAsync(options = {}) {
   if (!target || !fs.existsSync(target)) {
     return { ok: false, error: '目标文件不存在，无法恢复' };
   }
+  const platform = options.platform || process.platform;
 
   return enqueueUnlockTargetWrite(target, async () => {
     if (canUseUnlockWorker(options)) {
@@ -2957,7 +3831,7 @@ async function restoreUnlockAsync(options = {}) {
         options: { ...sanitizeUnlockWorkerOptions(options), targetPath: target }
       });
       if (workerRes && workerRes._workerHandled) {
-        invalidateUnlockCache(target);
+        invalidateUnlockCache(target, platform);
         return workerRes.result;
       }
     }
@@ -2992,7 +3866,18 @@ async function restoreUnlockAsync(options = {}) {
       if (currentSha256 === manifest.origSha256) {
         manifest.needsRestart = false;
         saveManifest(manifest, options.backupDir);
-        return { ok: true, alreadyRestored: true, message: '当前已经是官方原版，无需重复恢复。' };
+        const combinedWarnings = [];
+        const syncedConfigs = syncExternalContextConfigs('default', null, {
+          ...options,
+          warnings: combinedWarnings
+        });
+        return {
+          ok: true,
+          alreadyRestored: true,
+          syncedConfigs,
+          warnings: combinedWarnings,
+          message: '当前已经是官方原版，无需重复恢复。'
+        };
       }
 
       const writeRes = await atomicWriteBinaryAsync(target, backupBuf, 'res', { skipCodesign: true });
@@ -3045,11 +3930,22 @@ async function restoreUnlockAsync(options = {}) {
       if (!writeRes.ok) {
         return { ok: false, error: `逆向还原写入失败: ${writeRes.error}` };
       }
+      const restoredSha256 = isMachO64Buffer(currentBuf)
+        ? await sha256BufferAsync(await fs.promises.readFile(target))
+        : await sha256BufferAsync(currentBuf);
+      reconcileManifestAfterSidecarRestore(manifest, {
+        target,
+        container,
+        analysis,
+        restoredSha256,
+        backupDir: options.backupDir
+      });
       const syncedConfigs = syncExternalContextConfigs('default', null, options);
 
       return {
         ok: true,
         needsRestart: true,
+        afterSha256: restoredSha256,
         syncedConfigs,
         message: '已通过同构建校验记录恢复官方原版！请重启 Antigravity 客户端生效。'
       };
@@ -3062,10 +3958,6 @@ async function restoreUnlockAsync(options = {}) {
     };
   });
 }
-
-// ============================================================================
-// 内嵌 worker_threads 后台卸载引擎（消除 200MB 二进制扫描、哈希与写盘的主线程阻塞）
-// ============================================================================
 
 let unlockWorkerInstance = null;
 let unlockWorkerDisabled = false;
@@ -3091,8 +3983,15 @@ function canUseUnlockWorker(options = {}) {
     return false;
   }
   if (
+    options._fs ||
+    options._backupWriteOpts ||
+    options._atomicWriteOpts ||
+    typeof options._warn === 'function' ||
     typeof options._execFile === 'function' ||
     typeof options._execFileSync === 'function' ||
+    typeof options._nowFn === 'function' ||
+    typeof options._checkFileWriteLock === 'function' ||
+    typeof options._listMacProcessesAsync === 'function' ||
     options.forceCodesign === true ||
     options.codesignBin !== undefined ||
     options.skipCodesign === true
@@ -3110,8 +4009,9 @@ function sanitizeUnlockWorkerOptions(options = {}) {
   const keys = [
     'targetPath', 'backupDir', 'enhanceBackupDir', 'homeDir', 'localAppData',
     'stateDir', 'expectedLimit', 'limitTokens', 'mode', 'modeName',
-    'skipSha256', 'skipProcessCheck', 'syncConfigFiles', 'forceRefresh',
-    'contextMode', 'contextLimitTokens'
+    'skipSha256', 'skipProcessCheck', 'syncConfigFiles', 'syncCliConfigs', 'forceRefresh',
+    'contextMode', 'contextLimitTokens', 'platform',
+    'currentBudget', 'observedBudget', 'serviceLimit', 'ignoreElectronResources'
   ];
   for (const k of keys) {
     if (options[k] !== undefined) safe[k] = options[k];
@@ -3119,14 +4019,63 @@ function sanitizeUnlockWorkerOptions(options = {}) {
   return safe;
 }
 
-function captureEnvSnapshot() {
-  return {
-    LOCALAPPDATA: process.env.LOCALAPPDATA,
-    APPDATA: process.env.APPDATA,
-    HOME: process.env.HOME,
-    USERPROFILE: process.env.USERPROFILE,
-    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
-    AG_METER_TEST_MODE: process.env.AG_METER_TEST_MODE
+const UNLOCK_MANAGED_ENV_KEYS = Object.freeze([
+  'LOCALAPPDATA',
+  'APPDATA',
+  'HOME',
+  'USERPROFILE',
+  'XDG_STATE_HOME',
+  'XDG_CONFIG_HOME',
+  'AG_METER_TEST_MODE',
+  'AG_METER_STATE_DIR',
+  'AG_OFFICIAL_CONFIG_PATH',
+  'JETSKI_APP_DATA_DIR',
+  'AG_UNLOCK_DIR',
+  'AG_DIR',
+  'AG_CLI_DIR',
+  'AG_CLI_PATH',
+  'AG_ASAR_PATH',
+  'NODE_ENV',
+  'NODE_TEST_CONTEXT'
+]);
+
+function captureEnvSnapshot(envObj = process.env) {
+  const src = (envObj && typeof envObj === 'object') ? envObj : {};
+  const snapshot = {};
+  for (const key of UNLOCK_MANAGED_ENV_KEYS) {
+    const raw = src[key];
+    snapshot[key] = (raw === undefined || raw === null) ? null : String(raw);
+  }
+  return snapshot;
+}
+
+function applyWorkerEnvSnapshot(envSnapshot, targetEnv = process.env) {
+  if (!envSnapshot || typeof envSnapshot !== 'object') {
+    return () => {};
+  }
+  const allKeys = new Set([...UNLOCK_MANAGED_ENV_KEYS, ...Object.keys(envSnapshot)]);
+  const prevState = [];
+  for (const key of allKeys) {
+    const hadPrev = targetEnv[key] !== undefined;
+    const prevVal = hadPrev ? String(targetEnv[key]) : undefined;
+    prevState.push([key, hadPrev, prevVal]);
+    const nextVal = Object.prototype.hasOwnProperty.call(envSnapshot, key)
+      ? envSnapshot[key]
+      : undefined;
+    if (nextVal === null || nextVal === undefined) {
+      delete targetEnv[key];
+    } else {
+      targetEnv[key] = String(nextVal);
+    }
+  }
+  return () => {
+    for (const [key, hadPrev, prevVal] of prevState) {
+      if (!hadPrev || prevVal === undefined) {
+        delete targetEnv[key];
+      } else {
+        targetEnv[key] = prevVal;
+      }
+    }
   };
 }
 
@@ -3172,7 +4121,7 @@ function getOrStartUnlockWorker(workerScript = __filename) {
     if (entry.timer) clearTimeout(entry.timer);
     if (msg.ok) unlockWorkerConsecutiveFailures = 0;
     scheduleUnlockWorkerIdleCleanup();
-    if (msg.ok) entry.resolve({ _workerHandled: true, result: msg.result });
+    if (msg.ok) entry.resolve({ _workerHandled: true, result: msg.result, staticSnap: msg.staticSnap || null });
     else entry.resolve(null);
   });
   w.on('error', () => {
@@ -3205,6 +4154,9 @@ function getOrStartUnlockWorker(workerScript = __filename) {
 }
 
 async function runUnlockWorkerTask(cmd, payload, workerOpts = {}) {
+  if (unlockWorkerDisabled) {
+    return null;
+  }
   try {
     if (unlockWorkerIdleTimer) {
       clearTimeout(unlockWorkerIdleTimer);
@@ -3223,8 +4175,11 @@ async function runUnlockWorkerTask(cmd, payload, workerOpts = {}) {
         const entry = unlockWorkerPending.get(id);
         if (!entry) return;
         unlockWorkerPending.delete(id);
-        // 超时销毁卡死 Worker 并仅清属于该 Worker 的等待项，由后续队列按需重建而非永久禁用
         if (unlockWorkerInstance === w) unlockWorkerInstance = null;
+        unlockWorkerConsecutiveFailures += 1;
+        if (unlockWorkerConsecutiveFailures >= UNLOCK_WORKER_MAX_FAILURES) {
+          unlockWorkerDisabled = true;
+        }
         clearAllUnlockWorkerPending(w, null);
         try { w.terminate(); } catch {}
         resolve(null);
@@ -3236,6 +4191,10 @@ async function runUnlockWorkerTask(cmd, payload, workerOpts = {}) {
       } catch {
         clearTimeout(timer);
         unlockWorkerPending.delete(id);
+        unlockWorkerConsecutiveFailures += 1;
+        if (unlockWorkerConsecutiveFailures >= UNLOCK_WORKER_MAX_FAILURES) {
+          unlockWorkerDisabled = true;
+        }
         resolve(null);
       }
     });
@@ -3249,20 +4208,20 @@ async function runUnlockWorkerTask(cmd, payload, workerOpts = {}) {
 }
 
 if (!isMainThread && workerData && workerData.agUnlockWorker && parentPort) {
-  parentPort.on('message', async (msg) => {
+  let workerTaskQueue = Promise.resolve();
+  const handleWorkerMessage = async (msg) => {
     const { id, cmd, payload, env } = msg || {};
-    const prevEnv = {};
-    if (env && typeof env === 'object') {
-      for (const [k, v] of Object.entries(env)) {
-        prevEnv[k] = process.env[k];
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-    }
+    const restoreWorkerEnv = applyWorkerEnvSnapshot(env, process.env);
     try {
       let result = null;
+      let staticSnap = null;
       if (cmd === 'analyze') {
-        result = await analyzeBinaryAsync(payload.filePath, { ...(payload.options || {}), _inWorker: true });
+        const analyzeOpts = { ...(payload.options || {}), _inWorker: true };
+        const analyzePlatform = analyzeOpts.platform || process.platform;
+        result = await analyzeBinaryAsync(payload.filePath, analyzeOpts);
+        if (payload.filePath) {
+          staticSnap = unlockStaticCache.get(normalizeUnlockStaticCacheKey(payload.filePath, analyzePlatform)) || null;
+        }
       } else if (cmd === 'apply') {
         result = await applyUnlockAsync({ ...(payload.options || {}), _inWorker: true });
       } else if (cmd === 'restore') {
@@ -3270,17 +4229,17 @@ if (!isMainThread && workerData && workerData.agUnlockWorker && parentPort) {
       } else {
         throw new Error(`Unknown unlock worker command: ${cmd}`);
       }
-      parentPort.postMessage({ id, ok: true, result });
+      parentPort.postMessage({ id, ok: true, result, staticSnap });
     } catch (err) {
       parentPort.postMessage({ id, ok: false, error: err && err.message ? err.message : String(err) });
     } finally {
-      if (env && typeof env === 'object') {
-        for (const [k, v] of Object.entries(prevEnv)) {
-          if (v === undefined) delete process.env[k];
-          else process.env[k] = v;
-        }
-      }
+      restoreWorkerEnv();
     }
+  };
+  parentPort.on('message', (msg) => {
+    workerTaskQueue = workerTaskQueue
+      .catch(() => {})
+      .then(() => handleWorkerMessage(msg));
   });
 }
 
@@ -3290,6 +4249,7 @@ module.exports = {
   MIN_ENGINEERING_LIMIT,
   MAX_ENGINEERING_LIMIT,
   KNOWN_LIMIT_PRESETS,
+  UNLOCK_MANAGED_ENV_KEYS,
   validateContextLimit,
   detectTargetBinary,
   detectCliBinary,
@@ -3297,11 +4257,23 @@ module.exports = {
   findPclntab,
   buildFunctions,
   checkSerializerGate,
+  stripJsonCommentsAndTrailingCommas,
+  parseJsoncObject,
   syncExternalContextConfigs,
   readExternalContextConfig,
+  normalizeUnlockStaticCacheKey,
+  normalizeUnlockFileShaCacheKey,
+  normalizeProcCacheKey,
+  sha256File,
+  sha256FileAsync,
+  ensureOrigBackupSync,
+  ensureOrigBackupAsync,
   analyzeBinary,
   analyzeBinaryAsync,
+  checkFileWriteLock,
+  getRunningLanguageServerInfo,
   getRunningLanguageServerInfoAsync,
+  atomicWriteJsonFileSync,
   cleanupOldReplacedFiles,
   synthesizeAnalysisStatus,
   applyUnlock,
@@ -3309,9 +4281,16 @@ module.exports = {
   restoreUnlock,
   restoreUnlockAsync,
   invalidateUnlockCache,
+  getUnlockCacheStats,
   enqueueUnlockTargetWrite,
   getUnlockBackupDir,
+  loadManifest,
+  saveManifest,
   loadGate3BSidecar,
   saveGate3BSidecar,
+  atomicWriteBinary,
+  atomicWriteBinaryAsync,
+  captureEnvSnapshot,
+  applyWorkerEnvSnapshot,
   runUnlockWorkerTask
 };
