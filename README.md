@@ -342,14 +342,26 @@ antigravity-zh-tw-plugin/
 ├── context-viewer/             # 上下文看板（上游 v1.1.85 執行檔案 + 繁體相容修補，勿手動修改）
 ├── powertools/                 # 選用外掛 Agy Powertools（上游 v2.20.23 發布包原樣，勿手動修改）
 ├── tools/
+│   ├── build_release.py          # 打包 Release zip 與 .sha256（自動下載並校驗官方 Python 3.12 runtime）
 │   ├── vendor_context_viewer.py  # 從上游看板更新 context-viewer/ 並套用繁體相容修補
 │   ├── viewer_panel_lang.js      # 安裝時把看板面板語言設為繁體中文（不覆蓋使用者選擇）
 │   ├── vendor_powertools.py      # 從上游 Release zip 更新 powertools/
 │   └── powertools_lang.mjs       # 第一次安裝 Powertools 時把語言設為繁體中文
+├── .github/workflows/release.yml # 推送 v* tag 時自動打包並發布 GitHub Release
 ├── runtime/                    # Windows 免安裝 Python 執行環境（不進 Git，Release 包內建）
 ├── README.md
 └── LICENSE                     # MIT
 ```
+
+### 打包發布
+
+本機打包（會自動下載官方 Windows 免安裝 Python 3.12.10 並驗證 SHA-256，若根目錄已有 `runtime\python.exe` 則直接沿用）：
+
+```bat
+python tools/build_release.py
+```
+
+輸出會產生於 `dist/Antigravity-zh-TW-plugin-v<VERSION>.zip` 與對應的 `.sha256` 校驗檔。推送 `v*` tag（或在 Actions 頁面手動執行 **Release** workflow）即會由 GitHub Actions 自動打包並建立／更新 Release。
 
 ### 跟進上游看板更新
 
